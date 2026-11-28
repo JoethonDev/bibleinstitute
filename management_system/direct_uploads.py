@@ -262,6 +262,42 @@ def upload_limits_by_purpose(purpose: str) -> list[dict[str, object]]:
     ]
 
 
+def _display_size(max_bytes: int) -> str:
+    if max_bytes >= 1024 * 1024:
+        value = max_bytes / (1024 * 1024)
+        unit = "MB"
+    elif max_bytes >= 1024:
+        value = max_bytes / 1024
+        unit = "KB"
+    else:
+        value = max_bytes
+        unit = "B"
+    return "%g %s" % (value, unit)
+
+
+def upload_limit_rows() -> list[dict[str, object]]:
+    """One server-owned row per purpose and media family for the dashboard."""
+
+    labels = dict(DirectUploadAuthorization.Purpose.choices)
+    rows = []
+    for purpose in DirectUploadAuthorization.Purpose.values:
+        for entry in upload_limits_by_purpose(purpose):
+            extensions = tuple(
+                str(item).lstrip(".").upper() for item in entry["extensions"]
+            )
+            rows.append(
+                {
+                    "purpose": purpose,
+                    "label": str(labels.get(purpose, purpose)),
+                    "format": ", ".join(extensions),
+                    "size": _display_size(int(entry["max_bytes"])),
+                    "max_bytes": int(entry["max_bytes"]),
+                    "audio_seconds": entry.get("audio_seconds"),
+                }
+            )
+    return rows
+
+
 def _storage_target(purpose: str, target: str) -> str:
     """Build the exact private folder for one already-authorized target."""
 

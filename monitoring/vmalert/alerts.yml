@@ -1,0 +1,188 @@
+groups:
+  - name: lms-availability
+    interval: 30s
+    rules:
+      - alert: LmsPostgresDown
+        expr: pg_up == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: PostgreSQL exporter cannot reach the database
+          description: pg_up has been 0 for 2 minutes on {{ $labels.instance }}.
+
+      - alert: LmsPostgresConnectionsHigh
+        expr: sum(pg_stat_activity_count) / max(pg_settings_max_connections) > 0.75
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: PostgreSQL connections above 75 percent
+          description: Current connections are above 75 percent of max_connections.
+
+      - alert: LmsRedisDown
+        expr: redis_up == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Redis exporter cannot reach Redis
+          description: redis_up has been 0 for 2 minutes on {{ $labels.instance }}.
+
+      - alert: LmsNginxDown
+        expr: nginx_up == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Nginx stub_status is unavailable
+          description: The Nginx exporter cannot read /nginx_status.
+
+      - alert: LmsCeleryQueueBacklog
+        expr: sum(redis_key_size{key=~"celery|media|admin"}) > 1000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Celery queue depth is above 1000
+          description: A Celery list (celery, media or admin) has more than 1000 pending items for 10 minutes.
+
+  - name: lms-host
+    interval: 30s
+    rules:
+      - alert: LmsHostCpuSteal
+        expr: avg(rate(node_cpu_seconds_total{mode="steal"}[5m])) > 0.15
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Host CPU steal above 15 percent
+          description: The hypervisor is taking more than 15 percent of CPU time for 10 minutes.
+
+      - alert: LmsHostDiskHigh
+        expr: |
+          max(
+            (node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs"}
+             - node_filesystem_free_bytes{fstype!~"tmpfs|overlay|squashfs"})
+            /
+            node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs"}
+          ) > 0.80
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Host filesystem above 80 percent
+          description: At least one mounted filesystem is more than 80 percent full.
+
+      - alert: LmsHostSwapHigh
+        expr: |
+          (node_memory_SwapTotal_bytes - node_memory_SwapFree_bytes)
+          / node_memory_SwapTotal_bytes > 0.50
+          and node_memory_SwapTotal_bytes > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Host swap usage above 50 percent
+          description: More than half of the swap file is in use for 10 minutes.
+
+      - alert: LmsContainerRestart
+        expr: changes(container_start_time_seconds{name!=""}[15m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Container restarted
+          description: Container {{ $labels.name }} restarted in the last 15 minutes.
+
+      - alert: LmsContainerOom
+        expr: container_oom_events_total > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Container experienced an OOM event
+          description: Container {{ $labels.name }} reported an OOM event.
+
+  - name: lms-http
+    interval: 30s
+    rules:
+      - alert: LmsHttp5xxHigh
+        expr: |
+          sum(rate(lms_http_requests_total{status=~"5.."}[5m]))
+          /
+          clamp_min(sum(rate(lms_http_requests_total[5m])), 0.001)
+          > 0.01
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: HTTP 5xx rate above 1 percent
+          description: More than 1 percent of requests returned 5xx for 5 minutes.
+
+      - alert: LmsHttpLatencyP95
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum(rate(lms_http_request_duration_seconds_bucket[5m])) by (le)
+          ) > 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: HTTP p95 latency above 2 seconds
+          description: The 95th percentile request duration has been above 2 seconds for 5 minutes.
+
+      - alert: LmsAuthThrottleBurst
+        expr: sum(rate(lms_http_requests_total{status="429"}[5m])) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Authentication or API rate limiting is active
+          description: More than one 429 response per second for 5 minutes; check for an attack or a CGNAT false positive.
+
+  - name: lms-backup
+    interval: 30s
+    rules:
+      - alert: LmsPgBackupNeverRun
+        expr: absent(lms_pg_backup_last_success_timestamp)
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: No PostgreSQL backup has reported success
+          description: The backup metrics are missing. Check the timer and the backup service.
+
+      - alert: LmsPgBackupMissed
+        expr: time() - lms_pg_backup_last_success_timestamp > 93600
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: PostgreSQL backup is older than 26 hours
+          description: The last verified backup is more than 26 hours old.
+
+      - alert: LmsPgBackupFailed
+        expr: |
+          lms_pg_backup_last_failure_timestamp > 0
+          and
+          lms_pg_backup_last_failure_timestamp > lms_pg_backup_last_success_timestamp
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: The latest PostgreSQL backup failed
+          description: A failure was recorded after the last successful backup.
+
+      # Watchdog: always firing. Alertmanager repeats it weekly, which is the
+      # requested weekly "backup pipeline alive" notice. The annotations carry
+      # the last success value through the template at evaluation time.
+      - alert: LmsBackupWatchdog
+        expr: vector(1)
+        for: 1m
+        labels:
+          severity: info
+        annotations:
+          summary: LMS monitoring and backup pipeline is alive
+          description: This weekly notice confirms alert delivery is working. Check the backup dashboard for the last success timestamp.

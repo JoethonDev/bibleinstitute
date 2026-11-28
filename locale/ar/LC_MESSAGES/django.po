@@ -18299,3 +18299,15 @@ msgstr "الوزن (%)"
 #: .\management_system\templates\partials\promotion_evaluation_content.html:363
 msgid "Min. Pass (%)"
 msgstr "الحد الأدنى للنجاح (%)"
+msgid "Upload limits"
+msgstr "حدود الرفع"
+
+msgid "Formats"
+msgstr "الصيغ"
+
+msgid "Direct to R2"
+msgstr "مباشرة إلى R2"
+
+msgid "Duration"
+msgstr "المدة"
+

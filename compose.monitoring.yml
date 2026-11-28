@@ -1,0 +1,206 @@
+# Self-hosted monitoring stack for the LMS.
+# No Grafana: VictoriaMetrics UI (VMUI) and VictoriaLogs UI are reached through
+# loopback-only host ports, normally over an SSH tunnel.
+#
+# Start after deploy/enable_pg_stats.sh has created the read-only role and
+# written PG_EXPORTER_DSN into .compose.env:
+#   docker compose --env-file .compose.env -f compose.monitoring.yml up -d
+#
+# All persistent data stays under runtime/monitoring/.
+
+x-logging: &default-logging
+  driver: local
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+services:
+  # -- Metrics storage (30 days) ----------------------------------
+  victoriametrics:
+    image: victoriametrics/victoria-metrics:v1.115.0
+    restart: unless-stopped
+    logging: *default-logging
+    user: "0:0"
+    command:
+      - -storageDataPath=/victoria-metrics-data
+      - -retentionPeriod=30d
+      - -httpListenAddr=:8428
+      - -selfScrapeInterval=30s
+    volumes:
+      - ${LMS_RUNTIME_DIR:-./runtime}/monitoring/victoria-metrics:/victoria-metrics-data
+    ports:
+      - "127.0.0.1:8428:8428"
+    networks:
+      - monitoring
+    mem_limit: 256M
+    cpu_shares: 128
+
+  # -- Log storage (30 days, Loki-compatible ingest) --------------
+  victorialogs:
+    image: victoriametrics/victoria-logs:v1.26.0
+    restart: unless-stopped
+    logging: *default-logging
+    user: "0:0"
+    command:
+      - -storageDataPath=/victoria-logs-data
+      - -retentionPeriod=30d
+      - -httpListenAddr=:9428
+    volumes:
+      - ${LMS_RUNTIME_DIR:-./runtime}/monitoring/victoria-logs:/victoria-logs-data
+    ports:
+      - "127.0.0.1:9428:9428"
+    networks:
+      - monitoring
+    mem_limit: 256M
+    cpu_shares: 128
+
+  # -- Alert evaluation ------------------------------------------
+  vmalert:
+    image: victoriametrics/vmalert:v1.115.0
+    restart: unless-stopped
+    logging: *default-logging
+    command:
+      - -rule=/etc/vmalert/alerts.yml
+      - -datasource.url=http://victoriametrics:8428
+      - -notifier.url=http://alertmanager:9093
+      - -evaluationInterval=30s
+      - -external.url=http://127.0.0.1:8428/vmui
+    volumes:
+      - ./monitoring/vmalert/alerts.yml:/etc/vmalert/alerts.yml:ro
+    networks:
+      - monitoring
+    mem_limit: 128M
+    cpu_shares: 128
+    depends_on:
+      - victoriametrics
+      - alertmanager
+
+  # -- Alert delivery (Telegram and/or email) ---------------------
+  # The setup script generates the route that matches the credentials present
+  # in .env and writes only the needed keys to alertmanager.env.
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    restart: unless-stopped
+    logging: *default-logging
+    user: "0:0"
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      - --config.expand-env
+    env_file:
+      - ${LMS_RUNTIME_DIR:-./runtime}/monitoring/alertmanager.env
+    volumes:
+      - ${LMS_RUNTIME_DIR:-./runtime}/monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - ${LMS_RUNTIME_DIR:-./runtime}/monitoring/alertmanager:/alertmanager
+    ports:
+      - "127.0.0.1:9093:9093"
+    networks:
+      - monitoring
+    mem_limit: 128M
+    cpu_shares: 128
+
+  # -- Collector: Docker logs, host metrics, exporters ------------
+  alloy:
+    image: grafana/alloy:v1.9.2
+    restart: unless-stopped
+    logging: *default-logging
+    command:
+      - run
+      - --server.http.listen-addr=0.0.0.0:12345
+      - /etc/alloy/config.alloy
+    volumes:
+      - ./monitoring/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - ${LMS_RUNTIME_DIR:-./runtime}/monitoring/alloy:/var/lib/alloy/data
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/host/root:ro
+    ports:
+      - "127.0.0.1:12345:12345"
+    networks:
+      - monitoring
+      - lms_network
+      - dozzle_control
+    mem_limit: 150M
+    cpu_shares: 128
+    depends_on:
+      - victoriametrics
+      - victorialogs
+
+  # -- Nginx stub_status metrics ---------------------------------
+  nginx_exporter:
+    image: nginx/nginx-prometheus-exporter:1.4.0
+    restart: unless-stopped
+    logging: *default-logging
+    command:
+      - -nginx.scrape-uri=http://nginx:8081/nginx_status
+    networks:
+      - monitoring
+      - lms_network
+    expose:
+      - "9113"
+    mem_limit: 32M
+    cpu_shares: 128
+
+  # -- PostgreSQL metrics (read-only lms_monitor role) ------------
+  postgres_exporter:
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      DATA_SOURCE_NAME: ${PG_EXPORTER_DSN:?PG_EXPORTER_DSN must be set in .compose.env; run deploy/enable_pg_stats.sh}
+      PG_EXPORTER_AUTO_DISCOVER_DATABASES: "false"
+    networks:
+      - monitoring
+      - lms_network
+    expose:
+      - "9187"
+    mem_limit: 64M
+    cpu_shares: 128
+
+  # -- Redis and Celery queue metrics ----------------------------
+  redis_exporter:
+    image: oliver006/redis_exporter:v1.67.0
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      REDIS_ADDR: redis://redis:6379/0
+    command:
+      - --check-keys=celery,media,admin
+    networks:
+      - monitoring
+      - lms_network
+    expose:
+      - "9121"
+    mem_limit: 48M
+    cpu_shares: 128
+
+  # -- Container restarts and resource use ----------------------
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    restart: unless-stopped
+    logging: *default-logging
+    command:
+      - --docker_only=true
+      - --housekeeping_interval=30s
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    networks:
+      - monitoring
+    expose:
+      - "8080"
+    mem_limit: 128M
+    cpu_shares: 128
+
+networks:
+  monitoring:
+    name: lms_monitoring
+  lms_network:
+    external: true
+    name: lms_network
+  dozzle_control:
+    external: true
+    name: dozzle_control

@@ -71,6 +71,27 @@ PRIOR_SLOT_FILE="${RUNTIME_DIR}/.prior-active-slot"
 PRIOR_UPSTREAM_FILE="${RUNTIME_DIR}/.prior-upstream.conf"
 TMP_SLOT_FILE="${ACTIVE_SLOT_FILE}.tmp"
 
+# One canonical upstream block. Nginx resolves the server name at startup, so
+# the active slot must be running; the nginx container retries until it is.
+upstream_block() {
+    local slot="$1"
+    cat <<NGINX
+upstream lms_app_active {
+    zone lms_app_active 64k;
+    server lms-app-${slot}:8000 resolve;
+    keepalive 32;
+}
+NGINX
+}
+
+normalized_upstream() {
+    upstream_block "$1" | tr -d '[:space:]'
+}
+
+read_upstream_content() {
+    grep -v '^[[:space:]]*#' "$1" | tr -d '[:space:]'
+}
+
 INFRA_COMPOSE="compose.infrastructure.yml"
 APP_COMPOSE="compose.application.yml"
 
@@ -223,30 +244,33 @@ else
 fi
 
 # Upstream file
+ACTIVE_UPSTREAM_SLOT=""
 if [[ -f "$UPSTREAM_FILE" ]]; then
-    CONTENT=$(tr -d '[:space:]' < "$UPSTREAM_FILE")
-    VALID=false
+    CONTENT="$(read_upstream_content "$UPSTREAM_FILE")"
     for slot in blue green; do
-        if [[ "$CONTENT" == "set\$lms_app_upstreamhttp://lms-app-${slot}:8000;" ]]; then
-            VALID=true
+        if [[ "$CONTENT" == "$(normalized_upstream "$slot")" ]]; then
+            ACTIVE_UPSTREAM_SLOT="$slot"
             break
         fi
     done
-    $VALID || die "Upstream file has unexpected content - refusing to deploy."
+    if [[ -z "$ACTIVE_UPSTREAM_SLOT" ]]; then
+        for slot in blue green; do
+            if [[ "$CONTENT" == "set\$lms_app_upstreamhttp://lms-app-${slot}:8000;" ]]; then
+                warn "Upgrading the legacy upstream file to the upstream block."
+                upstream_block "$slot" > "$UPSTREAM_FILE"
+                ACTIVE_UPSTREAM_SLOT="$slot"
+                break
+            fi
+        done
+    fi
+    [[ -n "$ACTIVE_UPSTREAM_SLOT" ]] || die "Upstream file has unexpected content - refusing to deploy."
     [[ -n "$ACTIVE_SLOT" ]] || die "Upstream state exists but active-slot is missing - manual reconciliation required."
 else
     $INITIAL_DEPLOY || die "Upstream file missing - run deploy/setup_infrastructure.sh first."
 fi
 
 # Verify active-slot matches upstream file
-ACTIVE_UPSTREAM_SLOT=""
 if ! $INITIAL_DEPLOY; then
-    for slot in blue green; do
-        if echo "$CONTENT" | grep -q "lms-app-${slot}:8000"; then
-            ACTIVE_UPSTREAM_SLOT="$slot"
-            break
-        fi
-    done
     if [[ "$ACTIVE_UPSTREAM_SLOT" != "$ACTIVE_SLOT" ]]; then
         die "active-slot ($ACTIVE_SLOT) and upstream file ($ACTIVE_UPSTREAM_SLOT) disagree - manual fix required."
     fi
@@ -506,13 +530,11 @@ info "Media worker is running and consuming the media queue."
 # Step 5 - Atomic upstream switch
 # ---------------------------------------------------------------------------
 info "Writing new upstream file (pointing to lms-app-${TARGET_SLOT})..."
-cat > "$TMP_UPSTREAM_FILE" <<-NGINX
-set \$lms_app_upstream http://lms-app-${TARGET_SLOT}:8000;
-NGINX
+upstream_block "$TARGET_SLOT" > "$TMP_UPSTREAM_FILE"
 
 # Validate the temporary file content before moving
-TMP_CONTENT=$(tr -d '[:space:]' < "$TMP_UPSTREAM_FILE")
-EXPECTED="set\$lms_app_upstreamhttp://lms-app-${TARGET_SLOT}:8000;"
+TMP_CONTENT="$(read_upstream_content "$TMP_UPSTREAM_FILE")"
+EXPECTED="$(normalized_upstream "$TARGET_SLOT")"
 [[ "$TMP_CONTENT" == "$EXPECTED" ]] || { restore_prior_worker_images; die "Temporary upstream file content is malformed - aborting."; }
 
 # Atomic move

@@ -211,5 +211,40 @@
         </aside>
     </div>
 
+    <section class="aw-card" aria-labelledby="aw-upload-limits-title">
+        <div class="aw-card-head">
+            <div class="aw-card-title">
+                <svg class="aw-ico" aria-hidden="true"><use href="#i-layers"></use></svg>
+                <h3 id="aw-upload-limits-title">{% translate "Upload limits" %}</h3>
+            </div>
+        </div>
+        <div class="aw-card-body">
+            <div class="aw-table-wrap">
+                <table class="aw-table">
+                    <thead>
+                        <tr>
+                            <th scope="col">{% translate "Type" %}</th>
+                            <th scope="col">{% translate "Formats" %}</th>
+                            <th scope="col">{% translate "Size" %}</th>
+                            <th scope="col">{% translate "Path" %}</th>
+                            <th scope="col">{% translate "Duration" %}</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for row in direct_upload_limit_rows %}
+                            <tr>
+                                <td>{{ row.label }}</td>
+                                <td>{{ row.format }}</td>
+                                <td>{{ row.size }}</td>
+                                <td>{% translate "Direct to R2" %}</td>
+                                <td>{% if row.audio_seconds %}{{ row.audio_seconds }} s{% else %}-{% endif %}</td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </section>
+
     <script src="{% static 'js/media_upload.js' %}?v={{ static_asset_version }}"></script>
 </div>

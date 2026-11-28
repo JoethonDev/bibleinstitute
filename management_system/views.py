@@ -193,6 +193,7 @@ from .direct_uploads import (
     DirectUploadError,
     finalize_direct_upload,
     read_finalized_object,
+    upload_limit_rows,
 )
 from .direct_upload_views import applicant_session_digest, body_upload_rejection
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -3913,6 +3914,7 @@ def upload_file(request):
             "media-job-attachment-retry",
             args=["00000000-0000-0000-0000-000000000000"],
         ),
+        "direct_upload_limit_rows": upload_limit_rows(),
     })
 
 

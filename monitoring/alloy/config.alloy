@@ -1,0 +1,118 @@
+// Alloy collector for the LMS monitoring stack.
+// Logs: Docker API through the read-only socket proxy; parsed Nginx JSON
+// produces HTTP counters and a request-duration histogram on Alloy's own
+// /metrics endpoint, which is scraped below. Metrics: host, Nginx stub_status,
+// PostgreSQL, Redis/Celery, cAdvisor.
+// No public listener: the UI is bound to 127.0.0.1 by compose.
+
+logging {
+  level = "info"
+}
+
+// -- Docker log collection -----------------------------------------
+discovery.docker "containers" {
+  host = "tcp://dozzle-socket-proxy:2375"
+}
+
+discovery.relabel "containers" {
+  targets = discovery.docker.containers.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_image"]
+    target_label  = "image"
+  }
+}
+
+loki.source.docker "containers" {
+  host          = "tcp://dozzle-socket-proxy:2375"
+  targets       = discovery.docker.containers.targets
+  relabel_rules = discovery.relabel.containers.rules
+  forward_to    = [loki.process.logs.receiver]
+}
+
+// Nginx JSON fields become metrics; other containers pass through untouched.
+loki.process "logs" {
+  forward_to = [loki.write.victorialogs.receiver]
+
+  stage.match {
+    selector = "{image=~\".*nginx.*\"}"
+
+    stage.json {
+      expressions = {
+        status   = "status",
+        req_time = "req_time",
+      }
+    }
+
+    stage.labels {
+      values = {
+        status = "",
+      }
+    }
+
+    stage.metrics {
+      metric.counter {
+        name        = "lms_http_requests_total"
+        description = "LMS HTTP requests by status"
+        prefix      = ""
+        match_all   = true
+        action      = "inc"
+      }
+      metric.histogram {
+        name        = "lms_http_request_duration_seconds"
+        description = "LMS HTTP request duration"
+        prefix      = ""
+        source      = "req_time"
+        buckets     = [0.05, 0.1, 0.25, 0.5, 1, 2, 5]
+      }
+    }
+  }
+}
+
+loki.write "victorialogs" {
+  endpoint {
+    url = "http://victorialogs:9428/insert/loki/api/v1/push"
+  }
+}
+
+// -- Host metrics ---------------------------------------------------
+// CPU steal, RAM, swap and filesystem. The host paths are mounted read-only.
+prometheus.exporter.unix "host" {
+  procfs_path = "/host/proc"
+  sysfs_path  = "/host/sys"
+  rootfs_path = "/host/root"
+}
+
+prometheus.scrape "host" {
+  targets    = prometheus.exporter.unix.host.targets
+  forward_to = [prometheus.remote_write.victoriametrics.receiver]
+}
+
+// -- Exporters ------------------------------------------------------
+prometheus.scrape "exporters" {
+  targets = [
+    { "__address__" = "postgres_exporter:9187", "job" = "postgres" },
+    { "__address__" = "redis_exporter:9121", "job" = "redis" },
+    { "__address__" = "cadvisor:8080", "job" = "cadvisor" },
+    { "__address__" = "nginx_exporter:9113", "job" = "nginx" },
+  ]
+  forward_to = [prometheus.remote_write.victoriametrics.receiver]
+}
+
+// Alloy's own metrics include the HTTP counters from the log pipeline.
+prometheus.scrape "alloy" {
+  targets    = [{ "__address__" = "localhost:12345", "job" = "alloy" }]
+  forward_to = [prometheus.remote_write.victoriametrics.receiver]
+}
+
+// -- Remote write ---------------------------------------------------
+prometheus.remote_write "victoriametrics" {
+  endpoint {
+    url = "http://victoriametrics:8428/api/v1/write"
+  }
+}
