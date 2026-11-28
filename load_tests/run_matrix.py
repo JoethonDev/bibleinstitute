@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -112,45 +113,77 @@ def _wait_healthy(seconds=120):
 def _metric(summary, name, key):
     node = summary.get("metrics", {}).get(name, {})
     values = node.get("values", node)
-    return values.get(key) if isinstance(values, dict) else None
+    if not isinstance(values, dict):
+        return None
+    if key in values:
+        return values[key]
+    # k6 legacy summary-export stores a rate metric as "value", not "rate".
+    if key == "rate" and "value" in values:
+        return values["value"]
+    return None
 
 
-def _run_k6(env, cell, repeat, report_dir, scenario, vus, duration):
+def _run_k6(env, cell, repeat, report_dir, scenario, vus, duration, k6_mode, k6_binary, kpi):
     summary_name = "%s-r%d.json" % (cell, repeat)
     summary_path = report_dir / summary_name
     if summary_path.exists():
         summary_path.unlink()
-    command = [
-        "docker",
+    common = [
         "run",
-        "--rm",
-        "--network",
-        "lms_load_net",
-        "-v",
-        "%s:/scripts:ro" % K6_DIR,
-        "-v",
-        "%s:/reports" % report_dir,
-        "-e",
-        "BASE_URL=http://lms-load-app:8000",
+        "--quiet",
+        "--summary-trend-stats=avg,min,med,max,p(90),p(95),p(99)",
         "-e",
         "SCENARIO=%s" % scenario,
         "-e",
         "VUS=%s" % vus,
         "-e",
         "DURATION=%s" % duration,
-        K6_IMAGE,
-        "run",
-        "--quiet",
-        "--summary-trend-stats=avg,min,med,max,p(90),p(95),p(99)",
-        "--summary-export=/reports/%s" % summary_name,
-        "/scripts/scenarios.js",
+        "-e",
+        "KPI=%s" % kpi,
     ]
+    if k6_mode == "host":
+        # Native k6 keeps the generator off the 4-vCPU Docker VM.
+        command = [
+            k6_binary,
+            *common,
+            "--summary-export=%s" % summary_path,
+            "-e",
+            "BASE_URL=%s" % APP_URL,
+            str(K6_DIR / "scenarios.js"),
+        ]
+    else:
+        command = [
+            "docker",
+            "run",
+            "--rm",
+            "--network",
+            "lms_load_net",
+            "-v",
+            "%s:/scripts:ro" % K6_DIR,
+            "-v",
+            "%s:/reports" % report_dir,
+            "-e",
+            "BASE_URL=http://lms-load-app:8000",
+            K6_IMAGE,
+            *common,
+            "--summary-export=/reports/%s" % summary_name,
+            "/scripts/scenarios.js",
+        ]
     started = time.time()
     result = _run(command, env=env, timeout=_duration_seconds(duration) + 300)
     elapsed = round(time.time() - started, 1)
     summary = {}
     if summary_path.is_file():
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    routes = {}
+    for key, node in summary.get("metrics", {}).items():
+        if not key.startswith("route_"):
+            continue
+        values = node.get("values", node)
+        routes[key] = {
+            "p95_ms": values.get("p(95)"),
+            "p99_ms": values.get("p(99)"),
+        }
     return {
         "repeat": repeat,
         "exit": result.returncode,
@@ -161,6 +194,7 @@ def _run_k6(env, cell, repeat, report_dir, scenario, vus, duration):
         "failed_rate": _metric(summary, "http_req_failed", "rate"),
         "checks_passed": _metric(summary, "checks", "passes"),
         "checks_failed": _metric(summary, "checks", "fails"),
+        "routes": routes,
         "summary": summary_name if summary else None,
         "stderr": "" if result.returncode == 0 else (result.stderr or result.stdout or "")[-800:],
     }
@@ -198,8 +232,21 @@ def main(argv=None):
     parser.add_argument("--workers", default="2,3,4")
     parser.add_argument("--threads", default="2,4,8")
     parser.add_argument("--scenario", default="student_browse")
+    parser.add_argument(
+        "--k6",
+        choices=("docker", "host"),
+        default="docker",
+        help="host runs a native k6 binary outside the Docker VM.",
+    )
+    parser.add_argument("--k6-binary", default="k6")
     parser.add_argument("--vus", type=int, default=50)
     parser.add_argument("--duration", default="2m")
+    parser.add_argument(
+        "--kpi",
+        choices=("gold", "silver"),
+        default="silver",
+        help="gold requires p95 < 1s on browse/heartbeat routes.",
+    )
     parser.add_argument("--repeats", type=int, default=0)
     parser.add_argument("--no-build", action="store_true")
     parser.add_argument("--skip-reconcile", action="store_true")
@@ -221,6 +268,14 @@ def main(argv=None):
             "docker compose ... run --rm app python manage.py "
             "seed_load_test_data --confirm-disposable --students N"
         )
+    if args.k6 == "host":
+        resolved = shutil.which(args.k6_binary)
+        if not resolved and not Path(args.k6_binary).is_file():
+            raise SystemExit(
+                "k6 binary %r was not found. Pass --k6-binary with a full path."
+                % args.k6_binary
+            )
+        args.k6_binary = resolved or args.k6_binary
 
     repeats = args.repeats or (3 if args.mode in ("acceptance", "final") else 1)
     workers = [int(item) for item in args.workers.split(",") if item.strip()]
@@ -236,7 +291,19 @@ def main(argv=None):
     if started.returncode != 0:
         print(started.stderr[-800:], file=sys.stderr)
         return 1
-    marker = check_marker(env)
+    marker = None
+    last_error = ""
+    deadline = time.time() + 90
+    while time.time() < deadline:
+        try:
+            marker = check_marker(env)
+            break
+        except Exception as error:  # PostgreSQL is still starting.
+            last_error = str(error)
+            time.sleep(2)
+    if marker is None:
+        print("marker check failed: %s" % last_error, file=sys.stderr)
+        return 1
     print("marker: %s" % marker)
 
     if not args.no_build:
@@ -286,9 +353,13 @@ def main(argv=None):
         "started_at": datetime.now(timezone.utc).isoformat(),
         "source": _source_fingerprint(),
         "k6_image": digest,
+        "k6_mode": args.k6,
+        "kpi": args.kpi,
         "database": env["POSTGRES_DB"],
         "cells": [],
     }
+    if args.k6 == "host":
+        report["k6_binary"] = _run([args.k6_binary, "version"]).stdout.strip()
 
     failed = 0
     for workers_count in workers:
@@ -327,6 +398,9 @@ def main(argv=None):
                     args.scenario,
                     args.vus,
                     args.duration,
+                    args.k6,
+                    args.k6_binary,
+                    args.kpi,
                 )
                 for repeat in range(repeats)
             ]
@@ -348,6 +422,8 @@ def main(argv=None):
                     "p99_ms": _median([item["p99_ms"] for item in runs]),
                     "rps": _median([item["rps"] for item in runs]),
                     "failed_rate": _median([item["failed_rate"] for item in runs]),
+                    "checks_passed": sum(item["checks_passed"] or 0 for item in runs),
+                    "checks_failed": sum(item["checks_failed"] or 0 for item in runs),
                     "runs": runs,
                     "reconcile": reconcile,
                 }

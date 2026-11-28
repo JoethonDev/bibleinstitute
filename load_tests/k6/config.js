@@ -7,6 +7,20 @@ import { SharedArray } from 'k6/data';
 const data = JSON.parse(open('./users.json'));
 
 export const students = new SharedArray('students', () => data.students || []);
+// Graduates have historical access only, so a quiz run must not pick them.
+export const activeStudents = new SharedArray('active_students', () =>
+  (data.students || []).filter((student) => !student.graduate),
+);
+
+// A targeted quiz run can supply students that are enrolled in the sample
+// offering and have not submitted that quiz yet. Generated locally; gitignored.
+let quizData = [];
+try {
+  quizData = JSON.parse(open('./quiz-users.json')) || [];
+} catch (error) {
+  quizData = [];
+}
+export const quizStudents = new SharedArray('quiz_students', () => quizData);
 export const PASSWORD = data.password || '';
 export const ADMIN = data.admin || {};
 export const STAFF = data.staff || {};
