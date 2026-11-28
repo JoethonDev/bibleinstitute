@@ -1,4 +1,5 @@
 {% load i18n %}
+{% with idp=preview|yesno:"preview-,," %}
 <div class="questions-container{% if not is_student %} aw-quiz-editor{% endif %}">
     {% for question in questions %}
         {% with counter=forloop.counter0 %}
@@ -10,25 +11,28 @@
                         <div class="aw-q-card">
                             <div class="aw-q-head">
                                 <span class="aw-q-num">{{ forloop.counter }}</span>
-                                <select id="question-{{ counter }}-type" name="questions[{{ counter }}][type]" class="aw-select question-type" aria-label="{% translate "Question Type" %}">
+                                <select id="{{ idp }}question-{{ counter }}-type" name="questions[{{ counter }}][type]" class="aw-select question-type" aria-label="{% translate "Question Type" %}">
                                     {% for type in question_types %}
                                         <option value="{{ type.0 }}" {% if question.type == type.0 %}selected{% endif %}>{% translate type.1 %}</option>
                                     {% endfor %}
                                 </select>
-                                <input id="question-{{ counter }}-grade" type="number" name="questions[{{ counter }}][grade]" class="aw-input aw-input--points" required value="{{ question.grade }}" min="0" aria-label="{% translate "Grade" %}">
+                                <input id="{{ idp }}question-{{ counter }}-grade" type="number" name="questions[{{ counter }}][grade]" class="aw-input aw-input--points" required value="{{ question.grade }}" min="0" aria-label="{% translate "Grade" %}">
                                 <button type="button" class="aw-icon-btn aw-ms-auto" data-action="remove-question" aria-label="{% translate "Delete" %}" title="{% translate "Delete" %}">
                                     <svg class="aw-ico" aria-hidden="true"><use href="#i-trash"></use></svg>
                                 </button>
                             </div>
                             <div class="aw-q-body">
                                 <div class="aw-field">
-                                    <label class="aw-field-label" for="question-{{ counter }}-name">{% translate "Question" %}</label>
-                                    <input id="question-{{ counter }}-name" type="text" value="{{ question.name }}" required class="aw-input" name="questions[{{ counter }}][name]" placeholder="{% translate "Question...?" %}">
+                                    <label class="aw-field-label" for="{{ idp }}question-{{ counter }}-name">{% translate "Question" %}</label>
+                                    <input id="{{ idp }}question-{{ counter }}-name" type="text" value="{{ question.name }}" required class="aw-input" name="questions[{{ counter }}][name]" placeholder="{% translate "Question...?" %}">
                                 </div>
                     {% else %}
                         <div class="sd-q-head">
                             <span class="sd-q-num">{{ forloop.counter }}.</span>
                             <p class="sd-q-text">{% translate "Question" %}: {{ question.name }}</p>
+                            {% if question.removed %}
+                            <span class="sd-chip">{% translate "Removed from quiz - not counted" %}</span>
+                            {% else %}
                             <span class="sd-q-pts">
                                 {% if question.is_graded %}
                                     {{ question.current_grade }}/{{ question.grade }}
@@ -37,6 +41,7 @@
                                 {% endif %}
                                 {% translate "Points" %}
                             </span>
+                            {% endif %}
                         </div>
                     {% endif %}
 
@@ -103,7 +108,7 @@
                                     </div>
                                 </div>
                             {% elif mode == "exam" or mode == "preview" %}
-                                <label class="fw-semibold mb-2 sd-chip sd-question-label"><i class="fas fa-arrow-up-wide-short"></i> {% translate "Order Events" %}</label>
+                                <span class="fw-semibold mb-2 sd-chip sd-question-label"><i class="fas fa-arrow-up-wide-short"></i> {% translate "Order Events" %}</span>
                                 <textarea class="form-control mb-2" name="questions[{{ counter }}][answer]" rows="4" data-structured-fallback data-structured-type="order_events" placeholder="{% translate 'Type the items in order, separated by |' %}"></textarea>
                                 <small class="form-text text-muted mb-2">{% translate "Without JavaScript, type the items in the correct order separated by |." %}</small>
                                 <div class="structured-list mb-2 w-100" data-order-item-list>
@@ -124,7 +129,7 @@
                                 {% endfor %}
                                 </div>
                             {% else %}
-                                <label class="form-label fw-semibold text-secondary mb-2">{% translate "Order Events" %}</label>
+                                <span class="form-label fw-semibold text-secondary mb-2">{% translate "Order Events" %}</span>
                                 {% if question.submitted_answer_payload %}
                                     <ol class="mb-0">
                                         {% for item in question.submitted_answer_payload %}
@@ -166,13 +171,13 @@
                                     </div>
                                 </div>
                             {% elif mode == "exam" or mode == "preview" %}
-                                <label class="fw-semibold mb-2 sd-chip sd-question-label"><i class="fas fa-link"></i> {% translate "Match Related" %}</label>
+                                <span class="fw-semibold mb-2 sd-chip sd-question-label"><i class="fas fa-link"></i> {% translate "Match Related" %}</span>
                                 <textarea class="form-control mb-2" name="questions[{{ counter }}][answer]" rows="4" data-structured-fallback data-structured-type="match_related" placeholder="{% translate 'Type each pair as Left = Right, one per line' %}"></textarea>
                                 <small class="form-text text-muted mb-2">{% translate "Without JavaScript, type each pair as Left = Right on its own line." %}</small>
                                 {% for pair in question.exam_pairs %}
                                     <div class="sd-match-row" data-match-item-row data-match-left="{{ pair.left }}">
                                         <span class="sd-match-key">{{ pair.left }}</span>
-                                        <select class="sd-match-select" data-match-select data-match-left-label="{{ pair.left }}" data-match-options='{{ question.exam_right_options_json|default:"[]"|escapejs }}' data-match-placeholder='{% translate "Select match" %}'>
+                                        <select class="sd-match-select" data-match-select data-match-left-label="{{ pair.left }}" data-match-options='{{ question.exam_right_options_json|default:"[]"|escapejs }}' data-match-placeholder='{% translate "Select match" %}' aria-label="{{ pair.left }} - {% translate 'Select match' %}">
                                             <option value="">{% translate "Select match" %}</option>
                                             {% for candidate in question.exam_right_options %}
                                                 <option value="{{ candidate }}">{{ candidate }}</option>
@@ -181,10 +186,16 @@
                                     </div>
                                 {% endfor %}
                             {% else %}
-                                <label class="form-label fw-semibold text-secondary mb-2">{% translate "Match Related" %}</label>
+                                <span class="form-label fw-semibold text-secondary mb-2">{% translate "Match Related" %}</span>
                                 {% if question.submitted_answer_payload %}
                                     <div class="table-responsive">
                                         <table class="table table-sm mb-0">
+                                            <thead>
+                                                <tr>
+                                                    <th scope="col" class="visually-hidden">{% translate "Left item" %}</th>
+                                                    <th scope="col" class="visually-hidden">{% translate "Matched item" %}</th>
+                                                </tr>
+                                            </thead>
                                             <tbody>
                                                 {% for left, right in question.submitted_answer_payload.items %}
                                                     <tr>
@@ -200,6 +211,12 @@
                                 {% else %}
                                     <div class="table-responsive">
                                         <table class="table table-sm mb-0">
+                                            <thead>
+                                                <tr>
+                                                    <th scope="col" class="visually-hidden">{% translate "Left item" %}</th>
+                                                    <th scope="col" class="visually-hidden">{% translate "Matched item" %}</th>
+                                                </tr>
+                                            </thead>
                                             <tbody>
                                                 {% for left, right in question.answer_payload.items %}
                                                     <tr>
@@ -214,19 +231,19 @@
                             {% endif %}
 
                         {% elif question.type == "complete" %}
-                            <label class="form-label fw-semibold text-secondary" for="question-{{ counter }}-answer-input">{% translate "Answer" %}</label>
+                            <label class="form-label fw-semibold text-secondary" for="{{ idp }}question-{{ counter }}-answer-input">{% translate "Answer" %}</label>
                             {% if not is_student and mode == "edit" %}
-                                <input id="question-{{ counter }}-answer-input" class="aw-input" type="text" disabled placeholder="{% translate "Student will complete this..." %}">
+                                <input id="{{ idp }}question-{{ counter }}-answer-input" class="aw-input" type="text" disabled placeholder="{% translate "Student will complete this..." %}">
                             {% else %}
-                                <input class="form-control w-100" type="text" name="questions[{{ counter }}][answer]" value="{{ question.submitted_answer|default:'' }}" {% if mode == "view" or mode == "closed_unsolved" %}disabled readonly{% endif %}>
+                                <input id="{{ idp }}question-{{ counter }}-answer-input" class="form-control w-100" type="text" name="questions[{{ counter }}][answer]" value="{{ question.submitted_answer|default:'' }}" {% if mode == "view" or mode == "closed_unsolved" %}disabled readonly{% endif %}>
                             {% endif %}
                             
                         {% elif question.type == "written" %}
-                            <label class="form-label fw-semibold text-secondary" for="question-{{ counter }}-answer-input">{% translate "Answer" %}</label>
+                            <label class="form-label fw-semibold text-secondary" for="{{ idp }}question-{{ counter }}-answer-input">{% translate "Answer" %}</label>
                             {% if not is_student and mode == "edit" %}
-                                <textarea id="question-{{ counter }}-answer-input" class="aw-textarea" rows="4" disabled placeholder="{% translate "Student will write their answer here..." %}"></textarea>
+                                <textarea id="{{ idp }}question-{{ counter }}-answer-input" class="aw-textarea" rows="4" disabled placeholder="{% translate "Student will write their answer here..." %}"></textarea>
                             {% else %}
-                                <textarea class="form-control w-100" rows="4" name="questions[{{ counter }}][answer]" {% if mode == "view" or mode == "closed_unsolved" %}disabled readonly{% endif %}>{{ question.submitted_answer|default:'' }}</textarea>
+                                <textarea id="{{ idp }}question-{{ counter }}-answer-input" class="form-control w-100" rows="4" name="questions[{{ counter }}][answer]" {% if mode == "view" or mode == "closed_unsolved" %}disabled readonly{% endif %}>{{ question.submitted_answer|default:'' }}</textarea>
                             {% endif %}
                         {% endif %}
                     </div>
@@ -236,10 +253,10 @@
                     {% if answers_released or mode != "closed_unsolved" and not is_student or mode != "closed_unsolved" and exam_taken %}
                         {% if question.type == "order_events" %}
                             <div class="sd-answer-reveal">
-                                <label class="fw-semibold mb-2 sd-chip sd-answer-label">
+                                <span class="fw-semibold mb-2 sd-chip sd-answer-label">
                                     <i class="fas fa-check-circle"></i>
                                     {% translate "Correct Answer:" %}
-                                </label>
+                                </span>
                                 <ol class="mb-0 ps-3 sd-answer-list">
                                     {% for item in question.answer_payload %}
                                         <li>{{ item }}</li>
@@ -249,10 +266,10 @@
 
                         {% elif question.type == "match_related" %}
                             <div class="sd-answer-reveal">
-                                <label class="fw-semibold mb-2 sd-chip sd-answer-label">
+                                <span class="fw-semibold mb-2 sd-chip sd-answer-label">
                                     <i class="fas fa-check-circle"></i>
                                     {% translate "Correct Answer:" %}
-                                </label>
+                                </span>
                                 <ul class="mb-0 ps-3 sd-answer-list">
                                     {% for left, right in question.answer_payload.items %}
                                         <li>{{ left }} - {{ right }}</li>
@@ -262,17 +279,17 @@
 
                         {% elif question.auto_grade or mode == "edit" and question.type != "written" %}
                             <div class="sd-answer-reveal">
-                                <label class="fw-semibold mb-2 sd-chip sd-answer-label" for="answer_{{ counter }}">
+                                <label class="fw-semibold mb-2 sd-chip sd-answer-label" for="{{ idp }}answer_{{ counter }}">
                                     <i class="fas fa-check-circle"></i>
                                     {% translate "Correct Answer:" %}
                                 </label>
-                                <input class="form-control" id="answer_{{ counter }}" value="{{ question.correct_answer|default:'' }}"
+                                <input class="form-control" id="{{ idp }}answer_{{ counter }}" value="{{ question.correct_answer|default:'' }}"
                                     {% if mode == "edit" %} name="questions[{{ counter }}][answer]" {% endif %}
                                     {% if mode == "view" %} disabled readonly {% endif %}>
                             </div>
                         
                         {% elif mode == 'view' %}
-                            {% if not is_student and can_correct_grade %}
+                            {% if not is_student and can_correct_grade and not question.removed %}
                                 <div class="sd-manual-grade">
                                     <label for="manual_grade_{{ counter }}" class="fw-semibold mb-2 sd-manual-grade-label">
                                         <i class="fas fa-pencil"></i>
@@ -284,7 +301,9 @@
                                 <div class="sd-review-note">
                                     <p class="fw-semibold mb-0 d-flex align-items-center">
                                         <i class="fas fa-circle-info me-2"></i>
-                                        {% if question.is_graded %} 
+                                        {% if question.removed %}
+                                            {% translate "Removed from quiz - not counted" %}
+                                        {% elif question.is_graded %}
                                             {% translate "Question graded" %}
                                         {% else %}
                                             {% translate "Question under review" %}
@@ -300,3 +319,4 @@
         {% endwith %}
     {% endfor %}
 </div>
+{% endwith %}

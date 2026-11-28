@@ -95,7 +95,7 @@
       <p dir="auto">{% if quiz.quiz_type %}{% if request.LANGUAGE_CODE == 'ar' %}{{ quiz.quiz_type.name_ar }}{% else %}{{ quiz.quiz_type.name_en }}{% endif %}{% else %}{% translate "Course quiz" %}{% endif %}</p>
       <div class="sn-inline-meta">
         <span><svg class="sn-ico" aria-hidden="true"><use href="#i-grid"></use></svg>{% blocktrans count count=question_count %}{{ count }} question{% plural %}{{ count }} questions{% endblocktrans %}</span>
-        <span><svg class="sn-ico" aria-hidden="true"><use href="#i-clock"></use></svg>{% blocktrans count minutes=quiz.duration_minutes %}{{ minutes }} minute{% plural %}{{ minutes }} minutes{% endblocktrans %}</span>
+        <span><svg class="sn-ico" aria-hidden="true"><use href="#i-clock"></use></svg>{% if quiz.duration_minutes %}{% blocktrans count minutes=quiz.duration_minutes %}{{ minutes }} minute{% plural %}{{ minutes }} minutes{% endblocktrans %}{% else %}{% translate "No time limit" %}{% endif %}</span>
         <span><svg class="sn-ico" aria-hidden="true"><use href="#i-award"></use></svg>{% blocktrans count count=quiz.total_grade %}{{ count }} point{% plural %}{{ count }} points{% endblocktrans %}</span>
       </div>
     </div>
@@ -106,7 +106,7 @@
     </div>
     {% if mode == "ready" %}
     <div class="sn-quiz-start">
-      <div><b>{% translate "Ready when you are." %}</b><span>{% blocktrans with minutes=quiz.duration_minutes date=quiz_closing_label %}The timer begins when you start. You have {{ minutes }} minutes or until {{ date }}, whichever comes first.{% endblocktrans %}</span></div>
+      <div><b>{% translate "Ready when you are." %}</b>{% if quiz.duration_minutes %}<span>{% blocktrans with minutes=quiz.duration_minutes date=quiz_closing_label %}The timer begins when you start. You have {{ minutes }} minutes or until {{ date }}, whichever comes first.{% endblocktrans %}</span>{% else %}<span>{% blocktrans with date=quiz_closing_label %}The timer begins when you start. Your attempt ends when the quiz closes at {{ date }}.{% endblocktrans %}</span>{% endif %}</div>
       <form method="post" action="{{ quiz_start_url }}">{% csrf_token %}<button class="sn-btn sn-btn--gold" type="submit"><svg class="sn-ico" aria-hidden="true"><use href="#i-play"></use></svg>{% translate "Start quiz" %}</button></form>
     </div>
     {% endif %}

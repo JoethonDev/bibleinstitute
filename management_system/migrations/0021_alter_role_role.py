@@ -57,7 +57,7 @@ def reverse_roles(apps, schema_editor):
     try:
         student_role = Role.objects.get(role="student")
         junior_role = Role.objects.get(role="junior")
-        senior_role = Role.objects.get(role="senior")
+        Role.objects.get(role="senior")
         User.objects.filter(role=student_role).update(role=junior_role)
     except Role.DoesNotExist:
         pass

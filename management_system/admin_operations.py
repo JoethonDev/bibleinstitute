@@ -60,6 +60,7 @@ TERMINAL_STATUSES = frozenset({
 DOWNLOADABLE_EXPORT_KINDS = frozenset({
     AdminOperationJob.Kind.EVALUATION_EXPORT,
     AdminOperationJob.Kind.GRADES_REPORT_EXPORT,
+    AdminOperationJob.Kind.GRADES_MATRIX_EXPORT,
     AdminOperationJob.Kind.QUIZ_DETAIL_EXPORT,
     AdminOperationJob.Kind.QUIZ_SUMMARY_EXPORT,
 })
@@ -93,8 +94,10 @@ CONTENT_OPERATION_KINDS = frozenset({
         AdminOperationJob.Kind.QUIZ_SUMMARY_EXPORT,
         AdminOperationJob.Kind.EVALUATION_EXPORT,
         AdminOperationJob.Kind.GRADES_REPORT_EXPORT,
+        AdminOperationJob.Kind.GRADES_MATRIX_EXPORT,
         AdminOperationJob.Kind.STORAGE_RENAME,
         AdminOperationJob.Kind.STORAGE_USAGE_REFRESH,
+        AdminOperationJob.Kind.NOTIFICATION_WITHDRAWAL,
 })
 
 

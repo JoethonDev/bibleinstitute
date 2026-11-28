@@ -84,21 +84,6 @@ def ensure_current_link_token(user: User) -> tuple[TelegramLinkToken, str]:
         raise TelegramLinkError(_("A Telegram linking request is already being prepared. Try again.")) from exc
 
 
-@transaction.atomic
-def regenerate_link_token(user: User) -> tuple[TelegramLinkToken, str]:
-    """Revoke the unused token and issue one new short-lived token."""
-    locked_user = _lock_user(user.pk)
-    if not is_eligible_user(locked_user):
-        raise TelegramLinkError(_("This LMS account is not eligible for Telegram linking."))
-    now = timezone.now()
-    TelegramLinkToken.objects.select_for_update().filter(
-        user=locked_user,
-        used_at__isnull=True,
-        revoked_at__isnull=True,
-    ).update(revoked_at=now)
-    return _new_link_token(locked_user)
-
-
 def current_telegram_link(user: User) -> tuple[TelegramAccount | None, str | None]:
     """Return the user's linked account and safe website-ready deep link data."""
     account = TelegramAccount.objects.filter(user=user, is_active=True).first()
@@ -195,21 +180,14 @@ def _eligible_phone_matches(phone: str) -> list[User]:
     normalized = normalize_phone(phone)
     if not normalized:
         raise TelegramLinkError(_("The shared phone number is invalid or ambiguous. Contact support."))
-    matches = []
-    candidates = (
+    return list(
         User.objects.filter(
-            phone__isnull=False,
+            phone_normalized=normalized,
             is_active=True,
             application_status="active",
             role__role__in=TELEGRAM_LINKABLE_ROLES,
-        )
-        .only("id", "phone")
-        .iterator(chunk_size=500)
+        ).only("id", "phone")
     )
-    for candidate in candidates:
-        if normalize_phone(candidate.phone) == normalized:
-            matches.append(candidate)
-    return matches
 
 
 def link_with_phone(phone: str, telegram_user_id: int, telegram_chat_id: int) -> TelegramAccount:

@@ -27,17 +27,29 @@ def normalize_username(value: str) -> str:
     return unicodedata.normalize("NFKC", value).strip().lower()
 
 
-def parse_strict_bool(value: object, *, default: bool = False) -> bool:
-    """Return a real JSON boolean, rejecting truthy strings/numbers/lists.
+TRUE_TEXT = frozenset({"1", "true", "yes", "on"})
+FALSE_TEXT = frozenset({"0", "false", "no", "off"})
 
-    A value such as the string ``"false"`` must never widen a signed selection,
-    so coercion errors are surfaced to the caller instead of being swallowed.
+
+def parse_bool(value: object, *, default: bool = False, text: bool = False) -> bool:
+    """One boolean rule for JSON bodies and HTML form input.
+
+    ``text=False`` accepts only a real JSON boolean, so a signed selection can
+    never be widened by the string ``"true"``. ``text=True`` also accepts the
+    HTML checkbox spellings. ``None`` returns ``default``; anything else raises
+    ``ValueError`` for the boundary to translate into a 400.
     """
 
     if value is None:
         return default
     if isinstance(value, bool):
         return value
+    if text and isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in TRUE_TEXT:
+            return True
+        if normalized in FALSE_TEXT:
+            return False
     raise ValueError("Expected a boolean value")
 
 def normalize_phone(value: str) -> str | None:

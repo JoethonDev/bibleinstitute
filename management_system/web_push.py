@@ -8,20 +8,19 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Exists, F, OuterRef
+from django.db.models import Exists, F, OuterRef, Q
 from django.urls import NoReverseMatch, reverse
 from django.utils import timezone, translation
 from django.utils.translation import gettext as _
 
 from pywebpush import WebPushException, webpush
 
-from .models import StudentNotification, WebPushDelivery, WebPushSubscription
+from .models import Grade, QuizSettings, StudentNotification, WebPushDelivery, WebPushSubscription
 
 logger = logging.getLogger(__name__)
 SCAN_LIMIT = 1000
 MAX_ATTEMPTS = 3
 RETRY_DELAYS = (60, 300, 900)
-SAFE_URL_PREFIX = "/"
 
 
 def _configured() -> bool:
@@ -98,11 +97,18 @@ def _active_delivery_scan():
     return StudentNotification.objects.filter(
         student__is_active=True,
         student__role__role="student",
+        student__application_status="active",
         cancelled_at__isnull=True,
         withdrawn_at__isnull=True,
         scheduled_for__lte=timezone.now(),
         push_expires_at__gt=timezone.now(),
-    ).filter(Exists(missing_subscription))
+    ).filter(Exists(missing_subscription)).exclude(
+        notification_type=StudentNotification.NotificationType.QUIZ_REMINDER,
+        student__quiz_reminders_enabled=False,
+    ).exclude(
+        notification_type=StudentNotification.NotificationType.QUIZ_REMINDER,
+        quiz__reminders_enabled=False,
+    ).filter(web_push_withdrawn_at__isnull=True, is_manual_redelivery=False)
 
 
 def _materialize_due(limit: int) -> int:
@@ -126,6 +132,7 @@ def _materialize_due(limit: int) -> int:
             subscription
             for subscription in notification.student.web_push_subscriptions.all()
             if subscription.is_active and subscription.disabled_at is None
+            and subscription.enabled_at <= notification.created_at
         ]
         for subscription in subscriptions:
             if len(rows) >= SCAN_LIMIT:
@@ -175,24 +182,57 @@ def _recover_stale() -> int:
 
 def _claim_due(limit: int) -> list[WebPushDelivery]:
     now = timezone.now()
+    reminders_enabled = QuizSettings.load().exam_reminders_enabled
+    graded_reminder = Grade.objects.filter(
+        user_id=OuterRef("notification__student_id"),
+        quiz_id=OuterRef("notification__quiz_id"),
+    )
     with transaction.atomic():
-        candidate_ids = list(
+        candidates = (
             WebPushDelivery.objects.filter(
                 status=WebPushDelivery.Status.QUEUED,
                 next_attempt_at__lte=now,
                 attempt_count__lt=MAX_ATTEMPTS,
                 notification__cancelled_at__isnull=True,
                 notification__withdrawn_at__isnull=True,
+                notification__web_push_withdrawn_at__isnull=True,
                 notification__scheduled_for__lte=now,
                 notification__push_expires_at__gt=now,
                 notification__created_at__gte=F("subscription__enabled_at"),
                 notification__student__is_active=True,
                 notification__student__role__role="student",
+                notification__student__application_status="active",
                 subscription__is_active=True,
                 subscription__disabled_at__isnull=True,
                 subscription__user_id=F("notification__student_id"),
             )
-            .order_by("next_attempt_at", "pk")
+            .exclude(
+                notification__notification_type=StudentNotification.NotificationType.QUIZ_REMINDER,
+                notification__student__quiz_reminders_enabled=False,
+            )
+            .exclude(
+                notification__notification_type=StudentNotification.NotificationType.QUIZ_REMINDER,
+                notification__quiz__reminders_enabled=False,
+            )
+        )
+        reminder_type = StudentNotification.NotificationType.QUIZ_REMINDER
+        if reminders_enabled:
+            # Recheck the submission rule at the send boundary: a student who
+            # submitted after the reminder row was created must not receive it.
+            candidates = candidates.filter(
+                (
+                    Q(notification__notification_type=reminder_type)
+                    & Q(notification__quiz__isnull=False)
+                    & ~Exists(graded_reminder)
+                )
+                | ~Q(notification__notification_type=reminder_type)
+            )
+        else:
+            candidates = candidates.exclude(
+                notification__notification_type=reminder_type
+            )
+        candidate_ids = list(
+            candidates.order_by("next_attempt_at", "pk")
             .values_list("pk", flat=True)[: max(1, min(limit, SCAN_LIMIT))]
         )
         if not candidate_ids:
@@ -242,9 +282,74 @@ def _mark_retry(delivery: WebPushDelivery, code: str, message: str, now) -> None
     )
 
 
+def _skip_delivery(delivery: WebPushDelivery, code: str, message: str, now) -> bool:
+    delivery.status = WebPushDelivery.Status.SKIPPED
+    delivery.error_code = code
+    delivery.error_message = message
+    delivery.next_attempt_at = now
+    delivery.updated_at = now
+    delivery.save(
+        update_fields=[
+            "status",
+            "error_code",
+            "error_message",
+            "next_attempt_at",
+            "updated_at",
+        ]
+    )
+    return False
+
+
 def _send_one(delivery: WebPushDelivery) -> bool:
     now = timezone.now()
+    notification = delivery.notification
+    # The claim committed before this call; re-read only the withdrawal state so
+    # a withdrawal that landed after the claim is not missed by a stale cache.
+    fresh_state = StudentNotification.objects.filter(
+        pk=delivery.notification_id,
+    ).values_list("web_push_withdrawn_at", "cancelled_at").first()
+    if fresh_state is None or fresh_state[0] is not None or fresh_state[1] is not None:
+        return _skip_delivery(
+            delivery,
+            "notification_withdrawn",
+            "The web push notification was withdrawn before delivery.",
+            now,
+        )
+    if notification.web_push_withdrawn_at is not None:
+        return _skip_delivery(
+            delivery,
+            "notification_withdrawn",
+            "The web push notification was withdrawn before delivery.",
+            now,
+        )
+    if (
+        notification.notification_type == StudentNotification.NotificationType.QUIZ_REMINDER
+        and notification.quiz_id
+        and Grade.objects.filter(
+            user_id=notification.student_id,
+            quiz_id=notification.quiz_id,
+        ).exists()
+    ):
+        # Submission can land between claiming and sending; drop the reminder.
+        return _skip_delivery(
+            delivery,
+            "reminder_not_applicable",
+            "The student already submitted this exam.",
+            now,
+        )
     try:
+        from .utils.network import public_https_endpoint
+
+        if not public_https_endpoint(delivery.subscription.endpoint):
+            # A DNS failure can be transient; retry under the existing delivery
+            # backoff instead of permanently disabling the subscription.
+            _mark_retry(
+                delivery,
+                "unsafe_endpoint",
+                "The push endpoint could not be verified as public.",
+                now,
+            )
+            return False
         webpush(
             subscription_info=_subscription_info(delivery.subscription),
             data=_payload(delivery.notification, delivery.subscription.language),
@@ -254,7 +359,15 @@ def _send_one(delivery: WebPushDelivery) -> bool:
                 or f"mailto:{settings.DEFAULT_FROM_EMAIL}"
             },
             timeout=settings.WEB_PUSH_TIMEOUT_SECONDS,
-            ttl=24 * 60 * 60,
+            # The browser must not display an exam notification after its own
+            # expiry; keep the shorter of the payload lifetime and 24 hours.
+            ttl=max(
+                1,
+                min(
+                    24 * 60 * 60,
+                    int((notification.push_expires_at - now).total_seconds()),
+                ),
+            ),
         )
     except WebPushException as exc:
         status_code = getattr(exc, "status_code", None)
@@ -343,11 +456,14 @@ def dispatch_due_web_push(*, limit: int = SCAN_LIMIT) -> dict[str, int]:
         min(max(1, int(limit)), settings.WEB_PUSH_BATCH_SIZE)
     )
     delivered = failed = retried = 0
+    skipped = expired
     for delivery in deliveries:
         if _send_one(delivery):
             delivered += 1
         elif delivery.status == WebPushDelivery.Status.FAILED:
             failed += 1
+        elif delivery.status == WebPushDelivery.Status.SKIPPED:
+            skipped += 1
         else:
             retried += 1
     totals = {
@@ -355,7 +471,7 @@ def dispatch_due_web_push(*, limit: int = SCAN_LIMIT) -> dict[str, int]:
         "delivered": delivered,
         "failed": failed,
         "retried": retried,
-        "skipped": expired,
+        "skipped": skipped,
     }
     if any(totals.values()):
         logger.info(

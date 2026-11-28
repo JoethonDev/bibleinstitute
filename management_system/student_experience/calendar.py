@@ -6,7 +6,7 @@ import re
 from django.db.models import Subquery
 from django.utils import formats, timezone
 
-from ..calendar_grid import build_month_agenda, build_month_grid
+from ..calendar_grid import build_month_agenda, build_month_grid, weekday_header_labels
 from ..models import AcademicYearLevelMeeting, Enrollment
 from ..utils.student_data import student_calendar_data
 from .mode import is_management_student_view
@@ -87,10 +87,7 @@ def build_calendar_context(request) -> dict:
         return {
             "calendar": None,
             "next_meeting": next_meeting,
-            "weekdays": [
-                formats.date_format(date(2000, 1, 2) + timedelta(days=offset), "D")
-                for offset in range(7)
-            ],
+            "weekdays": weekday_header_labels(6),
         }
 
     selected_month = date.fromisoformat(f"{data['month']}-01")
@@ -176,8 +173,5 @@ def build_calendar_context(request) -> dict:
             ],
         },
         "next_meeting": next_meeting,
-        "weekdays": [
-            formats.date_format(date(2000, 1, 2) + timedelta(days=offset), "D")
-            for offset in range(7)
-        ],
+        "weekdays": weekday_header_labels(6),
     }

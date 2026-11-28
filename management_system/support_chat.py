@@ -17,6 +17,7 @@ import os
 import re
 
 from django.conf import settings
+from django.core.cache import cache
 from django.db import transaction
 from django.db.models import Q, QuerySet
 from django.http import Http404, HttpResponse, StreamingHttpResponse
@@ -89,17 +90,6 @@ def visible_messages(conversation) -> QuerySet:
         .exclude(content_type=TelegramMessage.ContentType.DIGEST)
         .filter(student_deleted_at__isnull=True)
         .order_by("-created_at", "-pk")
-    )
-
-
-def latest_message_id(conversation) -> int:
-    if conversation is None:
-        return 0
-    return (
-        visible_messages(conversation)
-        .values_list("pk", flat=True)
-        .first()
-        or 0
     )
 
 
@@ -295,7 +285,8 @@ def send_student_message(
             else:
                 _store_attachment(stored, spec, upload)
 
-    _enqueue_admin_digest(stored.pk)
+    if allow_admin_digest(user):
+        _enqueue_admin_digest(stored.pk)
     return stored
 
 
@@ -401,6 +392,34 @@ def chat_storage_configured() -> bool:
     return bool(_support_bucket_name())
 
 
+CHAT_SEND_LIMIT = 20
+CHAT_DIGEST_LIMIT = 3
+CHAT_RATE_WINDOW_SECONDS = 60
+
+
+def _under_rate_limit(key: str, limit: int) -> bool:
+    # A cache outage must not block the support channel; this is an abuse
+    # control, not an authorization decision.
+    try:
+        if cache.add(key, 1, timeout=CHAT_RATE_WINDOW_SECONDS):
+            return True
+        count = cache.incr(key)
+    except Exception:
+        logger.warning("support chat rate limiter unavailable", exc_info=True)
+        return True
+    return count is None or count <= limit
+
+
+def allow_student_send(user) -> bool:
+    """Bound one account's message burst."""
+    return _under_rate_limit(f"support-chat:send:{user.pk}", CHAT_SEND_LIMIT)
+
+
+def allow_admin_digest(user) -> bool:
+    """Coalesce Telegram admin alerts above a small per-minute burst."""
+    return _under_rate_limit(f"support-chat:digest:{user.pk}", CHAT_DIGEST_LIMIT)
+
+
 def _enqueue_admin_digest(message_id: int) -> None:
     """Tell the Telegram-linked admins about a website message, best effort.
 
@@ -416,7 +435,6 @@ def _enqueue_admin_digest(message_id: int) -> None:
             "support chat admin digest not queued",
             extra={"event": "support_chat_digest_enqueue_failed", "message_id": message_id},
         )
-
 
 def _enqueue_support_digest_delete(message_id: int) -> None:
     """Remove the Telegram digest copies after a student hides a message."""

@@ -19,6 +19,7 @@ from django.utils.translation import gettext as _
 
 from .media_processing import (
     ACTIVE_WORKER_STATUSES,
+    ATTACHMENT_RETRY_LEASE_SECONDS,
     MAX_AUTOMATION_UPLOAD_FILES,
     MediaProcessingPhase,
     MediaProcessingStatus,
@@ -32,7 +33,6 @@ from .media_processing import (
     claim_queued_job,
     cleanup_job_workdirs,
     finish_attachment_retry,
-    is_retryable_media_failure,
     is_automation_job,
     media_worker_id,
     publish_automation_lesson,
@@ -286,16 +286,6 @@ class MediaProgressReporter:
                 )
 
 
-def enqueue_media_job(public_id) -> None:
-    """Enqueue one job explicitly on the dedicated media queue."""
-    process_media_job.apply_async(args=[str(public_id)], queue="media")
-
-
-def enqueue_media_attachment_retry(public_id) -> None:
-    """Queue a lesson-attachment-only retry without retaining the source."""
-    retry_media_attachment.apply_async(args=[str(public_id)], queue="media")
-
-
 def enqueue_media_cleanup(public_id, job_ids: list[str], *, countdown: int = 0) -> None:
     """Queue exact cleanup on the worker that owns the private work directory."""
     cleanup_media_upload.apply_async(
@@ -432,6 +422,9 @@ def process_media_job(self, public_id: str):
             try:
                 delete_object_exact(job.source_key)
                 staging_deleted = True
+                MediaProcessingJob.objects.filter(
+                    pk=job.pk, staging_deleted_at__isnull=True
+                ).update(staging_deleted_at=now)
             except Exception as exc:
                 staging_error = exc
 
@@ -573,6 +566,8 @@ def process_media_job(self, public_id: str):
 
 
 @shared_task(
+    acks_late=True,
+    reject_on_worker_lost=True,
     name="management_system.media_tasks.retry_media_attachment",
 )
 def retry_media_attachment(public_id: str):
@@ -1094,15 +1089,39 @@ def recover_pending_media_jobs(limit: int = 100):
 
     grace = timedelta(seconds=60)
     heartbeat_grace = timedelta(seconds=120)
-    pending_ids = list(
-        MediaProcessingJob.objects.filter(
-            Q(status__in=[MediaProcessingStatus.QUEUED, MediaProcessingStatus.PROCESSING])
-            | Q(
-                status__in=[MediaProcessingStatus.UPLOADING, MediaProcessingStatus.VERIFYING],
-                stop_requested_at__isnull=False,
-            )
-        ).order_by("pk").values_list("pk", flat=True)[:limit]
+    pending_filter = (
+        Q(status=MediaProcessingStatus.QUEUED, last_dispatched_at__isnull=True)
+        | Q(status=MediaProcessingStatus.QUEUED, last_dispatched_at__lte=now - grace)
+        | Q(status__in=ACTIVE_WORKER_STATUSES, last_heartbeat_at__isnull=True)
+        | Q(status__in=ACTIVE_WORKER_STATUSES, last_heartbeat_at__lte=now - heartbeat_grace)
+        | Q(
+            status__in=[MediaProcessingStatus.UPLOADING, MediaProcessingStatus.VERIFYING],
+            stop_requested_at__isnull=False,
+        )
     )
+    pending_ids = list(
+        MediaProcessingJob.objects.filter(pending_filter)
+        .order_by("pk")
+        .values_list("pk", flat=True)[:limit]
+    )
+    if client is not None:
+        fresh_limit = max(0, limit - len(pending_ids))
+        if fresh_limit:
+            for fresh_id, worker in (
+                MediaProcessingJob.objects.filter(
+                    status__in=ACTIVE_WORKER_STATUSES,
+                    last_heartbeat_at__gt=now - heartbeat_grace,
+                )
+                .order_by("pk")
+                .values_list("pk", "worker_id")[:fresh_limit]
+            ):
+                if (
+                    worker
+                    and worker != media_worker_id()
+                    and media_worker_liveness(worker) is False
+                    and fresh_id not in pending_ids
+                ):
+                    pending_ids.append(fresh_id)
     for job_id in pending_ids:
         job = MediaProcessingJob.objects.filter(pk=job_id).first()
         if job is None:
@@ -1162,7 +1181,7 @@ def recover_pending_media_jobs(limit: int = 100):
         ).order_by("pk").values_list("public_id", flat=True)[:limit]
     )
     for cleanup_id in cleanup_ids:
-        cleanup_snapshot = MediaProcessingJob.objects.filter(pk=cleanup_id).first()
+        cleanup_snapshot = MediaProcessingJob.objects.filter(public_id=cleanup_id).first()
         if cleanup_snapshot is None:
             continue
         group_ids = cleanup_snapshot.cleanup_group_ids or [str(cleanup_snapshot.public_id)]
@@ -1172,7 +1191,7 @@ def recover_pending_media_jobs(limit: int = 100):
                 .filter(public_id__in=group_ids)
                 .order_by("pk")
             )
-            cleanup_job = next((job for job in group if job.pk == cleanup_id), None)
+            cleanup_job = next((job for job in group if job.public_id == cleanup_id), None)
             if cleanup_job is None:
                 continue
             if not group or all(item.cleanup_status == MediaCleanupStatus.COMPLETE for item in group):
@@ -1219,7 +1238,40 @@ def recover_pending_media_jobs(limit: int = 100):
             )
             cleanup_queued_count += 1
 
-    if queued_count or failed_count or cleanup_queued_count:
+    attachment_stale_before = now - timedelta(seconds=ATTACHMENT_RETRY_LEASE_SECONDS)
+    attachment_ids = list(
+        MediaProcessingJob.objects.filter(
+            Q(last_heartbeat_at__isnull=True)
+            | Q(last_heartbeat_at__lte=attachment_stale_before),
+            status=MediaProcessingStatus.SUCCEEDED,
+            attachment_status=MediaAttachmentStatus.PENDING,
+            cleanup_status=MediaCleanupStatus.NOT_REQUESTED,
+        ).order_by("pk").values_list("public_id", flat=True)[:limit]
+    )
+    for job_id in attachment_ids:
+        retry_media_attachment.apply_async(args=[str(job_id)], queue="media")
+    attachment_recovered = len(attachment_ids)
+
+    publication_rows = list(
+        MediaProcessingJob.objects.filter(
+            status=MediaProcessingStatus.SUCCEEDED,
+            error_code=PUBLICATION_PENDING_ERROR,
+            finished_at__lte=now - grace,
+        ).order_by("pk").only("public_id", "lesson_id")[:limit]
+    )
+    publication_recovered = 0
+    for pending in publication_rows:
+        # A sibling file may still be encoding; publishing it now would mark
+        # the lesson as failed until the last file finishes.
+        if pending.lesson_id and automation_lesson_media_complete(
+            pending.lesson_id, exclude_job_id=pending.pk
+        ):
+            retry_automation_publication.apply_async(
+                args=[str(pending.public_id)], queue="media"
+            )
+            publication_recovered += 1
+
+    if queued_count or failed_count or cleanup_queued_count or attachment_recovered or publication_recovered:
         logger.info(
             "pending media jobs recovered",
             extra={
@@ -1227,9 +1279,17 @@ def recover_pending_media_jobs(limit: int = 100):
                 "queued": queued_count,
                 "failed": failed_count,
                 "cleanup_queued": cleanup_queued_count,
+                "attachment_recovered": attachment_recovered,
+                "publication_recovered": publication_recovered,
             },
         )
-    return {"queued": queued_count, "failed": failed_count, "cleanup_queued": cleanup_queued_count}
+    return {
+        "queued": queued_count,
+        "failed": failed_count,
+        "cleanup_queued": cleanup_queued_count,
+        "attachment_recovered": attachment_recovered,
+        "publication_recovered": publication_recovered,
+    }
 
 
 @shared_task(
@@ -1244,6 +1304,8 @@ def retry_automation_publication(public_id: str):
     ).first()
     if job is None or not is_automation_job(job):
         return {"status": "ignored", "public_id": str(public_id)}
+    if not automation_lesson_media_complete(job.lesson_id, exclude_job_id=job.pk):
+        return {"status": "waiting", "public_id": str(public_id)}
     try:
         publish_automation_lesson(job.pk)
     except Exception:
@@ -1256,8 +1318,6 @@ def retry_automation_publication(public_id: str):
 
 
 __all__ = [
-    "enqueue_media_job",
-    "enqueue_media_attachment_retry",
     "process_media_job",
     "cleanup_media_upload",
     "enqueue_media_cleanup",

@@ -54,6 +54,7 @@ _ACTION_ARITY = {
     "lesson_audio": 3,  # offering_id, lesson_id, audio index
     "quizzes": 2,  # offering_id, page
     "quiz": 2,  # offering_id, quiz_id
+    "reminderoff": 0,
     "support": 0,
 }
 _BACK_ACTION = "back"
@@ -317,6 +318,16 @@ def quiz_detail_keyboard(offering_id: int, quiz_id: int) -> telebot.types.Inline
     return keyboard
 
 
+def quiz_reminder_keyboard(offering_id: int, quiz_id: int) -> telebot.types.InlineKeyboardMarkup:
+    """Open the exam plus the one control that stops every exam reminder."""
+    keyboard = _KB(row_width=1)
+    quiz_link = website_url("quiz-details", [offering_id, quiz_id])
+    if quiz_link:
+        keyboard.row(_ROW(_("Open exam"), url=quiz_link))
+    keyboard.row(_ROW(_("Stop exam reminders"), callback_data=make_callback("reminderoff")))
+    return keyboard
+
+
 def back_home_keyboard(back_action: str, *parts: int | str) -> telebot.types.InlineKeyboardMarkup:
     """Generic Back + Home keyboard to a caller-chosen destination action."""
     keyboard = _KB(row_width=2)
@@ -380,22 +391,6 @@ def format_home(user) -> str:
     lines.append(_("Welcome to the institute."))
     lines.append(_("Use the buttons below to browse your available courses."))
     return "\n".join(lines)
-
-
-def offering_line(offering) -> str:
-    """One concise Arabic list line for an offering."""
-    return offering.course.name
-
-
-def lesson_line(lesson) -> str:
-    """One concise Arabic list line for a lesson."""
-    return lesson.name
-
-
-def quiz_line(quiz) -> str:
-    """One concise Arabic list line for a quiz (name plus type)."""
-    quiz_type = quiz.quiz_type.name_ar if quiz.quiz_type and quiz.quiz_type.name_ar else "غير محدد"
-    return _("%(name)s (%(type)s)") % {"name": quiz.name, "type": quiz_type}
 
 
 def format_offering(offering) -> str:

@@ -42,7 +42,9 @@
     prevPage: "الصفحة السابقة",
     nextPage: "الصفحة التالية",
     pageOf: "صفحة {page} من {total}",
-    loading: "جارٍ التحميل..."
+    loading: "جارٍ التحميل...",
+    saveFailed: "تعذر حفظ هذا الملف.",
+    saveDisabled: "تم تعطيل حفظ الوسائط دون اتصال."
   } : {
     saved: "Saved for offline use.",
     unlocked: "Downloads unlocked for this session.",
@@ -61,7 +63,9 @@
     prevPage: "Previous page",
     nextPage: "Next page",
     pageOf: "Page {page} of {total}",
-    loading: "Loading..."
+    loading: "Loading...",
+    saveFailed: "Could not save this file.",
+    saveDisabled: "Saving offline media is disabled."
   };
   const PDF_DEFAULT_WORKER = "/static/vendor/pdfjs/3.11.174/pdf.worker.min.js";
   let pdfState = null;
@@ -527,12 +531,12 @@
         headers: { "X-CSRFToken": CSRF, "Accept": "application/octet-stream" },
       });
       if (!response.ok) {
-        let message = "Could not save this file.";
+        let message = T.saveFailed;
         try {
           const data = await response.json();
           message = (data.error && data.error.message) || message;
         } catch (error) {
-          message = response.status === 403 ? "Saving offline media is disabled." : message;
+          message = response.status === 403 ? T.saveDisabled : message;
         }
         throw new Error(message);
       }

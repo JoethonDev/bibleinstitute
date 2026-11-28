@@ -23,6 +23,7 @@ from celery import current_app
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from django.utils.translation import gettext as _
 
@@ -37,6 +38,7 @@ from .media_storage import (
 from .models import (
     MediaAttachmentStatus,
     Lesson,
+    Level,
     MediaProcessingJob,
     MediaProcessingPhase,
     MediaProcessingStatus,
@@ -50,7 +52,7 @@ from .storage_coordination import (
 )
 from .storage_ownership import is_private_storage_key
 from .student_notifications import create_lesson_publication_event, is_active_published_offering
-from .utils.decorators import can_manage_content
+from .utils.decorators import can_manage_content, is_admin
 
 
 MEDIA_FILENAME_RE = re.compile(r"[^\w-]+", re.UNICODE)
@@ -79,6 +81,10 @@ MAX_STDERR_LENGTH = 8000
 MAX_ENCODE_THREADS = 16
 MIN_FREE_DISK_BYTES = 4 * 1024**3
 MAX_MEDIA_ATTEMPTS = 3
+# A retried attachment claim is idempotent only after the previous attempt is
+# clearly gone; a short lease lets a task redelivery or the beat recovery
+# reclaim it without racing a live run.
+ATTACHMENT_RETRY_LEASE_SECONDS = 300
 MAX_AUTOMATION_UPLOAD_FILES = 2
 ATTEMPT_LIMIT_ERROR = "attempt_limit_exceeded"
 ATTEMPT_LIMIT_MESSAGE = _("The maximum number of media processing attempts has been reached.")
@@ -183,6 +189,7 @@ def media_limits() -> dict[str, Any]:
         "max_source_size": int(getattr(settings, "MEDIA_MAX_SOURCE_SIZE", 2 * 1024**3)),
         "max_duration": int(getattr(settings, "MEDIA_MAX_DURATION_SECONDS", 3 * 60 * 60)),
         "job_timeout": int(getattr(settings, "MEDIA_JOB_TIMEOUT_SECONDS", 2 * 60 * 60)),
+        "job_budget": int(getattr(settings, "MEDIA_JOB_BUDGET_SECONDS", 4 * 60 * 60)),
         "segment_seconds": max(2, int(getattr(settings, "MEDIA_SEGMENT_SECONDS", 6))),
         "source_retention_hours": int(getattr(settings, "MEDIA_SOURCE_RETENTION_HOURS", 24)),
         "failed_retention_hours": int(getattr(settings, "MEDIA_FAILED_SOURCE_RETENTION_HOURS", 72)),
@@ -307,6 +314,35 @@ def validate_requested_folder(folder: Any) -> str:
         raise ValidationError(_("Requested folder is invalid."))
     if parts[0] == "Raw Files" or is_private_storage_key(folder):
         raise ValidationError(_("This storage folder is reserved."))
+    return folder
+
+
+_ARABIC_SCRIPT = re.compile(r"[\u0600-\u06FF]")
+
+
+def canonical_academic_media_folder(folder: str) -> str:
+    """Use the English level name in the first segment of an academic folder.
+
+    The course and lesson segments may stay Arabic. A folder whose second
+    segment is the canonical ``Academic Year - ...`` prefix is treated as an
+    academic media path; its first segment is resolved to the matching Level's
+    English name, with ``Level <ordering>`` when no English name exists.
+    """
+
+    parts = folder.split("/")
+    if len(parts) < 2 or not parts[1].startswith("Academic Year - "):
+        return folder
+    raw_level = parts[0].strip()
+    query = Q(name_en__iexact=raw_level) | Q(name_ar=raw_level)
+    if raw_level.isdigit():
+        query |= Q(ordering=int(raw_level))
+    level = Level.objects.filter(query).order_by("ordering").first()
+    if level is not None:
+        name = (level.name_en or "").strip() or f"Level {level.ordering}"
+        parts[0] = name.replace("/", "-")
+        return "/".join(parts)
+    if _ARABIC_SCRIPT.search(raw_level):
+        raise ValidationError(_("The level folder must use the English level name."))
     return folder
 
 
@@ -783,8 +819,15 @@ def _enqueue_media_cleanup(public_id: Any, job_ids: list[str]) -> None:
 
 def job_is_visible_to(user, job: MediaProcessingJob) -> bool:
     """Return whether a content manager may inspect/mutate this job."""
-    role = getattr(getattr(user, "role", None), "role", None)
-    return role == "admin" or job.created_by_id == getattr(user, "pk", None)
+    return is_admin(user) or job.created_by_id == getattr(user, "pk", None)
+
+
+def media_jobs_visible_to(user, queryset=None):
+    """Filter media jobs with the same ownership rule as job_is_visible_to."""
+    jobs = queryset if queryset is not None else MediaProcessingJob.objects
+    if is_admin(user):
+        return jobs
+    return jobs.filter(created_by=user)
 
 
 def attachment_requested(job: MediaProcessingJob) -> bool:
@@ -1396,6 +1439,16 @@ def _write_rewritten_playlist(playlist_path: str, segment_folder: str) -> str:
     return rewritten_path
 
 
+def _attempt_timeout(job_timeout: int, deadline: float | None) -> int:
+    """Cap one FFmpeg attempt by the remaining wall-clock job budget."""
+    if deadline is None:
+        return job_timeout
+    remaining = int(deadline - time.monotonic())
+    if remaining <= 0:
+        raise TimeoutError(_("The media job exceeded its time budget."))
+    return min(job_timeout, remaining)
+
+
 def _run_hls(
     input_path: str,
     output_dir: str,
@@ -1408,6 +1461,7 @@ def _run_hls(
     rate_scale: float = 1.0,
     segment_seconds: float | None = None,
     cancellation_check=None,
+    deadline: float | None = None,
 ) -> tuple[str, list[str]]:
     """Encode one HLS rendition from a local source.
 
@@ -1456,7 +1510,7 @@ def _run_hls(
         ]
     _run_command(
         command,
-        timeout=limits["job_timeout"],
+        timeout=_attempt_timeout(limits["job_timeout"], deadline),
         progress_callback=progress_callback,
         duration=duration,
         cancellation_check=cancellation_check,
@@ -1475,6 +1529,7 @@ def _encode_hls_with_size_cap(
     *,
     probe: MediaProbe | None = None,
     cancellation_check=None,
+    deadline: float | None = None,
 ) -> tuple[str, list[str]]:
     """Encode HLS with an adaptive segment-size target.
 
@@ -1503,6 +1558,8 @@ def _encode_hls_with_size_cap(
     for attempt, (rate_scale, seconds) in enumerate(attempts):
         if cancellation_check:
             cancellation_check()
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError(_("The media job exceeded its time budget."))
         if attempt:
             logger.warning(
                 "media_segment_over_cap retrying_adaptive_profile oversized=%s base=%s "
@@ -1523,6 +1580,7 @@ def _encode_hls_with_size_cap(
             rate_scale=rate_scale,
             segment_seconds=seconds,
             cancellation_check=cancellation_check,
+            deadline=deadline,
         )
         oversized = _oversized_segments(output_dir, names, limits["max_segment_bytes"])
         if not oversized:
@@ -1545,6 +1603,7 @@ def _prepare_audio(
     duration: float,
     progress_callback=None,
     cancellation_check=None,
+    deadline: float | None = None,
 ) -> str:
     """Return the AAC audio source used for the audio HLS and MP3 outputs.
 
@@ -1563,7 +1622,7 @@ def _prepare_audio(
     ]
     _run_command(
         command,
-        timeout=media_limits()["job_timeout"],
+        timeout=_attempt_timeout(media_limits()["job_timeout"], deadline),
         progress_callback=progress_callback,
         duration=duration,
         cancellation_check=cancellation_check,
@@ -1592,6 +1651,7 @@ def _make_mp3(
     duration: float,
     progress_callback=None,
     cancellation_check=None,
+    deadline: float | None = None,
 ) -> str:
     output = os.path.join(work_dir, "downloadable.mp3")
     if source_kind == "audio" and source_path.lower().endswith(".mp3"):
@@ -1599,7 +1659,7 @@ def _make_mp3(
         return output
     _run_command(
         ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", audio_path, "-vn", "-c:a", "libmp3lame", "-b:a", media_limits()["mp3_bitrate"], "-progress", "pipe:1", "-nostats", output],
-        timeout=media_limits()["job_timeout"],
+        timeout=_attempt_timeout(media_limits()["job_timeout"], deadline),
         progress_callback=progress_callback,
         duration=duration,
         cancellation_check=cancellation_check,
@@ -1724,12 +1784,20 @@ def claim_attachment_retry(public_id: Any) -> MediaProcessingJob:
     job = MediaProcessingJob.objects.select_for_update().get(public_id=public_id)
     if job.cleanup_status != MediaCleanupStatus.NOT_REQUESTED:
         raise ValidationError(_("This media job is already being cleaned up."))
-    if job.status != MediaProcessingStatus.SUCCEEDED or job.attachment_status != MediaAttachmentStatus.FAILED:
+    stale_before = timezone.now() - timedelta(seconds=ATTACHMENT_RETRY_LEASE_SECONDS)
+    retryable = job.attachment_status == MediaAttachmentStatus.FAILED or (
+        job.attachment_status == MediaAttachmentStatus.PENDING
+        and (job.last_heartbeat_at is None or job.last_heartbeat_at <= stale_before)
+    )
+    if job.status != MediaProcessingStatus.SUCCEEDED or not retryable:
         raise ValidationError(_("Only successful jobs with a failed lesson attachment can be retried."))
     job.attachment_status = MediaAttachmentStatus.PENDING
     job.error_code = ""
     job.error_message = ""
-    job.save(update_fields=["attachment_status", "error_code", "error_message"])
+    # Stamp the claim: PENDING is both "claimed" and "reclaimable after the
+    # lease", so the beat and the operator path must see a fresh heartbeat.
+    job.last_heartbeat_at = timezone.now()
+    job.save(update_fields=["attachment_status", "error_code", "error_message", "last_heartbeat_at"])
     return job
 
 
@@ -1776,6 +1844,18 @@ def run_media_job(
 ) -> dict:
     """Process one claimed job and return verified output metadata."""
     created_keys: list[str] = []
+    # One wall-clock budget covers every adaptive re-encode, so a repeated
+    # oversize retry cannot hold a media slot for hours.
+    deadline = time.monotonic() + media_limits()["job_budget"]
+    base_cancellation_check = cancellation_check
+
+    def deadline_cancellation_check() -> None:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(_("The media job exceeded its time budget."))
+        if base_cancellation_check:
+            base_cancellation_check()
+
+    cancellation_check = deadline_cancellation_check
     if cancellation_check:
         cancellation_check()
     folder = validate_requested_folder(job.requested_folder)
@@ -1867,11 +1947,13 @@ def run_media_job(
                             probe.duration,
                             stage_progress,
                             audio_cancellation_check,
+                            deadline=deadline,
                         )
                         audio_playlist, audio_names = _encode_hls_with_size_cap(
                             audio_path, audio_output_dir, f"{job.output_base_name}_audio",
                             "a:0", probe.duration, stage_progress, probe=probe,
                             cancellation_check=audio_cancellation_check,
+                            deadline=deadline,
                         )
                         mp3_path = _make_mp3(
                             audio_path,
@@ -1881,6 +1963,7 @@ def run_media_job(
                             probe.duration,
                             stage_progress,
                             audio_cancellation_check,
+                            deadline=deadline,
                         )
                         audio_outputs.update(
                             playlist=audio_playlist,
@@ -1921,6 +2004,7 @@ def run_media_job(
                             source_path, video_output_dir, job.output_base_name, "v:0",
                             probe.duration, progress_callback, probe=probe,
                             cancellation_check=video_cancellation_check,
+                            deadline=deadline,
                         )
                         stage_seconds["video"] = time.monotonic() - video_started
                         if manifest_path:
@@ -2023,6 +2107,7 @@ __all__ = [
     "assert_media_job_lease",
     "cleanup_job_workdirs",
     "claim_attachment_retry",
+    "canonical_academic_media_folder",
     "finish_attachment_retry",
     "finish_lesson_publication",
     "initialize_deadlines",

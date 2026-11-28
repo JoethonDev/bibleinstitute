@@ -14,6 +14,7 @@ from django.utils import translation
 from django.utils.translation import gettext as _
 
 from .mobile_http import json_api_response
+from .utils.decorators import is_api_path
 from .utils.localization import normalize_language
 
 
@@ -22,7 +23,7 @@ def _is_mobile_api(request: HttpRequest) -> bool:
 
 
 def _is_json_request(request: HttpRequest) -> bool:
-    return request.path_info.startswith("/api/") or "application/json" in request.headers.get("Accept", "")
+    return is_api_path(request.path_info) or "application/json" in request.headers.get("Accept", "")
 
 
 def _error_response(request: HttpRequest, template_name: str, status: int, code: str, message: str) -> HttpResponse:
@@ -48,6 +49,10 @@ def bad_request(request: HttpRequest, exception=None) -> HttpResponse:
 
 def permission_denied(request: HttpRequest, exception=None) -> HttpResponse:
     return _error_response(request, "403.html", 403, "forbidden", "Access denied.")
+
+
+def not_found(request: HttpRequest, exception=None) -> HttpResponse:
+    return _error_response(request, "404.html", 404, "not_found", "Page not found.")
 
 
 def server_error(request: HttpRequest) -> HttpResponse:

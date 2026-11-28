@@ -30,6 +30,7 @@ from .admin_operations import (
 )
 from .models import AdminOperationJob
 from .storage_coordination import (
+    assert_media_outputs_available,
     assert_storage_namespace_available,
     lock_storage_namespace,
 )
@@ -179,7 +180,9 @@ def enqueue_storage_rename(
             old_key,
             new_key,
             creating_storage_operation=True,
+            check_media_outputs=False,
         )
+        assert_media_outputs_available(old_key, new_key, is_folder=is_folder)
         if storage_reference_transition_conflicts(old_key, new_key, is_folder=is_folder):
             raise ValidationError(_("A record already uses a destination file name."))
         return create_admin_operation(
@@ -540,6 +543,44 @@ def _execute_folder_rename(
             cursor=cursor, result={"phase": phase, "row_errors": errors},
         )
 
+    # Point records at the verified copies before removing the originals. A
+    # reference failure aborts while the originals still exist; a later delete
+    # failure leaves extra old files, not broken links.
+    updated_references = int(cursor.get("updated_references") or 0)
+    references_rewritten = bool(cursor.get("references_rewritten"))
+    if phase == "deleting" and not failed and not skipped and not references_rewritten:
+        try:
+            updated_references = rewrite_storage_references(
+                old_prefix, new_prefix, is_folder=True
+            )
+            references_rewritten = True
+            cursor["references_rewritten"] = True
+            cursor["updated_references"] = updated_references
+            _commit(
+                job, token,
+                processed=copied + verified, total=total_units,
+                succeeded=copied + verified, failed=failed, skipped=skipped,
+                cursor=cursor, result={"phase": phase, "row_errors": errors},
+            )
+        except Exception:
+            logger.exception(
+                "storage rename reference update failed",
+                extra={"event": "storage_rename_reference_failed", "job_id": str(job.pk)},
+            )
+            restored = _rollback_folder_rename(
+                job, token, manager, old_prefix, new_prefix, cursor,
+                copied=copied, verified=verified,
+            )
+            if restored:
+                raise AdminOperationError(
+                    "references_failed_restored",
+                    _("The folder rename failed and the original files were restored."),
+                )
+            raise AdminOperationError(
+                "references_failed",
+                _("The folder rename failed before any old file was removed."),
+            )
+
     if phase == "deleting":
         while True:
             page = manager.list_folder_page(
@@ -600,16 +641,20 @@ def _execute_folder_rename(
 
     remaining = bool(manager.list_folder_page(old_prefix, max_keys=1).get("Contents"))
     if failed or skipped or remaining:
-        restored = _rollback_folder_rename(
-            job,
-            token,
-            manager,
-            old_prefix,
-            new_prefix,
-            cursor,
-            copied=copied,
-            verified=verified,
-        )
+        # Once references point at the new keys, restoring the old tree would
+        # break them. Keep the new files and report leftover originals.
+        restored = False
+        if not references_rewritten:
+            restored = _rollback_folder_rename(
+                job,
+                token,
+                manager,
+                old_prefix,
+                new_prefix,
+                cursor,
+                copied=copied,
+                verified=verified,
+            )
         if restored:
             raise AdminOperationError(
                 "rename_failed_restored",
@@ -636,27 +681,6 @@ def _execute_folder_rename(
         warning = str(_("Some files changed during the rename and were not moved."))
     elif failed or remaining:
         warning = str(_("The new files are ready, but some old files remain."))
-    updated_references = 0
-    if not failed and not skipped and not remaining:
-        try:
-            updated_references = rewrite_storage_references(
-                old_prefix, new_prefix, is_folder=True
-            )
-        except Exception:  # noqa: BLE001 - DB reference repair is best-effort
-            logger.exception(
-                "storage rename reference update failed",
-                extra={"event": "storage_rename_reference_failed", "job_id": str(job.pk)},
-            )
-            restored = _rollback_folder_rename(
-                job, token, manager, old_prefix, new_prefix, cursor,
-                copied=copied, verified=verified,
-            )
-            if restored:
-                raise AdminOperationError(
-                    "references_failed_restored",
-                    _("The folder rename failed and the original files were restored."),
-                )
-            warning = str(_("The files were renamed, but some record links were not updated."))
     status = (
         AdminOperationJob.Status.COMPLETED
         if not failed and not skipped and not remaining and not warning
@@ -711,33 +735,77 @@ def _execute_file_rename(
             job, token,
             processed=done, total=total, succeeded=done,
             failed=0, skipped=0,
-            cursor={"phase": progress_phase, "done": done, "total": total},
+            cursor={
+                **cursor,
+                "phase": progress_phase,
+                "done": done,
+                "total": total,
+            },
             result={"phase": progress_phase},
         )
 
-    if old_key.lower().endswith(".m3u8"):
-        success, error, created = manager.rename_m3u8_with_segments(
+    updated_references = int(cursor.get("updated_references") or 0)
+    references_rewritten = bool(cursor.get("references_rewritten"))
+    is_manifest = str(old_key).lower().endswith(".m3u8")
+    old_children: list[str] = []
+    if (
+        is_manifest
+        and phase == "deleting"
+        and references_rewritten
+        and "old_children" in cursor
+    ):
+        # The copies are verified and records already point at the new keys;
+        # only the old segments and manifest remain.
+        old_children = [str(key) for key in (cursor.get("old_children") or [])]
+        success, error = True, ""
+    elif is_manifest:
+        success, error, _created, old_children = manager.copy_m3u8_with_segments(
             old_key, new_key, progress_callback=report, resume=resume
         )
-        if not success and new_key in created:
-            success = True
-            warning = str(_("The new files are ready, but some old files remain."))
     else:
+        # Copy first, point records at the new key, and only then remove the
+        # original. A reference failure therefore leaves an extra old file,
+        # never a record pointing at a deleted object.
         success = manager.rename_file(
-            old_key, new_key, progress_callback=report, resume=resume
+            old_key, new_key, progress_callback=report, resume=resume,
+            delete_source=False,
         )
         error = str(_("The file rename failed."))
     if not success:
         raise AdminOperationError("rename_failed", error or _("The rename failed."))
-    updated_references = 0
-    try:
-        updated_references = rewrite_storage_references(old_key, new_key, is_folder=False)
-    except Exception:  # noqa: BLE001 - DB reference repair is best-effort
-        logger.exception(
-            "storage rename reference update failed",
-            extra={"event": "storage_rename_reference_failed", "job_id": str(job.pk)},
-        )
-        warning = str(_("The files were renamed, but some record links were not updated."))
+
+    if not references_rewritten:
+        try:
+            updated_references = rewrite_storage_references(old_key, new_key, is_folder=False)
+            references_rewritten = True
+            cursor["references_rewritten"] = True
+            cursor["updated_references"] = updated_references
+        except Exception:  # noqa: BLE001 - DB reference repair is best-effort
+            logger.exception(
+                "storage rename reference update failed",
+                extra={"event": "storage_rename_reference_failed", "job_id": str(job.pk)},
+            )
+            warning = str(_("The new file is ready, but the old file was kept because record links were not updated."))
+
+    if references_rewritten:
+        if is_manifest:
+            cursor.update({"phase": "deleting", "old_children": old_children})
+            _commit(
+                job, token,
+                processed=0, total=len(old_children) + 1, succeeded=0,
+                failed=0, skipped=0,
+                cursor=cursor, result={"phase": "deleting"},
+            )
+            deleted_ok, delete_error = manager.delete_m3u8_originals(
+                old_key, old_children, progress_callback=report
+            )
+            if not deleted_ok:
+                warning = str(
+                    delete_error
+                    or _("The record links were updated, but the old file could not be deleted.")
+                )
+        elif not manager.delete_file(old_key):
+            warning = str(_("The record links were updated, but the old file could not be deleted."))
     result = {
         "phase": "complete",
         "old_key": old_key,

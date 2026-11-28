@@ -23,8 +23,10 @@ from .models import (
     Level,
     StudentNotification,
     User,
+    student_notification_group_key,
 )
 from .student_notifications import TELEGRAM_NOTIFICATION_TASK
+from .utils.decorators import can_manage_announcements
 from .utils.timezones import ensure_aware
 
 
@@ -46,8 +48,8 @@ class AnnouncementError(Exception):
 
 
 def _require_admin(actor: User) -> None:
-    if getattr(getattr(actor, "role", None), "role", None) != "admin":
-        raise AnnouncementError(_("Only administrators can send announcements."))
+    if not can_manage_announcements(actor):
+        raise AnnouncementError(_("You are not allowed to send announcements."))
 
 
 def active_announcement_levels() -> QuerySet[Level]:
@@ -283,6 +285,13 @@ def fan_out_announcement(announcement_id: int) -> int:
     announcement = _claim_announcement(announcement_id)
     if announcement is None:
         return 0
+    if announcement.created_by_id and not can_manage_announcements(announcement.created_by):
+        Announcement.objects.filter(pk=announcement.pk).update(
+            status=Announcement.Status.CANCELLED,
+            last_error=_("The announcing administrator is no longer active."),
+            updated_at=timezone.now(),
+        )
+        return 0
     try:
         level_ids = list(announcement.levels.values_list("pk", flat=True))
         recipients = announcement_recipient_queryset(
@@ -295,25 +304,25 @@ def fan_out_announcement(announcement_id: int) -> int:
         )
         batch: list[StudentNotification] = []
         for student in recipients.iterator(chunk_size=ANNOUNCEMENT_BATCH_SIZE):
-            batch.append(
-                StudentNotification(
-                    student_id=student.pk,
-                    notification_type=StudentNotification.NotificationType.ANNOUNCEMENT,
-                    announcement=announcement,
-                    navigation_type=StudentNotification.NavigationType.NONE,
-                    offering_id=0,
-                    entity_id=0,
-                    idempotency_key=f"announcement:{announcement.pk}:user:{student.pk}",
-                    title_ar=announcement.title,
-                    body_ar=announcement.body,
-                    title_en=announcement.title,
-                    body_en=announcement.body,
-                    action_label=announcement.action_label,
-                    action_url=announcement.action_url,
-                    scheduled_for=scheduled_for,
-                    push_expires_at=push_expires_at,
-                )
+            notice = StudentNotification(
+                student_id=student.pk,
+                notification_type=StudentNotification.NotificationType.ANNOUNCEMENT,
+                announcement=announcement,
+                navigation_type=StudentNotification.NavigationType.NONE,
+                offering_id=0,
+                entity_id=0,
+                idempotency_key=f"announcement:{announcement.pk}:user:{student.pk}",
+                title_ar=announcement.title,
+                body_ar=announcement.body,
+                title_en=announcement.title,
+                body_en=announcement.body,
+                action_label=announcement.action_label,
+                action_url=announcement.action_url,
+                scheduled_for=scheduled_for,
+                push_expires_at=push_expires_at,
             )
+            notice.group_key = student_notification_group_key(notice)
+            batch.append(notice)
             if len(batch) >= ANNOUNCEMENT_BATCH_SIZE:
                 StudentNotification.objects.bulk_create(batch, ignore_conflicts=True)
                 batch = []
@@ -438,6 +447,7 @@ def pending_announcement_ids(limit: int) -> list[int]:
                 status=Announcement.Status.QUEUED,
                 scheduled_for__isnull=False,
                 scheduled_for__lte=now,
+                updated_at__lt=now - ANNOUNCEMENT_RECOVERY_GRACE,
             )
             | Q(
                 status=Announcement.Status.SENDING,

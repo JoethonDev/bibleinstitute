@@ -186,6 +186,10 @@ def main() -> int:
             failures.append("acknowledgement did not report the uncredited suffix")
         else:
             checks.append("acknowledgement reports the bounded credit suffix")
+        if payload_ack.get("terminal"):
+            failures.append("live partial progress was made terminal")
+        else:
+            checks.append("live partial progress stays retryable")
 
         # The disposable fixture runs faster than the 2 second report floor, so
         # each deliberate report is given an older last-heartbeat timestamp.
@@ -310,7 +314,11 @@ def main() -> int:
             checks.append("an empty ended replay is refused terminally")
 
         # The guard is only for empty replays: a late flush with real ranges
-        # after the session ended is still reconciled inside the window.
+        # after the session ended is still reconciled inside the window, as
+        # long as it fits the frozen earned budget.
+        ViewingSession.objects.filter(pk=session.pk).update(
+            started_at=timezone.now() - timedelta(seconds=60)
+        )
         late_flush = apply_progress_heartbeat(
             user=user,
             payload=payload(session.session_id, 4, [[40, 50]], 0, ended=False),
@@ -323,6 +331,172 @@ def main() -> int:
             )
         else:
             checks.append("a late flush with ranges is still accepted after the end")
+        late_ack = late_flush.as_payload()
+        if not late_ack.get("accepted_ranges") or late_ack.get("terminal"):
+            failures.append("late ended flush did not accept ranges non-terminally")
+        else:
+            checks.append("a late flush with budget is accepted non-terminally")
+
+        # A superseded session keeps its frozen budget. Once that budget is
+        # spent, another report can never be credited: answer terminally so a
+        # stale tab stops replaying its suffix.
+        superseded_lesson = Lesson.objects.create(
+            name=f"Heartbeat superseded lesson {suffix}",
+            description="",
+            links=json.dumps([{"id": MEDIA_KEY, "file_type": "video", "part_id": PART_ID}]),
+            course_offering=lesson.course_offering,
+            status=PublicationStatus.PUBLISHED,
+            opening_date=timezone.now() - timedelta(days=1),
+            created_date=timezone.localdate() - timedelta(days=2),
+        )
+        superseded = create_viewing_session(
+            user, superseded_lesson, PART_ID, media_key=MEDIA_KEY
+        )
+        ViewingSession.objects.filter(pk=superseded.pk).update(
+            started_at=timezone.now() - timedelta(seconds=30)
+        )
+        create_viewing_session(user, superseded_lesson, PART_ID, media_key=MEDIA_KEY)
+        superseded = ViewingSession.objects.get(pk=superseded.pk)
+        # Zero the one-off head start so "budget exhausted" is unambiguous.
+        LectureProgress.objects.filter(
+            student=user, lesson=superseded_lesson, part_id=PART_ID
+        ).update(edge_slack_remaining_seconds=Decimal("0.00"))
+
+        first_superseded = apply_progress_heartbeat(
+            user=user,
+            payload=payload(superseded.session_id, 1, [[0, 30]], 0),
+            cloud_client=None,
+            bucket_name="unused",
+        )
+        superseded_after = ViewingSession.objects.get(pk=superseded.pk)
+        if (
+            superseded_after.last_heartbeat is None
+            or (timezone.now() - superseded_after.last_heartbeat).total_seconds() > 5
+        ):
+            failures.append("non-live accepted sample did not refresh last_heartbeat")
+        else:
+            checks.append("non-live accepted sample refreshes last_heartbeat")
+        ViewingSession.objects.filter(pk=superseded.pk).update(
+            last_heartbeat=timezone.now() - timedelta(seconds=60)
+        )
+        second_superseded = apply_progress_heartbeat(
+            user=user,
+            payload=payload(superseded.session_id, 2, [[30, 60]], 0),
+            cloud_client=None,
+            bucket_name="unused",
+        )
+        if first_superseded.status != "ok":
+            failures.append("valid superseded late flush was not accepted")
+        elif (
+            second_superseded.status != "rejected"
+            or not second_superseded.terminal
+            or second_superseded.reason != "credit_budget_exhausted"
+        ):
+            failures.append(
+                "superseded uncreditable remainder: status={status} reason={reason} terminal={terminal}".format(
+                    status=second_superseded.status,
+                    reason=second_superseded.reason,
+                    terminal=second_superseded.terminal,
+                )
+            )
+        else:
+            checks.append("superseded uncreditable remainder is refused terminally")
+
+        replay_superseded = apply_progress_heartbeat(
+            user=user,
+            payload=payload(superseded.session_id, 2, [[30, 60]], 0),
+            cloud_client=None,
+            bucket_name="unused",
+        )
+        if (
+            replay_superseded.as_payload() != second_superseded.as_payload()
+            or replay_superseded.status != "rejected"
+            or not replay_superseded.terminal
+        ):
+            failures.append("a terminal acknowledgement did not replay exactly")
+        else:
+            checks.append("a terminal acknowledgement replays exactly")
+
+        # A live session with a range outside its own media timeline can never
+        # save that range, so it is refused terminally instead of replayed.
+        outside_lesson = Lesson.objects.create(
+            name=f"Heartbeat outside lesson {suffix}",
+            description="",
+            links=json.dumps([{"id": MEDIA_KEY, "file_type": "video", "part_id": PART_ID}]),
+            course_offering=lesson.course_offering,
+            status=PublicationStatus.PUBLISHED,
+            opening_date=timezone.now() - timedelta(days=1),
+            created_date=timezone.localdate() - timedelta(days=2),
+        )
+        outside_session = create_viewing_session(
+            user, outside_lesson, PART_ID, media_key=MEDIA_KEY
+        )
+        outside = apply_progress_heartbeat(
+            user=user,
+            payload=payload(outside_session.session_id, 1, [[60, 70]], 0),
+            cloud_client=None,
+            bucket_name="unused",
+        )
+        if (
+            outside.status != "rejected"
+            or not outside.terminal
+            or outside.reason != "outside_media_timeline"
+        ):
+            failures.append(
+                "live outside-timeline range: status={status} reason={reason} terminal={terminal}".format(
+                    status=outside.status,
+                    reason=outside.reason,
+                    terminal=outside.terminal,
+                )
+            )
+        else:
+            checks.append("a live outside-timeline range is refused terminally")
+
+        # Ending the session while a range remains leaves it uncreditable: the
+        # budget freezes at ended_at, so refuse the remainder terminally even
+        # though the session was still live for this report.
+        ended_lesson = Lesson.objects.create(
+            name=f"Heartbeat ended-remainder lesson {suffix}",
+            description="",
+            links=json.dumps([{"id": MEDIA_KEY, "file_type": "video", "part_id": PART_ID}]),
+            course_offering=lesson.course_offering,
+            status=PublicationStatus.PUBLISHED,
+            opening_date=timezone.now() - timedelta(days=1),
+            created_date=timezone.localdate() - timedelta(days=2),
+        )
+        ended_session = create_viewing_session(
+            user, ended_lesson, PART_ID, media_key=MEDIA_KEY
+        )
+        ViewingSession.objects.filter(pk=ended_session.pk).update(
+            started_at=timezone.now() - timedelta(seconds=10)
+        )
+        LectureProgress.objects.filter(
+            student=user, lesson=ended_lesson, part_id=PART_ID
+        ).update(edge_slack_remaining_seconds=Decimal("0.00"))
+        ended_remainder = apply_progress_heartbeat(
+            user=user,
+            payload=payload(ended_session.session_id, 1, [[0, 60]], 0, ended=True),
+            cloud_client=None,
+            bucket_name="unused",
+        )
+        ended_ack = ended_remainder.as_payload()
+        if (
+            ended_remainder.status != "rejected"
+            or not ended_remainder.terminal
+            or ended_remainder.reason != "partial_progress"
+            or not ended_ack.get("accepted_ranges")
+            or not ended_ack.get("remaining_ranges")
+        ):
+            failures.append(
+                "ended request with a remainder: status={status} reason={reason} terminal={terminal} accepted={accepted}".format(
+                    status=ended_remainder.status,
+                    reason=ended_remainder.reason,
+                    terminal=ended_remainder.terminal,
+                    accepted=ended_ack.get("accepted_ranges"),
+                )
+            )
+        else:
+            checks.append("an ended request with an uncreditable remainder is refused terminally")
 
         # Same elapsed time, but the client says it played at 2x: the allowance
         # doubles, so the whole 30 s claim fits instead of the 20 s above.

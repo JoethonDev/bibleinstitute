@@ -249,7 +249,8 @@
                     ? formatVerbose(0)
                     : formatClock(0);
             }
-            form.submit();
+            persistSnapshot();
+            if (form.requestSubmit) form.requestSubmit(); else form.submit();
             return;
         }
         if (timerNode) {

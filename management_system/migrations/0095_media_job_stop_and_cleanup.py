@@ -1,6 +1,5 @@
 # Generated for cooperative media job cancellation and explicit cleanup.
 
-import django.db.models.indexes
 from django.db import migrations, models
 from django.utils.translation import gettext_lazy as _
 

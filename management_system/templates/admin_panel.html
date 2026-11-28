@@ -29,6 +29,7 @@
     <script src="{% url 'javascript-catalog' %}"></script>
     <!-- Shared component styles (loaded before the workspace theme so our rules win the cascade) -->
     <link rel="stylesheet" href="{% static 'css/app.css' %}?v={{ static_asset_version }}">
+    <link rel="stylesheet" href="{% static 'css/password_tools.css' %}?v={{ static_asset_version }}">
     <!-- Psalmodia Design System (loads after legacy for cascade precedence) -->
     <link rel="stylesheet" href="{% static 'css/psalmodia.css' %}?v={{ static_asset_version }}">
     <link rel="stylesheet" href="{% static 'css/app_admin.css' %}?v={{ static_asset_version }}">
@@ -72,6 +73,7 @@
 <script defer src="{% static 'js/alpine/components/supportVoiceRecorder.js' %}?v={{ static_asset_version }}"></script>
     <script defer src="{% static 'js/alpine/components/progressTracker.js' %}?v={{ static_asset_version }}"></script>
     <script defer src="{% static 'js/admin_shell.js' %}?v={{ static_asset_version }}"></script>
+    <script defer src="{% static 'js/password_tools.js' %}?v={{ static_asset_version }}"></script>
     <script defer src="{% static 'vendor/alpine/alpine-3.13.3.min.js' %}?v={{ static_asset_version }}"></script>
 </head>
 <body class="aw-admin" hx-headers:inherited='{"X-CSRFToken": "{{ csrf_token }}"}'>
@@ -101,7 +103,7 @@
                  every HTMX page navigation swaps them as one fragment; #content
                  alone is not enough because the breadcrumbs live outside it. -->
             <main id="display-page" class="aw-workspace">
-                <div id="page-region" hx-history-elt>
+                <div id="page-region" hx-history-elt tabindex="-1">
                 {% block breadcrumbs %}{% include 'partials/breadcrumbs.html' %}{% endblock %}
                 {% block body %}
 {% include 'partials/today_content.html' %}

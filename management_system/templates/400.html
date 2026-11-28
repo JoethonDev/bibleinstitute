@@ -1,6 +1,6 @@
 {% load i18n static %}
 <!doctype html>
-<html lang="{{ request.LANGUAGE_CODE|default:'ar' }}"{% if request.LANGUAGE_CODE == 'ar' %} dir="rtl"{% endif %}>
+<html lang="{{ request.LANGUAGE_CODE|default:'ar' }}"{% if request.LANGUAGE_CODE|default:'ar' == 'ar' %} dir="rtl"{% endif %}>
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">

@@ -18,7 +18,8 @@ from .admin_operations import AdminOperationError, assert_admin_operation_progre
 from .announcements import announcement_recipient_queryset
 from .models import (
     AdminOperationJob, PushDelivery, QuizStudentOpening, StudentNotification,
-    TelegramAccount, TelegramBroadcast, TelegramNotificationDelivery, User,
+    TelegramAccount, TelegramBroadcast, TelegramNotificationDelivery, WebPushDelivery, WebPushSubscription,
+    student_notification_group_key,
 )
 from .notification_history import notification_materializing_ids, original_audience, original_notification
 from .student_notifications import (
@@ -34,6 +35,7 @@ from .telegram.broadcasts import (
     clone_broadcast_for_redelivery,
 )
 from .utils.lesson_access import lesson_is_available
+from .utils.decorators import can_manage_announcements
 
 from celery import current_app
 from django.utils.dateparse import parse_datetime
@@ -73,7 +75,7 @@ def eligible_redelivery_notification_ids(notifications: list[StudentNotification
         if notification.is_manual_redelivery:
             parent = notification.redelivery_job
             if (parent is None or parent.status not in {"running", "waiting"}
-                    or not parent.actor.is_active or not parent.actor.role or parent.actor.role.role != "admin"):
+                    or not can_manage_announcements(parent.actor)):
                 continue
         if notification.notification_type == "announcement":
             source = notification.announcement
@@ -127,8 +129,8 @@ def eligible_redelivery_notification_ids(notifications: list[StudentNotification
 
 
 def enqueue_notification_redelivery(*, actor, source: str, source_id: int, mode: str, audience: str = "group", language: str = "ar"):
-    if not User.objects.filter(pk=actor.pk, is_active=True, role__role="admin").exists():
-        raise ValidationError(_("Only administrators can resend notifications."))
+    if not can_manage_announcements(actor):
+        raise ValidationError(_("You are not allowed to resend notifications."))
     if (source not in {"notification", "telegram"} or mode not in {"failed", "all"}
             or audience not in {"group", "recipient"} or (source == "telegram" and audience != "group")):
         raise ValidationError(_("Invalid notification redelivery selection."))
@@ -179,7 +181,7 @@ def enqueue_notification_redelivery(*, actor, source: str, source_id: int, mode:
         )
 
 
-def _latest_channel_rows(root_ids: list[int], devices: list) -> tuple[dict, dict]:
+def _latest_channel_rows(root_ids: list[int], devices: list, subscriptions: list) -> tuple[dict, dict, dict]:
     pushes = PushDelivery.objects.annotate(root_id=Coalesce("notification__redelivery_of_id", "notification_id")).filter(
         root_id__in=root_ids, device_id__in=[d.pk for d in devices],
         device__user_id=F("notification__student_id"),
@@ -187,7 +189,15 @@ def _latest_channel_rows(root_ids: list[int], devices: list) -> tuple[dict, dict
     telegram = TelegramNotificationDelivery.objects.annotate(
         root_id=Coalesce("student_notification__redelivery_of_id", "student_notification_id"),
     ).filter(root_id__in=root_ids).order_by("root_id", "-pk").distinct("root_id").values("root_id", "status", "content_snapshot")
-    return {(r["root_id"], r["device_id"]): r["status"] for r in pushes}, {r["root_id"]: r for r in telegram}
+    web = WebPushDelivery.objects.annotate(root_id=Coalesce("notification__redelivery_of_id", "notification_id")).filter(
+        root_id__in=root_ids, subscription_id__in=[s.pk for s in subscriptions],
+        subscription__user_id=F("notification__student_id"),
+    ).order_by("root_id", "subscription_id", "-pk").distinct("root_id", "subscription_id").values("root_id", "subscription_id", "status")
+    return (
+        {(r["root_id"], r["device_id"]): r["status"] for r in pushes},
+        {r["root_id"]: r for r in telegram},
+        {(r["root_id"], r["subscription_id"]): r["status"] for r in web},
+    )
 
 
 def execute_notification_redelivery(job, token) -> dict:
@@ -235,18 +245,38 @@ def execute_notification_redelivery(job, token) -> dict:
             by_student = defaultdict(list)
             for device in devices:
                 by_student[device.user_id].append(device)
+            subscriptions = list(
+                WebPushSubscription.objects.filter(
+                    user_id__in=[row.student_id for row in locked_batch],
+                    is_active=True,
+                    disabled_at__isnull=True,
+                ).only("pk", "user_id", "enabled_at")
+            )
+            subscriptions_by_student = defaultdict(list)
+            for subscription in subscriptions:
+                subscriptions_by_student[subscription.user_id].append(subscription)
             accounts = {
                 user_id: (account_id, chat_id)
                 for user_id, account_id, chat_id in TelegramAccount.objects.filter(
                 user_id__in=[row.student_id for row in locked_batch], is_active=True,
                 ).values_list("user_id", "pk", "telegram_chat_id")
             }
-            latest_push, latest_telegram = _latest_channel_rows(locked_ids, devices)
+            latest_push, latest_telegram, latest_web = _latest_channel_rows(
+                locked_ids, devices, subscriptions
+            )
             materializing_ids = notification_materializing_ids(locked_ids) if not failed_only else set()
             copies, plans = [], []
             for original in locked_batch:
-                selected_devices = [d for d in by_student[original.student_id]
-                                    if not failed_only or latest_push.get((original.pk, d.pk)) == "failed"]
+                # Reminders are a web push + Telegram feature; an admin resend
+                # must not create Expo deliveries for them.
+                selected_devices = [] if original.notification_type == "quiz_reminder" else [
+                    d for d in by_student[original.student_id]
+                    if not failed_only or latest_push.get((original.pk, d.pk)) == "failed"
+                ]
+                selected_web = [
+                    s for s in subscriptions_by_student[original.student_id]
+                    if not failed_only or latest_web.get((original.pk, s.pk)) == "failed"
+                ]
                 tg = latest_telegram.get(original.pk, {})
                 telegram_account = accounts.get(original.student_id)
                 send_telegram = bool(telegram_account and (not failed_only or tg.get("status") == "failed"))
@@ -256,18 +286,29 @@ def execute_notification_redelivery(job, token) -> dict:
                     or any(latest_push.get((original.pk, d.pk)) in {
                         PushDelivery.Status.QUEUED, PushDelivery.Status.SENDING, PushDelivery.Status.TICKETED,
                     } for d in by_student[original.student_id])
+                    or any(latest_web.get((original.pk, s.pk)) in {
+                        WebPushDelivery.Status.QUEUED, WebPushDelivery.Status.SENDING,
+                    } for s in subscriptions_by_student[original.student_id])
                     or tg.get("status") in {
                         TelegramNotificationDelivery.Status.QUEUED,
                         TelegramNotificationDelivery.Status.SENDING,
                     }
                 )
-                if original.pk not in eligible_ids or pending or (failed_only and not selected_devices and not send_telegram):
+                if original.pk not in eligible_ids or pending or (failed_only and not selected_web and not selected_devices and not send_telegram):
                     prepared_skipped += 1
                     if len(errors) < 20:
                         errors.append({"row": original.student_id, "message": str(_("No eligible failed delivery, or another delivery is still pending."))})
                     continue
                 expires = timezone.now() + timedelta(seconds=settings.MOBILE_PUSH_LESSON_TTL_SECONDS)
-                if original.notification_type == "quiz_opening":
+                closed_event = bool(
+                    original.effective_closing_at
+                    and original.effective_closing_at <= timezone.now()
+                )
+                if (
+                    original.notification_type in ("quiz_opening", "quiz_reminder")
+                    and original.effective_closing_at
+                    and original.effective_closing_at > timezone.now()
+                ):
                     expires = min(expires, original.effective_closing_at)
                 copy = StudentNotification(
                     student_id=original.student_id, notification_type=original.notification_type,
@@ -280,12 +321,26 @@ def execute_notification_redelivery(job, token) -> dict:
                     navigation_type=original.navigation_type, offering_id=original.offering_id, entity_id=original.entity_id,
                     scheduled_for=timezone.now(), push_expires_at=expires,
                 )
+                copy.group_key = student_notification_group_key(copy)
+                if closed_event:
+                    # An exam that already closed is resent as an inbox copy;
+                    # a late push would only point at a closed quiz.
+                    copy.web_push_withdrawn_at = timezone.now()
+                    copy.mobile_push_withdrawn_at = timezone.now()
                 copies.append(copy)
-                plans.append((copy, selected_devices, telegram_account if send_telegram else None, tg.get("content_snapshot") or ""))
+                plans.append((
+                    copy, selected_devices, selected_web,
+                    telegram_account if send_telegram else None,
+                    tg.get("content_snapshot") or "",
+                ))
             StudentNotification.objects.bulk_create(copies, batch_size=BATCH_SIZE)
-            push_rows, telegram_rows = [], []
-            for copy, selected_devices, telegram_account, content in plans:
+            push_rows, web_rows, telegram_rows = [], [], []
+            for copy, selected_devices, selected_web, telegram_account, content in plans:
                 push_rows.extend(PushDelivery(notification=copy, device=device) for device in selected_devices)
+                web_rows.extend(
+                    WebPushDelivery(notification=copy, subscription=subscription)
+                    for subscription in selected_web
+                )
                 if telegram_account:
                     account_id, chat_id = telegram_account
                     telegram_rows.append(TelegramNotificationDelivery(
@@ -296,8 +351,9 @@ def execute_notification_redelivery(job, token) -> dict:
                         scheduled_for=timezone.now(), content_snapshot=content,
                     ))
             PushDelivery.objects.bulk_create(push_rows, batch_size=500)
+            WebPushDelivery.objects.bulk_create(web_rows, batch_size=500)
             TelegramNotificationDelivery.objects.bulk_create(telegram_rows, batch_size=BATCH_SIZE)
-            expected += len(push_rows) + len(telegram_rows) + (len(copies) if not failed_only else 0)
+            expected += len(push_rows) + len(web_rows) + len(telegram_rows) + (len(copies) if not failed_only else 0)
             cursor = batch[-1].pk
             result = {"expected": expected, "prepare_skipped": prepared_skipped, "row_errors": errors}
             assert_admin_operation_progress(job.pk, token, processed=prepared_skipped, succeeded=0, failed=0,
@@ -341,21 +397,28 @@ def refresh_notification_redeliveries(*, limit: int = 25) -> int:
                         result["last_dispatch_at"] = timezone.now().isoformat()
                         transaction.on_commit(lambda pk=broadcast.pk: _wake_broadcast(pk))
                 succeeded = counts["sent"]
-                failed = counts["failed"]
+                failed = counts["failed"] + counts["unknown"]
                 skipped += counts["skipped"]
             else:
                 copies = StudentNotification.objects.filter(redelivery_job=job)
                 cancelled = copies.filter(cancelled_at__isnull=False)
-                if not job.actor.is_active or not job.actor.role or job.actor.role.role != "admin":
+                if not can_manage_announcements(job.actor):
                     copies.filter(cancelled_at__isnull=True).update(cancelled_at=timezone.now(), updated_at=timezone.now())
                 PushDelivery.objects.filter(notification__in=cancelled, status="queued").update(
+                    status="skipped", error_code="notification_cancelled", error_message="The notification was cancelled.", updated_at=timezone.now(),
+                )
+                WebPushDelivery.objects.filter(notification__in=cancelled, status="queued").update(
                     status="skipped", error_code="notification_cancelled", error_message="The notification was cancelled.", updated_at=timezone.now(),
                 )
                 TelegramNotificationDelivery.objects.filter(student_notification__in=cancelled, status="queued").update(
                     status="skipped", last_error=_("The notification was cancelled."), updated_at=timezone.now(),
                 )
                 succeeded = copies.filter(inbox_visible=True, cancelled_at__isnull=True).count()
-                for model, key in ((PushDelivery, "notification__redelivery_job"), (TelegramNotificationDelivery, "student_notification__redelivery_job")):
+                for model, key in (
+                    (PushDelivery, "notification__redelivery_job"),
+                    (WebPushDelivery, "notification__redelivery_job"),
+                    (TelegramNotificationDelivery, "student_notification__redelivery_job"),
+                ):
                     for row in model.objects.filter(**{key: job}).values("status").annotate(n=Count("pk")):
                         counts[row["status"]] += row["n"]
                 succeeded += counts["delivered"] + counts["sent"]

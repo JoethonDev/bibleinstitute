@@ -25,6 +25,8 @@ from .models import (
     StudentNotification,
     TelegramNotificationDelivery,
     User,
+    WebPushDelivery,
+    student_notification_group_key,
 )
 from .telegram.recipients import eligible_student_queryset
 from .utils.timezones import ensure_aware, format_human_datetime, timezone_name
@@ -252,26 +254,26 @@ def _persist_event_batch(
     for user, event_key, opening, closing in specs:
         title_ar, body_ar, title_en, body_en = _snapshot(event_type, source, user, opening, closing)
         scheduled_for = timezone.now() if opening is None else ensure_aware(opening)
-        rows.append(
-            StudentNotification(
-                student_id=user.pk,
-                notification_type=event_type,
-                lesson_id=source.pk if is_lesson else None,
-                quiz_id=None if is_lesson else source.pk,
-                effective_opening_at=None if is_lesson else ensure_aware(opening),
-                effective_closing_at=None if is_lesson else ensure_aware(closing),
-                idempotency_key=event_key,
-                title_ar=title_ar,
-                body_ar=body_ar,
-                title_en=title_en,
-                body_en=body_en,
-                navigation_type=navigation_type,
-                offering_id=source.course_offering_id,
-                entity_id=source.pk,
-                scheduled_for=scheduled_for,
-                push_expires_at=_push_expiry(event_type, scheduled_for, closing),
-            )
+        notice = StudentNotification(
+            student_id=user.pk,
+            notification_type=event_type,
+            lesson_id=source.pk if is_lesson else None,
+            quiz_id=None if is_lesson else source.pk,
+            effective_opening_at=None if is_lesson else ensure_aware(opening),
+            effective_closing_at=None if is_lesson else ensure_aware(closing),
+            idempotency_key=event_key,
+            title_ar=title_ar,
+            body_ar=body_ar,
+            title_en=title_en,
+            body_en=body_en,
+            navigation_type=navigation_type,
+            offering_id=source.course_offering_id,
+            entity_id=source.pk,
+            scheduled_for=scheduled_for,
+            push_expires_at=_push_expiry(event_type, scheduled_for, closing),
         )
+        notice.group_key = student_notification_group_key(notice)
+        rows.append(notice)
     StudentNotification.objects.bulk_create(rows, ignore_conflicts=True)
     persisted = {
         row.idempotency_key: row
@@ -395,11 +397,11 @@ def create_lesson_publication_event(lesson: Lesson) -> int:
     return created
 
 
-def cancel_future_lesson_publication_events(lesson: Lesson) -> int:
-    """Cancel not-yet-delivered lesson events when a published schedule changes."""
+def _cancel_pending_deliveries(*, scope, reason, log_event, log_context) -> int:
+    """Cancel future student notifications and every queued channel copy once."""
     cancellation_time = timezone.now()
     stale_notifications = StudentNotification.objects.filter(
-        lesson_id=lesson.pk,
+        **scope,
         cancelled_at__isnull=True,
         scheduled_for__gt=cancellation_time,
     )
@@ -409,7 +411,7 @@ def cancel_future_lesson_publication_events(lesson: Lesson) -> int:
         status=TelegramNotificationDelivery.Status.QUEUED,
     ).update(
         status=TelegramNotificationDelivery.Status.SKIPPED,
-        last_error=_("Superseded by a newer lesson availability time."),
+        last_error=reason,
         updated_at=cancellation_time,
     )
     PushDelivery.objects.filter(
@@ -422,55 +424,46 @@ def cancel_future_lesson_publication_events(lesson: Lesson) -> int:
         next_attempt_at=cancellation_time,
         updated_at=cancellation_time,
     )
+    WebPushDelivery.objects.filter(
+        notification_id__in=stale_ids,
+        status=WebPushDelivery.Status.QUEUED,
+    ).update(
+        status=WebPushDelivery.Status.SKIPPED,
+        error_code="notification_cancelled",
+        error_message="The academic notification was cancelled.",
+        next_attempt_at=cancellation_time,
+        updated_at=cancellation_time,
+    )
     cancelled = stale_notifications.update(
         cancelled_at=cancellation_time,
         updated_at=cancellation_time,
     )
     if cancelled:
         logger.info(
-            "future lesson events cancelled",
-            extra={"event": "lesson_events_cancelled", "lesson_id": lesson.pk, "count": cancelled},
+            log_event,
+            extra={"event": log_event, "count": cancelled, **log_context},
         )
     return cancelled
+
+
+def cancel_future_lesson_publication_events(lesson: Lesson) -> int:
+    """Cancel not-yet-delivered lesson events when a published schedule changes."""
+    return _cancel_pending_deliveries(
+        scope={"lesson_id": lesson.pk},
+        reason=_("Superseded by a newer lesson availability time."),
+        log_event="lesson_events_cancelled",
+        log_context={"lesson_id": lesson.pk},
+    )
 
 
 def cancel_future_quiz_opening_events(quiz: Quiz) -> int:
     """Cancel future inbox and channel deliveries when a quiz is unpublished."""
-    cancellation_time = timezone.now()
-    stale_notifications = StudentNotification.objects.filter(
-        quiz_id=quiz.pk,
-        scheduled_for__gt=cancellation_time,
-        cancelled_at__isnull=True,
+    return _cancel_pending_deliveries(
+        scope={"quiz_id": quiz.pk},
+        reason=_("Superseded by a newer exam opening window."),
+        log_event="quiz_events_cancelled",
+        log_context={"quiz_id": quiz.pk},
     )
-    stale_ids = Subquery(stale_notifications.values("pk"))
-    TelegramNotificationDelivery.objects.filter(
-        student_notification_id__in=stale_ids,
-        status=TelegramNotificationDelivery.Status.QUEUED,
-    ).update(
-        status=TelegramNotificationDelivery.Status.SKIPPED,
-        last_error=_("Superseded by a newer exam opening window."),
-        updated_at=cancellation_time,
-    )
-    PushDelivery.objects.filter(
-        notification_id__in=stale_ids,
-        status=PushDelivery.Status.QUEUED,
-    ).update(
-        status=PushDelivery.Status.SKIPPED,
-        error_code="notification_cancelled",
-        error_message="The academic notification was cancelled.",
-        next_attempt_at=cancellation_time,
-        updated_at=cancellation_time,
-    )
-    cancelled = stale_notifications.update(
-        cancelled_at=cancellation_time,
-        updated_at=cancellation_time,
-    )
-    if cancelled:
-        logger.info(
-            "future quiz events cancelled",
-            extra={"event": "quiz_events_cancelled", "quiz_id": quiz.pk, "count": cancelled},
-        )
-    return cancelled
 
 
 def _minute_key(value: datetime) -> datetime:
@@ -528,6 +521,10 @@ def refresh_pending_quiz_event_snapshots(quiz: Quiz) -> int:
         .only(
             "pk",
             "student_id",
+            "notification_type",
+            "entity_id",
+            "offering_id",
+            "announcement_id",
             "effective_opening_at",
             "effective_closing_at",
             "title_ar",
@@ -560,11 +557,12 @@ def refresh_pending_quiz_event_snapshots(quiz: Quiz) -> int:
         notification.body_ar = body_ar
         notification.title_en = title_en
         notification.body_en = body_en
+        notification.group_key = student_notification_group_key(notification)
         refreshed.append(notification)
     if refreshed:
         StudentNotification.objects.bulk_update(
             refreshed,
-            ["title_ar", "body_ar", "title_en", "body_en"],
+            ["title_ar", "body_ar", "title_en", "body_en", "group_key"],
             batch_size=NOTIFICATION_BATCH_SIZE,
         )
         logger.info(

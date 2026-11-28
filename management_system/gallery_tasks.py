@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import tempfile
+import time
 import zipfile
+from datetime import timedelta
 from io import BytesIO
+from django.db.models import Q
+from django.utils import timezone
 
 from celery import shared_task
 from django.conf import settings
@@ -24,11 +29,59 @@ logger = logging.getLogger(__name__)
 
 GALLERY_TASK_NAME = "management_system.gallery_tasks.process_gallery_job"
 _CHUNK = 200
+# A processing job refreshes updated_at at least this often; a row older than
+# the lease belongs to a worker that died and may be reclaimed. One single-file
+# upload has no midpoint heartbeat, so the lease must exceed the largest
+# plausible 500 MB download plus upload on a slow link (about one hour).
+LEASE_SECONDS = 3600
+_HEARTBEAT_SECONDS = 60
+
+
+def requeue_gallery_job(job) -> None:
+    """Return a failed or abandoned job to the queue so a worker can claim it."""
+    GraduationGalleryJob.objects.filter(
+        pk=job.pk,
+        status__in=(
+            GraduationGalleryJob.Status.FAILED,
+            GraduationGalleryJob.Status.PROCESSING,
+        ),
+    ).update(status=GraduationGalleryJob.Status.QUEUED, updated_at=timezone.now())
 
 
 def enqueue_gallery_job(public_id) -> None:
     """Queue one gallery job on the default queue after commit."""
     process_gallery_job.delay(str(public_id))
+
+
+@shared_task(
+    name="management_system.gallery_tasks.recover_stale_gallery_jobs",
+    ignore_result=True,
+)
+def recover_stale_gallery_jobs(limit: int = 50) -> dict:
+    """Requeue gallery jobs whose worker disappeared or whose dispatch was lost."""
+    now = timezone.now()
+    stale_before = now - timedelta(seconds=LEASE_SECONDS)
+    dispatch_before = now - timedelta(seconds=120)
+    bounded = max(1, min(int(limit), 200))
+    candidate_ids = list(
+        GraduationGalleryJob.objects.filter(
+            Q(status=GraduationGalleryJob.Status.PROCESSING, updated_at__lt=stale_before)
+            | Q(status=GraduationGalleryJob.Status.QUEUED, updated_at__lt=dispatch_before)
+        )
+        .order_by("updated_at", "pk")
+        .values_list("public_id", flat=True)[:bounded]
+    )
+    recovered = 0
+    for public_id in candidate_ids:
+        updated = GraduationGalleryJob.objects.filter(
+            Q(status=GraduationGalleryJob.Status.PROCESSING, updated_at__lt=stale_before)
+            | Q(status=GraduationGalleryJob.Status.QUEUED, updated_at__lt=dispatch_before),
+            public_id=public_id,
+        ).update(status=GraduationGalleryJob.Status.QUEUED, updated_at=now)
+        if updated:
+            enqueue_gallery_job(public_id)
+            recovered += 1
+    return {"recovered": recovered}
 
 
 def _bucket() -> str:
@@ -57,10 +110,23 @@ def _head_object(client, bucket: str, key: str) -> dict | None:
 
 
 def _claim_job(public_id: str):
+    now = timezone.now()
+    stale_before = now - timedelta(seconds=LEASE_SECONDS)
     with transaction.atomic():
         job = (
             GraduationGalleryJob.objects.select_for_update(skip_locked=True)
-            .filter(public_id=public_id, status=GraduationGalleryJob.Status.QUEUED)
+            .filter(
+                Q(
+                    public_id=public_id,
+                    status=GraduationGalleryJob.Status.QUEUED,
+                )
+                | Q(
+                    public_id=public_id,
+                    status=GraduationGalleryJob.Status.PROCESSING,
+                    updated_at__lt=stale_before,
+                )
+            )
+            .order_by("pk")
             .first()
         )
         if job is None:
@@ -126,9 +192,9 @@ def process_gallery_job(self, job_public_id: str):
             if job.is_zip:
                 result = _process_zip(client, bucket, job, tmp.name)
             else:
-                with open(tmp.name, "rb") as fh:
-                    raw = fh.read()
-                result = _process_single(client, bucket, job, job.original_filename, raw)
+                result = _process_single_path(
+                    client, bucket, job, job.original_filename, tmp.name
+                )
         processed = result["processed"]
         failed = result["failed"]
         total = result["total"]
@@ -154,21 +220,26 @@ def process_gallery_job(self, job_public_id: str):
         logger.exception("gallery job failed", extra={"public_id": str(job_public_id)})
         try:
             job.refresh_from_db()
-            _fail_job(job, str(_("Processing failed. Please retry with a smaller file.")))
+            if self.request.retries >= self.max_retries:
+                _fail_job(job, str(_("Processing failed. Please retry with a smaller file.")))
+                return {"status": "failed", "public_id": str(job_public_id)}
+            # Hand the job back to the queue so the autoretry can claim it
+            # instead of seeing FAILED and returning "ignored".
+            requeue_gallery_job(job)
         except Exception:
             pass
         raise self.retry(exc=exc, countdown=30)
 
 
 def _upload_image(client, bucket: str, job, filename: str, raw: bytes):
-    display_bytes, width, height = gg.optimize_gallery_image(raw)
+    display_bytes, width, height, original_mime = gg.optimize_gallery_image(raw)
     scope = job.academic_year_level
+    suffix = hashlib.sha256(raw).hexdigest()[:6]
     display_key, original_key = gg.build_image_keys(
-        scope.academic_year.name, int(scope.level.ordering), filename
+        scope.academic_year.name, int(scope.level.ordering), filename, suffix
     )
-    ext = os.path.splitext(original_key)[1].lower() or ".jpg"
     _put_bytes(client, bucket, display_key, display_bytes, "image/webp")
-    _put_bytes(client, bucket, original_key, raw, _image_content_type(ext))
+    _put_bytes(client, bucket, original_key, raw, original_mime)
     return GraduationGalleryItem(
         academic_year_level_id=job.academic_year_level_id,
         kind=GraduationGalleryItem.Kind.IMAGE,
@@ -182,13 +253,11 @@ def _upload_image(client, bucket: str, job, filename: str, raw: bytes):
     )
 
 
-def _image_content_type(ext: str) -> str:
-    return {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}.get(
-        (ext or "").lower(), "image/jpeg"
-    )
-
-
 def _upload_video(client, bucket: str, job, filename: str, raw: bytes):
+    # MP4/MOV/M4V all start with an ISO base-media ftyp box; an extension-only
+    # check would publish any bytes as video/mp4.
+    if len(raw) < 12 or raw[4:8] != b"ftyp":
+        raise ValueError(_("Video content could not be read."))
     ext = os.path.splitext(filename or "")[1].lower() or ".mp4"
     if ext == ".mov":
         content_type = "video/quicktime"
@@ -201,6 +270,7 @@ def _upload_video(client, bucket: str, job, filename: str, raw: bytes):
         job.academic_year_level.academic_year.name,
         int(job.academic_year_level.level.ordering),
         filename,
+        hashlib.sha256(raw).hexdigest()[:6],
     )
     _put_bytes(client, bucket, original_key, raw, content_type)
     return GraduationGalleryItem(
@@ -212,6 +282,72 @@ def _upload_video(client, bucket: str, job, filename: str, raw: bytes):
         byte_size=len(raw),
         width=None,
         height=None,
+        uploaded_by_id=job.created_by_id,
+    )
+
+
+def _process_single_path(client, bucket: str, job, filename: str, tmp_path: str) -> dict:
+    """Process one non-zip upload without loading a large video into memory."""
+    kind = gg.classify_upload(filename, job.content_type or "")
+    size = os.path.getsize(tmp_path)
+    if kind == "image" and size > gg.MAX_SINGLE_IMAGE_BYTES:
+        return {"total": 1, "processed": 0, "failed": 1, "error": str(_("Image files must be 25 MB or smaller."))}
+    if kind == "video" and size > gg.MAX_SINGLE_VIDEO_BYTES:
+        return {"total": 1, "processed": 0, "failed": 1, "error": str(_("Video files must be 500 MB or smaller."))}
+    try:
+        if kind == "image":
+            with open(tmp_path, "rb") as fh:
+                raw = fh.read(gg.MAX_SINGLE_IMAGE_BYTES + 1)
+            item = _upload_image(client, bucket, job, filename, raw)
+        elif kind == "video":
+            item = _upload_video_path(client, bucket, job, filename, tmp_path, size)
+        else:
+            return {"total": 1, "processed": 0, "failed": 1, "error": str(_("Only JPG, PNG, WebP images or MP4 videos are allowed."))}
+        item.save()
+        return {"total": 1, "processed": 1, "failed": 0, "error": ""}
+    except ValueError as exc:
+        return {"total": 1, "processed": 0, "failed": 1, "error": str(exc)}
+
+
+def _upload_video_path(
+    client, bucket: str, job, filename: str, tmp_path: str, size: int
+) -> GraduationGalleryItem:
+    """Stream one video from disk: validate the ftyp box, hash, upload_file."""
+    with open(tmp_path, "rb") as fh:
+        header = fh.read(12)
+    if len(header) < 12 or header[4:8] != b"ftyp":
+        raise ValueError(_("Video content could not be read."))
+    ext = os.path.splitext(filename or "")[1].lower() or ".mp4"
+    if ext == ".mov":
+        content_type = "video/quicktime"
+    elif ext == ".m4v":
+        content_type = "video/x-m4v"
+    else:
+        ext = ".mp4"
+        content_type = "video/mp4"
+    hasher = hashlib.sha256()
+    with open(tmp_path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            hasher.update(chunk)
+    original_key = gg.build_original_key(
+        job.academic_year_level.academic_year.name,
+        int(job.academic_year_level.level.ordering),
+        filename,
+        hasher.hexdigest()[:6],
+    )
+    client.upload_file(
+        tmp_path,
+        bucket,
+        original_key,
+        ExtraArgs={"ContentType": content_type, "CacheControl": _cache_control()},
+    )
+    return GraduationGalleryItem(
+        academic_year_level_id=job.academic_year_level_id,
+        kind=GraduationGalleryItem.Kind.VIDEO,
+        display_key=original_key,
+        original_key=original_key,
+        original_filename=(filename or "video.mp4")[:255],
+        byte_size=size,
         uploaded_by_id=job.created_by_id,
     )
 
@@ -245,12 +381,36 @@ def _read_entry_bounded(archive: zipfile.ZipFile, info, limit: int) -> bytes:
     return data
 
 
+def _extract_entry_path(archive: zipfile.ZipFile, info, limit: int) -> tuple[str, int]:
+    """Write one zip entry to a bounded temp file without buffering it twice."""
+    fd, path = tempfile.mkstemp(prefix="gallery-zip-")
+    written = 0
+    try:
+        with os.fdopen(fd, "wb") as out, archive.open(info, "r") as source:
+            while True:
+                chunk = source.read(1024 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > limit:
+                    raise ValueError("entry exceeds its expanded-byte budget")
+                out.write(chunk)
+        return path, written
+    except Exception:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+
+
 def _process_zip(client, bucket: str, job, tmp_path: str) -> dict:
     items: list[GraduationGalleryItem] = []
     failed = 0
     total = 0
     error = ""
     expanded_bytes = 0
+    last_touch = time.monotonic()
     try:
         archive = zipfile.ZipFile(tmp_path)
     except zipfile.BadZipFile:
@@ -272,26 +432,47 @@ def _process_zip(client, bucket: str, job, tmp_path: str) -> dict:
                 error = str(_("The archive exceeds the expanded-size budget; remaining files were skipped."))
                 break
             try:
-                raw = _read_entry_bounded(archive, info, limit)
+                if kind == "video":
+                    entry_path, entry_size = _extract_entry_path(archive, info, limit)
+                else:
+                    raw = _read_entry_bounded(archive, info, limit)
+                    entry_path, entry_size = None, len(raw)
             except (ValueError, OSError, RuntimeError, zipfile.BadZipFile):
                 failed += 1
                 continue
-            if expanded_bytes + len(raw) > gg.MAX_ZIP_EXPANDED_BYTES:
+            if expanded_bytes + entry_size > gg.MAX_ZIP_EXPANDED_BYTES:
+                if entry_path:
+                    try:
+                        os.unlink(entry_path)
+                    except OSError:
+                        pass
                 failed += 1
                 error = str(_("The archive exceeds the expanded-size budget; remaining files were skipped."))
                 break
-            expanded_bytes += len(raw)
+            expanded_bytes += entry_size
             try:
                 if kind == "image":
                     items.append(_upload_image(client, bucket, job, base, raw))
                 else:
-                    items.append(_upload_video(client, bucket, job, base, raw))
+                    items.append(
+                        _upload_video_path(client, bucket, job, base, entry_path, entry_size)
+                    )
             except (ValueError, OSError):
                 failed += 1
-                continue
+            finally:
+                if entry_path:
+                    try:
+                        os.unlink(entry_path)
+                    except OSError:
+                        pass
             if len(items) >= _CHUNK:
                 GraduationGalleryItem.objects.bulk_create(items, batch_size=_CHUNK, ignore_conflicts=True)
                 items = []
+                job.save(update_fields=["updated_at"])
+                last_touch = time.monotonic()
+            elif time.monotonic() - last_touch >= _HEARTBEAT_SECONDS:
+                job.save(update_fields=["updated_at"])
+                last_touch = time.monotonic()
     if items:
         GraduationGalleryItem.objects.bulk_create(items, batch_size=_CHUNK, ignore_conflicts=True)
     processed = total - failed

@@ -57,7 +57,7 @@ def _queue(key, label, *, count, url, items, empty_label, icon, tone="red", acti
     }
 
 
-def _pending_applications_queue(actor):
+def _pending_applications_queue():
     queryset = User.objects.filter(application_status="pending")
     count = queryset.count()
     items = []
@@ -125,7 +125,10 @@ def _failed_media_queue(actor, *, can_see_all: bool):
 
 
 def _ungraded_queue():
-    queryset = Submission.objects.filter(is_graded=False)
+    queryset = Submission.objects.filter(
+        is_graded=False,
+        question__removed_at__isnull=True,
+    )
     count = queryset.count()
     items = []
     if count:
@@ -231,18 +234,27 @@ def _upcoming_rows(active_year) -> list[dict]:
     return rows[:MAX_UPCOMING_ITEMS]
 
 
-def build_today_context(*, actor, active_year, can_see_admin_queues, can_grade) -> dict:
+def build_today_context(
+    *,
+    actor,
+    active_year,
+    can_see_admin_queues,
+    can_grade,
+    can_manage_media_jobs=False,
+) -> dict:
     """Return the capability-safe Today queue contract for one actor.
 
-    ``can_manage_content`` owns the page gate; the extra capability flags come
+    ``can_view_today`` owns the page gate; the extra capability flags come
     from the canonical decorator functions in the calling view so templates
     never repeat role strings. The academic scope is passed in normalized form
-    (one active year or none).
+    (one active year or none). The media queue only appears for a Super Admin
+    because the Media/R2 area is Super Admin-only.
     """
     queues = []
     if can_see_admin_queues:
-        queues.append(_pending_applications_queue(actor))
-    queues.append(_failed_media_queue(actor, can_see_all=can_see_admin_queues))
+        queues.append(_pending_applications_queue())
+    if can_manage_media_jobs:
+        queues.append(_failed_media_queue(actor, can_see_all=True))
     if can_grade:
         queues.append(_ungraded_queue())
     if can_see_admin_queues:

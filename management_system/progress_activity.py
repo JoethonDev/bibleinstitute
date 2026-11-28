@@ -2,9 +2,10 @@ import json
 import hashlib
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
+from django.core.cache import cache
 from django.db import transaction
 from django.db.models import Count, Max, Min, Q, Sum
 from django.utils import timezone
@@ -22,6 +23,7 @@ from .models import (
     PublicationStatus,
     ViewingSession,
 )
+from .utils.helpers import parse_lesson_links
 from .utils.hls_parser import get_lesson_segments
 from .utils.lesson_access import lesson_is_available
 from .utils.progress_merge import (
@@ -31,6 +33,7 @@ from .utils.progress_merge import (
     saved_prefix_ack,
     subtract_ranges,
     take_ordered_prefix,
+    to_centiseconds,
     unique_seconds,
 )
 
@@ -54,10 +57,7 @@ def format_active_duration(seconds: int) -> str:
 
 
 def part_display_name(lesson: Lesson, part_id: str) -> str:
-    try:
-        links = json.loads(lesson.links or "[]")
-    except (TypeError, ValueError, json.JSONDecodeError):
-        links = []
+    links = parse_lesson_links(lesson.links)
     parts = []
     if isinstance(links, list):
         for link in links:
@@ -425,9 +425,7 @@ def normalize_progress_heartbeat(payload: object) -> dict:
         raise ProgressHeartbeatError("invalid_payload", _("Invalid active time."))
     if not active_decimal.is_finite() or active_decimal < 0 or active_decimal > 3600:
         raise ProgressHeartbeatError("invalid_payload", _("Invalid active time."))
-    active_centiseconds = int(
-        (active_decimal * 100).to_integral_value(rounding=ROUND_HALF_UP)
-    )
+    active_centiseconds = to_centiseconds(active_decimal)
     active_seconds = active_centiseconds / 100
     # The client reports the playback speed it used for this batch. The budget
     # is earned at that speed (clamped to 1x-2x), so an honest 1x viewer earns
@@ -440,9 +438,7 @@ def normalize_progress_heartbeat(payload: object) -> dict:
     if not rate_decimal.is_finite() or rate_decimal <= 0:
         rate_decimal = Decimal("1")
     rate_decimal = min(Decimal("2"), max(Decimal("1"), rate_decimal))
-    playback_rate_centi = int(
-        (rate_decimal * 100).to_integral_value(rounding=ROUND_HALF_UP)
-    )
+    playback_rate_centi = to_centiseconds(rate_decimal)
     max_duration = Decimal(str(getattr(settings, "MEDIA_MAX_DURATION_SECONDS", 3 * 60 * 60)))
     raw_centisecond_ranges = []
     for item in raw_ranges:
@@ -464,15 +460,15 @@ def normalize_progress_heartbeat(payload: object) -> dict:
             or end > max_duration
         ):
             raise ProgressHeartbeatError("invalid_payload", _("Invalid time range format."))
-        start_cs = int((start * 100).to_integral_value(rounding=ROUND_HALF_UP))
-        end_cs = int((end * 100).to_integral_value(rounding=ROUND_HALF_UP))
+        start_cs = to_centiseconds(start)
+        end_cs = to_centiseconds(end)
         if end_cs <= start_cs:
             raise ProgressHeartbeatError("invalid_payload", _("Time range is below centisecond precision."))
         raw_centisecond_ranges.append((start_cs / 100, end_cs / 100))
 
     ranges = normalize_ranges(raw_centisecond_ranges)
     canonical_ranges = [
-        [int(Decimal(str(start)) * 100), int(Decimal(str(end)) * 100)]
+        [to_centiseconds(start), to_centiseconds(end)]
         for start, end in ranges
     ]
     canonical = {
@@ -511,7 +507,7 @@ def edge_credit_budget_centiseconds(
     1.00-2.00: the budget accrues at that rate per second of server time.
     """
     try:
-        rate_centi = int(round(float(playback_rate if playback_rate is not None else 1) * 100))
+        rate_centi = to_centiseconds(playback_rate if playback_rate is not None else 1) or 100
     except (TypeError, ValueError):
         rate_centi = 100
     rate_centi = max(100, min(200, rate_centi))
@@ -525,16 +521,8 @@ def edge_credit_budget_centiseconds(
         )
         # microseconds x centi-rate / 1e6 = media centiseconds, rounded half up.
         earned_centiseconds = (elapsed_microseconds * rate_centi + 500_000) // 1_000_000
-    consumed_centiseconds = int(
-        (Decimal(str(earned_consumed_seconds)) * 100).to_integral_value(
-            rounding=ROUND_HALF_UP,
-        )
-    )
-    slack_centiseconds = int(
-        (Decimal(str(slack_remaining_seconds)) * 100).to_integral_value(
-            rounding=ROUND_HALF_UP,
-        )
-    )
+    consumed_centiseconds = to_centiseconds(earned_consumed_seconds)
+    slack_centiseconds = to_centiseconds(slack_remaining_seconds)
     available_centiseconds = max(0, earned_centiseconds - consumed_centiseconds)
     return earned_centiseconds, available_centiseconds + max(0, slack_centiseconds)
 
@@ -702,10 +690,14 @@ def apply_progress_heartbeat(
         and heartbeat["digest"] == session.last_payload_digest
         and session.last_acknowledgement
     ):
+        stored = session.last_acknowledgement
         return ProgressHeartbeatResult(
             percent=0,
             completed=False,
-            stored_acknowledgement=session.last_acknowledgement,
+            status=stored.get("status", "ok"),
+            reason=stored.get("reason", ""),
+            terminal=bool(stored.get("terminal", False)),
+            stored_acknowledgement=stored,
         )
     if sequence <= session.heartbeat_sequence:
         current = LectureProgress.objects.filter(
@@ -815,7 +807,7 @@ def apply_progress_heartbeat(
             defaults={"merged_ranges": []},
         )
         progress = LectureProgress.objects.select_for_update().get(pk=progress.pk)
-        locked_session = ViewingSession.objects.select_for_update().select_related(
+        locked_session = ViewingSession.objects.select_for_update(of=("self",)).select_related(
             "lesson__course_offering__academic_year_level__academic_year"
         ).get(pk=session.pk)
         if (
@@ -841,10 +833,14 @@ def apply_progress_heartbeat(
                 heartbeat["digest"] == locked_session.last_payload_digest
                 and locked_session.last_acknowledgement
             ):
+                stored = locked_session.last_acknowledgement
                 return ProgressHeartbeatResult(
                     percent=0,
                     completed=False,
-                    stored_acknowledgement=locked_session.last_acknowledgement,
+                    status=stored.get("status", "ok"),
+                    reason=stored.get("reason", ""),
+                    terminal=bool(stored.get("terminal", False)),
+                    stored_acknowledgement=stored,
                 )
             return resync("sequence_conflict", progress, last_sequence)
         if sequence < last_sequence:
@@ -889,7 +885,7 @@ def apply_progress_heartbeat(
             min(12_000, available_centiseconds) / 100,
         )
         accepted_centiseconds = sum(
-            int(Decimal(str(end)) * 100) - int(Decimal(str(start)) * 100)
+            to_centiseconds(end) - to_centiseconds(start)
             for start, end in accepted_ranges
         )
         earned_total, _available = edge_credit_budget_centiseconds(
@@ -899,16 +895,8 @@ def apply_progress_heartbeat(
             progress.edge_slack_remaining_seconds,
             session_rate,
         )
-        consumed_before = int(
-            (Decimal(str(locked_session.edge_earned_seconds_consumed)) * 100).to_integral_value(
-                rounding=ROUND_HALF_UP,
-            )
-        )
-        slack_before = int(
-            (Decimal(str(progress.edge_slack_remaining_seconds)) * 100).to_integral_value(
-                rounding=ROUND_HALF_UP,
-            )
-        )
+        consumed_before = to_centiseconds(locked_session.edge_earned_seconds_consumed)
+        slack_before = to_centiseconds(progress.edge_slack_remaining_seconds)
         earned_available_centiseconds = max(0, earned_total - consumed_before)
         earned_spent = min(accepted_centiseconds, earned_available_centiseconds)
         slack_spent = accepted_centiseconds - earned_spent
@@ -972,6 +960,9 @@ def apply_progress_heartbeat(
         else:
             credited_active_seconds = 0
             locked_session.heartbeat_sequence = sequence
+            # A superseded or ended session must not escape the two-second
+            # report floor just because it no longer refreshes last_heartbeat.
+            locked_session.last_heartbeat = now
 
         if heartbeat["ended"] and was_ended is None:
             locked_session.ended_at = now
@@ -1012,6 +1003,8 @@ def apply_progress_heartbeat(
             accepted_ranges,
         )
         reason = ""
+        status = "ok"
+        terminal = False
         if ack_ranges["remaining_ranges"]:
             if requested_ranges and not requested_on_timeline:
                 reason = "outside_media_timeline"
@@ -1019,11 +1012,22 @@ def apply_progress_heartbeat(
                 reason = "credit_budget_exhausted"
             else:
                 reason = "partial_progress"
+            # Ranges outside this media timeline can never be saved. A
+            # remainder left when the session is ending, superseded, ended or
+            # expired can never earn more credit. Answer terminally so both old
+            # and new clients stop replaying the same suffix forever.
+            if (
+                reason == "outside_media_timeline"
+                or heartbeat["ended"]
+                or not live_window
+            ):
+                status = "rejected"
+                terminal = True
         elif not live_window and heartbeat["active_centiseconds"]:
             reason = "replay_activity_not_credited"
 
         ack = {
-            "status": "ok",
+            "status": status,
             "percent": percent,
             "completed": progress.completed_at is not None,
             "session_id": session_id,
@@ -1033,7 +1037,7 @@ def apply_progress_heartbeat(
             "remaining_ranges": as_json_ranges(ack_ranges["remaining_ranges"]),
             "credited_active_seconds": int(credited_active_seconds or 0),
             "reason": reason,
-            "terminal": False,
+            "terminal": terminal,
             "last_sequence": sequence,
             "next_range_index": int(ack_ranges["next_range_index"]),
             "ack_truncated": bool(ack_ranges["ack_truncated"]),
@@ -1046,6 +1050,7 @@ def apply_progress_heartbeat(
             "activity_cursor_at",
             "edge_earned_seconds_consumed",
             "edge_credit_rate",
+            "last_heartbeat",
             "last_payload_digest",
             "last_acknowledgement",
             "ended_at",
@@ -1053,6 +1058,9 @@ def apply_progress_heartbeat(
         return ProgressHeartbeatResult(
             percent=percent,
             completed=progress.completed_at is not None,
+            status=ack["status"],
+            reason=ack["reason"],
+            terminal=ack["terminal"],
             stored_acknowledgement=ack,
         )
 
@@ -1071,13 +1079,54 @@ def _online_attendance_outcome(
     return "absent", Decimal("0.00")
 
 
-def online_attendance_score_for_lesson(
-    published_at: datetime,
-    completed_at: datetime | None,
-    policy: AttendancePolicy,
-) -> Decimal:
-    """Return the approved online attendance score at exact day boundaries."""
-    return _online_attendance_outcome(published_at, completed_at, policy)[1]
+ONLINE_ATTENDANCE_PARTS_CACHE_SECONDS = 300
+
+
+def _online_attendance_required_parts(offering_ids, start, end):
+    """Return the published lesson/part denominator, cached per scope window.
+
+    A population export calls the attendance page once per 25-student batch;
+    re-reading and re-parsing every lesson's links for each batch dominated the
+    run, so the bounded denominator is cached for five minutes.
+    """
+    key = "online-attendance-parts:v1:" + hashlib.sha1(
+        repr((sorted(offering_ids), str(start), str(end))).encode("utf-8")
+    ).hexdigest()
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    lessons = {}
+    required_parts = {}
+    for lesson in Lesson.objects.filter(
+        course_offering_id__in=offering_ids,
+        status=PublicationStatus.PUBLISHED,
+    ).values("id", "links", "opening_date", "created_date"):
+        published_at = lesson["opening_date"] or timezone.make_aware(
+            datetime.combine(lesson["created_date"], time.min)
+        )
+        publish_day = timezone.localtime(published_at).date()
+        if (published_at < start if isinstance(start, datetime) else publish_day < start) or (
+            published_at > end if isinstance(end, datetime) else publish_day > end
+        ):
+            continue
+        links = parse_lesson_links(lesson["links"])
+        parts = set()
+        if isinstance(links, list):
+            for link in links:
+                if not isinstance(link, dict) or link.get("file_type") not in {"video", "audio"}:
+                    continue
+                part_id = link.get("part_id")
+                if isinstance(part_id, str) and part_id.strip():
+                    parts.add(part_id)
+        if parts:
+            lessons[lesson["id"]] = (len(parts), published_at)
+            required_parts[lesson["id"]] = parts
+    cache.set(
+        key,
+        (lessons, required_parts),
+        ONLINE_ATTENDANCE_PARTS_CACHE_SECONDS,
+    )
+    return lessons, required_parts
 
 
 def online_attendance_for_students(
@@ -1107,35 +1156,9 @@ def online_attendance_for_students(
     start = timezone.make_aware(window_start) if isinstance(window_start, datetime) and timezone.is_naive(window_start) else window_start
     end = timezone.make_aware(window_end) if isinstance(window_end, datetime) and timezone.is_naive(window_end) else window_end
 
-    lessons = {}
-    required_parts = {}
-    for lesson in Lesson.objects.filter(
-        course_offering_id__in=offering_ids,
-        status=PublicationStatus.PUBLISHED,
-    ).values("id", "links", "opening_date", "created_date"):
-        published_at = lesson["opening_date"] or timezone.make_aware(
-            datetime.combine(lesson["created_date"], time.min)
-        )
-        publish_day = timezone.localtime(published_at).date()
-        if (published_at < start if isinstance(start, datetime) else publish_day < start) or (
-            published_at > end if isinstance(end, datetime) else publish_day > end
-        ):
-            continue
-        try:
-            links = json.loads(lesson["links"] or "[]")
-        except (TypeError, ValueError, json.JSONDecodeError):
-            links = []
-        parts = set()
-        if isinstance(links, list):
-            for link in links:
-                if not isinstance(link, dict) or link.get("file_type") not in {"video", "audio"}:
-                    continue
-                part_id = link.get("part_id")
-                if isinstance(part_id, str) and part_id.strip():
-                    parts.add(part_id)
-        if parts:
-            lessons[lesson["id"]] = (len(parts), published_at)
-            required_parts[lesson["id"]] = parts
+    lessons, required_parts = _online_attendance_required_parts(
+        offering_ids, start, end
+    )
 
     result = {
         student_id: {
@@ -1150,26 +1173,36 @@ def online_attendance_for_students(
     if not lessons:
         return result
 
-    required_progress = Q(pk__in=[])
-    for lesson_id, part_ids in required_parts.items():
-        required_progress |= Q(lesson_id=lesson_id, part_id__in=part_ids)
-    completions = LectureProgress.objects.filter(
-        student_id__in=student_ids,
-        percent__gte=80,
-        completed_at__isnull=False,
-    ).filter(required_progress).values("student_id", "lesson_id").annotate(
-        completed_parts=Count("pk"),
-        completed_at=Max("completed_at"),
+    # One superset query (lesson IN + part IN) instead of a 350-branch OR;
+    # the exact (lesson, part) pairing is checked in Python below.
+    all_parts = set().union(*required_parts.values()) if required_parts else set()
+    completions = (
+        LectureProgress.objects.filter(
+            student_id__in=student_ids,
+            percent__gte=80,
+            completed_at__isnull=False,
+            lesson_id__in=required_parts.keys(),
+            part_id__in=all_parts,
+        ).values("student_id", "lesson_id", "part_id", "completed_at")
     )
+    completed: dict[tuple[int, int], set[str]] = {}
+    latest: dict[tuple[int, int], object] = {}
     for completion in completions:
-        student_facts = result[completion["student_id"]]
-        lesson_id = completion["lesson_id"]
-        required_count, published_at = lessons[lesson_id]
-        if completion["completed_parts"] != required_count:
+        key = (completion["student_id"], completion["lesson_id"])
+        if completion["part_id"] not in required_parts.get(completion["lesson_id"], set()):
             continue
+        completed.setdefault(key, set()).add(completion["part_id"])
+        current = latest.get(key)
+        if current is None or completion["completed_at"] > current:
+            latest[key] = completion["completed_at"]
+    for (student_id, lesson_id), parts in completed.items():
+        required_count, published_at = lessons[lesson_id]
+        if len(parts) != required_count:
+            continue
+        student_facts = result[student_id]
         outcome, score = _online_attendance_outcome(
             published_at,
-            completion["completed_at"],
+            latest[(student_id, lesson_id)],
             policy,
         )
         if outcome == "full":

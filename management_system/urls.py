@@ -1,7 +1,44 @@
 from django.contrib.auth import views as auth_views
 from django.urls import include, path
 from management_system import password_reset as password_reset_views
-from management_system.views import *
+from management_system.views import (
+    ProfileDetail, CreateUser, DeleteUser, UpdateUser, CreateCourse, DeleteCourse,
+    UpdateCourse, DeleteLesson, DeleteQuiz,
+    about_page, academic_offerings_by_scope, academic_payment_document, academic_setup,
+    academic_year_activate, academic_year_create, academic_year_delete, academic_year_edit,
+    academic_year_level_delete, academic_year_level_weekdays, add_holiday, add_meeting,
+    admin_panel, api_create_folder, api_delete_file, api_delete_files_batch, api_delete_folder,
+    api_delete_m3u8_file, api_download_file, api_get_file_metadata, api_get_storage_stats,
+    api_list_files, api_move_file, api_quiz_status, api_rename_file, api_search_files,
+    application_analytics_dashboard, application_decision, application_delete,
+    application_document, application_review, applications_dashboard, attendance_correction,
+    attendance_management, attendance_policy_save, attendance_reconcile,
+    bulk_application_decision, bulk_delete_courses, bulk_delete_lessons, bulk_delete_quizzes,
+    bulk_delete_users, bulk_promotion_results, calendar_management, command_palette_search,
+    content_qa_dashboard, copy_course_offerings, course_dashboard, course_offering_create,
+    course_offering_delete, course_offering_edit, create_lesson, create_quiz,
+    delete_attendance, delete_holiday, delete_meeting, delete_quiz_submission, download_qr,
+    duplicate_course, duplicate_lesson, duplicate_quiz, evaluation_result_override,
+    exceptional_course_assign, export_application_analytics_csv, export_evaluation_xlsx,
+    export_grades_matrix_xlsx, export_quiz_submissions_csv, export_quiz_summary_csv,
+    export_report_csv, export_report_xlsx, export_submission_csv, export_users_csv,
+    generate_audio_download, grades_matrix_dashboard, historical_intake, historical_promote,
+    index, lesson_dashboard, lesson_detail, lesson_document, lesson_manifest, level_create,
+    level_delete, level_edit, levels_dashboard, media_gate_refresh, media_job_attachment_retry,
+    media_job_cleanup, media_job_publish_retry, media_job_retry, media_job_source_complete,
+    media_job_status, media_job_status_batch, media_job_stop, media_jobs_collection,
+    media_processing_status, navigate_folder, payments_matrix_dashboard, portal,
+    profile_academic_payment, profile_missing_documents, program_page, progress_dashboard,
+    progress_heartbeat, promotion_formula, promotion_history, promotion_result, quiz_dashboard,
+    quiz_detail, quiz_exceptional_opening, quiz_json_preview, quiz_recalculation_status,
+    quiz_settings, quiz_snapshot, quiz_start, r2_management_dashboard, recalculate_quizzes,
+    record_attendance, regenerate_qr, regrade_quiz_question, report_dashboard, robots_txt,
+    scan_preview, scanner, signup, signup_settings, sitemap_xml, start_viewing_session,
+    student_archive, student_calendar, student_erase, student_lookup, student_overview,
+    submission_dashboard, submission_user, take_exam, update_lesson, update_quiz, upload_file,
+    user_bulk_create, user_dashboard, user_profile, user_unlock, view_course_details,
+    view_courses, view_lesson_details,
+)
 from management_system.direct_upload_views import (
     direct_upload_authorize,
     direct_upload_discard,
@@ -48,6 +85,7 @@ from management_system.notification_views import (
     student_notification_read,
     student_notification_read_all,
     student_notifications,
+    student_quiz_reminder_preference,
 )
 from management_system import gallery_views as graduation_gallery_views
 from management_system import portal_views as portal_extra_views
@@ -138,6 +176,7 @@ urlpatterns = [
     path('notifications/panel/', student_notification_panel, name="student-notification-panel"),
     path('notifications/live/', student_notification_live, name="student-notification-live"),
     path('notifications/read-all/', student_notification_read_all, name="student-notification-read-all"),
+    path('notifications/exam-reminders/', student_quiz_reminder_preference, name="student-quiz-reminder-preference"),
     path('notifications/<int:notification_id>/open/', student_notification_open, name="student-notification-open"),
     path('notifications/<int:notification_id>/read/', student_notification_read, name="student-notification-read"),
 
@@ -170,6 +209,9 @@ urlpatterns = [
         name="student-experience-override",
     ),
     path('dashboard/users/<int:user_id>/delete/', DeleteUser.as_view(), name="user-delete"),
+    path('dashboard/users/<int:user_id>/unlock/', user_unlock, name="user-unlock"),
+    path('dashboard/users/<int:user_id>/archive/', student_archive, name="student-archive"),
+    path('dashboard/users/<int:user_id>/erase/', student_erase, name="student-erase"),
     path('dashboard/users/<int:user_id>/update/', UpdateUser.as_view(), name="user-update"),
     path('dashboard/users/historical-intake/', historical_intake, name="historical-intake"),
     path('dashboard/users/historical-intake/<int:summary_id>/promote/', historical_promote, name="historical-promote"),
@@ -360,6 +402,7 @@ urlpatterns = [
     path('dashboard/galleries/', graduation_gallery_views.graduation_gallery_manage, name="graduation-gallery-manage"),
     path('api/gallery/upload-authorize/', graduation_gallery_views.gallery_upload_authorize, name="gallery-upload-authorize"),
     path('api/gallery/jobs/<uuid:job_id>/', graduation_gallery_views.gallery_job_status, name="gallery-job-status"),
+    path('dashboard/galleries/jobs/<uuid:job_id>/retry/', graduation_gallery_views.gallery_job_retry, name="gallery-job-retry"),
     path('api/gallery/items/<int:item_id>/delete/', graduation_gallery_views.gallery_item_delete, name="gallery-item-delete"),
 
     # Download-our-app page (login-gated) and admin publishing

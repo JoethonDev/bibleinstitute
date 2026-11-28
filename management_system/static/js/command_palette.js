@@ -230,57 +230,7 @@
         box.appendChild(e);
       });
   }
-  function rerender() {
-    if (!ensure()) return;
-    if (parseQuery().q.length < 2) renderRecents();
-    else search();
-  }
-  function pick(i) {
-    var r = items[i];
-    if (r) { storeRecent(r); window.location.href = r.url; }
-  }
-  document.addEventListener("keydown", function (e) {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); open(); return; }
-    if (!ensure()) return;
-    var modal = document.getElementById("commandPaletteModal");
-    var shown = modal && modal.classList.contains("show");
-    if (!shown) return;
-    // vim-style "g u" scope shortcut while the query is empty.
-    if (document.activeElement === input && !input.value && e.key.toLowerCase() === "g" && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      e.preventDefault();
-      gArmedAt = Date.now();
-      input.setAttribute("placeholder", "g ...");
-      return;
-    }
-    if (gArmedAt) {
-      var fresh = Date.now() - gArmedAt < 1200;
-      gArmedAt = 0;
-      input.setAttribute("placeholder", t("Search"));
-      if (fresh && PREFIXES[e.key.toLowerCase()] && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        e.preventDefault();
-        typeFilter = PREFIXES[e.key.toLowerCase()];
-        input.value = "";
-        input.setAttribute("placeholder", t("Search") + " [" + typeFilter + "]");
-        input.focus();
-        renderRecents();
-        return;
-      }
-      if (fresh && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && e.key !== "Escape") {
-        // Not a scope letter: replay the held "g" plus this key as text.
-        e.preventDefault();
-        input.value = "g" + e.key;
-        search();
-        return;
-      }
-      if (e.key === "Escape") return;
-    }
-    if (e.key === "ArrowDown") { e.preventDefault(); active = items.length ? (active + 1) % items.length : 0; rerenderKeep(); }
-    else if (e.key === "ArrowUp") { e.preventDefault(); active = items.length ? (active - 1 + items.length) % items.length : 0; rerenderKeep(); }
-    else if (e.key === "Enter" && items[active]) { pick(active); }
-    else if (e.key === "Escape" && typeFilter) { typeFilter = null; input.setAttribute("placeholder", t("Search")); search(); }
-  });
-  var reduceMotion = false;
-  try { reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches; } catch (e) {}
+
   function rerenderKeep() {
     // Move highlight without refetching: toggle classes on current rows,
     // then glide the active row into view when it leaves the visible area.

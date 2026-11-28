@@ -27,7 +27,7 @@ need a fragment endpoint that does not exist yet, so none is invented.
                 <span>{% translate "Scanner" %}</span>
             </a>
             {% endif %}
-            {% if caps.manage_content %}
+            {% if caps.view_calendar %}
             <a href="{% url 'calendar-management' %}" class="aw-btn aw-btn--sm">
                 <svg class="aw-ico" aria-hidden="true"><use href="#i-calendar"></use></svg>
                 <span>{% translate "Calendar" %}</span>
@@ -184,6 +184,9 @@ need a fragment endpoint that does not exist yet, so none is invented.
                         <svg class="aw-ico" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
                         {% translate "Scroll horizontally to see all columns." %}
                     </div>
+                    {% if meetings_capped %}
+                    <p class="aw-field-hint">{% blocktranslate with shown=meeting_count total=meetings_total %}Showing {{ shown }} of {{ total }} meetings; narrow the dates to see the rest.{% endblocktranslate %}</p>
+                    {% endif %}
                     <div class="aw-matrix-wrap">
                         <table class="aw-matrix">
                             <caption class="visually-hidden">{% translate "Attendance matrix by student and meeting" %}</caption>

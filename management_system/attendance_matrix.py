@@ -50,6 +50,10 @@ def attendance_matrix_meetings(
     ]
 
 
+DEFAULT_WINDOW_DAYS = 90
+MAX_MATRIX_COLUMNS = 60
+
+
 def _meeting_record_queryset(meetings: list[dict[str, Any]]) -> QuerySet[AttendanceRecord]:
     """Build the common record scope from the selected matrix columns."""
     if not meetings:
@@ -88,11 +92,9 @@ def attendance_matrix_student_queryset(
             normalized_contains_q(("first_name", "last_name", "username", "email"), normalized_name)
         )
 
+    # Source/action are display filters: completion membership and scores use
+    # the complete entrance/exit pairs, never the filtered subset.
     records = _meeting_record_queryset(meetings)
-    if source:
-        records = records.filter(source=source)
-    if action:
-        records = records.filter(action=action)
 
     student_ids = records.values("student_id")
     if status in {"scanned", "complete", "incomplete"}:
@@ -139,19 +141,22 @@ def attendance_matrix_page(
         return []
 
     records = _meeting_record_queryset(meetings).filter(student_id__in=student_ids)
-    if source:
-        records = records.filter(source=source)
-    if action:
-        records = records.filter(action=action)
     records = records.select_related("scanned_by")
+    # Filters are presentation-only: grading always uses the complete pair, so
+    # selecting Source=Scan cannot turn a scanned entrance + reconciled exit
+    # into an incomplete day or change the score.
     record_map: dict[tuple[int, int, Any], dict[str, AttendanceRecord]] = {}
+    display_map: dict[tuple[int, int, Any], dict[str, AttendanceRecord]] = {}
     for record in records:
         student_id = getattr(record, "student_id")
         offering_id = getattr(record, "course_offering_id")
-        record_map.setdefault(
-            (student_id, offering_id, record.attendance_date),
-            {},
-        )[record.action] = record
+        key = (student_id, offering_id, record.attendance_date)
+        record_map.setdefault(key, {})[record.action] = record
+        if source and record.source != source:
+            continue
+        if action and record.action != action:
+            continue
+        display_map.setdefault(key, {})[record.action] = record
 
     rows = []
     for student in students:
@@ -159,7 +164,9 @@ def attendance_matrix_page(
         full_days = fully_scanned_days = partial_days = incomplete_days = absent_days = 0
         score = 0
         for meeting in meetings:
-            pair = record_map.get((student.pk, meeting["offering_id"], meeting["date"]), {})
+            key = (student.pk, meeting["offering_id"], meeting["date"])
+            pair = record_map.get(key, {})
+            display_pair = display_map.get(key, {})
             fully_scanned_days += int(fully_scanned_attendance_day(pair))
             day = grade_attendance_day(pair.get("entrance"), pair.get("exit"), policy)
             if day.status == AttendanceDayStatus.ON_TIME:
@@ -177,15 +184,15 @@ def attendance_matrix_page(
             score += day.grade
             cells.append({
                 "meeting": meeting,
-                "entrance": pair.get("entrance"),
-                "exit": pair.get("exit"),
+                "entrance": display_pair.get("entrance"),
+                "exit": display_pair.get("exit"),
                 "status": day.status,
                 "status_label": AttendanceDayStatus(day.status).label,
                 "grade": day.grade,
-                "entrance_source_label": _record_source_label(pair.get("entrance")),
-                "exit_source_label": _record_source_label(pair.get("exit")),
-                "entrance_by_label": _record_by_label(pair.get("entrance")),
-                "exit_by_label": _record_by_label(pair.get("exit")),
+                "entrance_source_label": _record_source_label(display_pair.get("entrance")),
+                "exit_source_label": _record_source_label(display_pair.get("exit")),
+                "entrance_by_label": _record_by_label(display_pair.get("entrance")),
+                "exit_by_label": _record_by_label(display_pair.get("exit")),
             })
         rows.append({
             "student": student,

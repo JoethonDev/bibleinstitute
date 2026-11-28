@@ -13,15 +13,6 @@ TELEGRAM_WEBHOOK_PATH = "/api/telegram/webhook/"
 TELEGRAM_ADMIN_ROLE = "admin"
 TELEGRAM_STUDENT_ROLE = "student"
 
-# Existing LMS terminology maps to these role codes. ``moderator`` remains an
-# attendance-only role and is deliberately not silently granted Telegram
-# management or support access.
-TELEGRAM_ROLE_MAPPING = {
-    "Teacher": "staff",
-    "Mandatory": "moderator",
-    "Admin": TELEGRAM_ADMIN_ROLE,
-}
-TELEGRAM_MANAGEMENT_READ_ROLES = frozenset({TELEGRAM_ADMIN_ROLE, "staff"})
 TELEGRAM_LINKABLE_ROLES = frozenset({TELEGRAM_ADMIN_ROLE, "staff", TELEGRAM_STUDENT_ROLE})
 
 

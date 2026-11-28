@@ -5,7 +5,16 @@
 
 # Environment
 .env
+.env.*
 .env.example
+.compose.env
+
+# Secrets and host state - never copy TLS keys or operator config into image layers
+certs/
+runtime/
+*.pem
+*.key
+tmp/
 
 # Python virtual environments
 .venv

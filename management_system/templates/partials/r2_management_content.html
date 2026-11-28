@@ -56,7 +56,7 @@ the Bootstrap modal API.
 
         <div class="aw-card">
             <div class="aw-card-body aw-card-body--tight aw-stack">
-                <span id="stat-unavailable" class="aw-pill aw-pill--amber" style="display:none" role="status" aria-live="polite"></span>
+                <span id="stat-unavailable" class="aw-pill aw-pill--amber" hidden role="status" aria-live="polite"></span>
                 <div class="aw-storage-stats" id="storage-stats-container">
                     <div class="aw-storage-stat">
                         <div class="aw-flex">
@@ -65,7 +65,7 @@ the Bootstrap modal API.
                                 <span class="spinner-border spinner-border-sm"></span>
                                 {% else %}{{ storage_stats.total_files }}{% endif %}
                             </b>
-                            <small id="stat-total-files-approx" class="aw-pill aw-pill--plain aw-pill--amber"{% if not storage_stats.approximate %} style="display:none"{% endif %}>~</small>
+                            <small id="stat-total-files-approx" class="aw-pill aw-pill--plain aw-pill--amber"{% if not storage_stats.approximate %} hidden{% endif %}>~</small>
                         </div>
                         <span>{% translate "Total Files" %}</span>
                     </div>
@@ -76,7 +76,7 @@ the Bootstrap modal API.
                                 <span class="spinner-border spinner-border-sm"></span>
                                 {% else %}{{ total_size_formatted }}{% endif %}
                             </b>
-                            <small id="stat-total-storage-approx" class="aw-pill aw-pill--plain aw-pill--amber"{% if not storage_stats.approximate %} style="display:none"{% endif %}>~</small>
+                            <small id="stat-total-storage-approx" class="aw-pill aw-pill--plain aw-pill--amber"{% if not storage_stats.approximate %} hidden{% endif %}>~</small>
                         </div>
                         <span>{% translate "Total Storage" %}</span>
                     </div>
@@ -87,7 +87,7 @@ the Bootstrap modal API.
                                 <span class="spinner-border spinner-border-sm"></span>
                                 {% elif storage_stats.by_extension.mp4 %}{{ storage_stats.by_extension.mp4.count }}{% else %}0{% endif %}
                             </b>
-                            <small id="stat-video-files-approx" class="aw-pill aw-pill--plain aw-pill--amber"{% if not storage_stats.approximate %} style="display:none"{% endif %}>~</small>
+                            <small id="stat-video-files-approx" class="aw-pill aw-pill--plain aw-pill--amber"{% if not storage_stats.approximate %} hidden{% endif %}>~</small>
                         </div>
                         <span>{% translate "Video Files" %}</span>
                     </div>
@@ -98,7 +98,7 @@ the Bootstrap modal API.
                                 <span class="spinner-border spinner-border-sm"></span>
                                 {% elif storage_stats.by_extension.pdf %}{{ storage_stats.by_extension.pdf.count }}{% else %}0{% endif %}
                             </b>
-                            <small id="stat-pdf-files-approx" class="aw-pill aw-pill--plain aw-pill--amber"{% if not storage_stats.approximate %} style="display:none"{% endif %}>~</small>
+                            <small id="stat-pdf-files-approx" class="aw-pill aw-pill--plain aw-pill--amber"{% if not storage_stats.approximate %} hidden{% endif %}>~</small>
                         </div>
                         <span>{% translate "PDF Files" %}</span>
                     </div>

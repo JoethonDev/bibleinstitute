@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from contextlib import contextmanager
+from pathlib import PurePosixPath
 from typing import Iterator
 
 from django.core.exceptions import ValidationError
@@ -99,6 +100,56 @@ def _media_folder_filter(keys: tuple[str, ...]) -> Q:
             ancestor = ancestor.rsplit("/", 1)[0]
             query |= Q(requested_folder=ancestor)
     return query
+
+
+def _media_output_overlaps(
+    key: str,
+    *,
+    folder: str,
+    base: str,
+    is_folder: bool,
+) -> bool:
+    """True only for the media job's own outputs or an enclosing folder."""
+
+    folder = str(folder or "").strip().strip("/")
+    base = str(base or "").strip()
+    if not folder or not base:
+        return True
+    outputs = (
+        f"{folder}/{base}.m3u8",
+        f"{folder}/{base}_audio.m3u8",
+        f"{folder}/{base}.pdf",
+        f"{folder}/Downloadable Files/{base}.mp3",
+    )
+    if is_folder:
+        return any(_key_overlaps(key, output) for output in outputs)
+    stem = PurePosixPath(key).stem
+    if stem == base or stem.startswith(base + "_"):
+        return True
+    return any(_key_overlaps(key, output) for output in outputs)
+
+
+def assert_media_outputs_available(*keys: str, is_folder: bool) -> None:
+    """Allow independent renames while protecting a live media job's outputs."""
+
+    normalized_keys = tuple(str(key or "").strip().rstrip("/") for key in keys)
+    if not normalized_keys:
+        return
+    rows = list(
+        MediaProcessingJob.objects.filter(
+            Q(status__in=MEDIA_OUTPUT_STATUSES) | Q(cleanup_status__in=MEDIA_CLEANUP_STATUSES)
+        )
+        .filter(_media_folder_filter(normalized_keys))
+        .values_list("requested_folder", "output_base_name")[: MAX_ACTIVE_STORAGE_JOBS + 1]
+    )
+    if len(rows) > MAX_ACTIVE_STORAGE_JOBS:
+        raise ValidationError(_("Storage has reached its active operation limit. Try again shortly."))
+    if any(
+        _media_output_overlaps(key, folder=folder, base=base, is_folder=is_folder)
+        for key in normalized_keys
+        for folder, base in rows
+    ):
+        raise ValidationError(_("A media upload is already using this file or folder."))
 
 
 def assert_storage_namespace_available(

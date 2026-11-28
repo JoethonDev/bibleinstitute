@@ -70,7 +70,7 @@ def start_quiz_attempt(quiz_id: int, user) -> QuizAnswerSnapshot:
 def normalize_answers(quiz: Quiz, answers: dict) -> dict[str, str]:
     if not isinstance(answers, dict) or len(answers) > 500:
         raise ValidationError(_("Invalid quiz answers."))
-    valid = set(Question.objects.filter(quiz=quiz).values_list("pk", flat=True)[:501])
+    valid = set(Question.objects.filter(quiz=quiz, removed_at__isnull=True).values_list("pk", flat=True)[:501])
     if len(valid) > 500:
         raise ValidationError(_("Invalid quiz answers."))
     result = {}
@@ -129,7 +129,7 @@ def submit_answers(
     *,
     require_complete: bool = False,
 ) -> Grade:
-    quiz = Quiz.objects.get(pk=quiz_id)
+    quiz = Quiz.objects.select_for_update().get(pk=quiz_id)
     grade = Grade.objects.filter(quiz=quiz, user=user).first()
     if grade:
         QuizAnswerSnapshot.objects.filter(quiz=quiz, user=user).delete()
@@ -155,7 +155,7 @@ def submit_answers(
     answers = normalize_answers(quiz, answers)
     if not _has_answered_question(answers):
         raise ValidationError(_("Answer at least one question before submitting this quiz."))
-    questions = list(Question.objects.filter(quiz=quiz).order_by("pk")[:501])
+    questions = list(Question.objects.filter(quiz=quiz, removed_at__isnull=True).order_by("pk")[:501])
     if require_complete and any(
         not _answer_is_present(answers.get(str(question.pk), ""))
         for question in questions
@@ -173,7 +173,7 @@ def submit_answers(
 
 @transaction.atomic
 def save_snapshot(quiz_id: int, user, answers: dict, revision: int) -> QuizAnswerSnapshot | None:
-    quiz = Quiz.objects.select_related("course_offering").get(pk=quiz_id)
+    quiz = Quiz.objects.select_for_update(of=("self",)).select_related("course_offering").get(pk=quiz_id)
     if Grade.objects.filter(quiz=quiz, user=user).exists():
         QuizAnswerSnapshot.objects.filter(quiz=quiz, user=user).delete()
         return None
@@ -219,14 +219,14 @@ def reconcile_snapshots(quiz_id: int, *, user_id: int | None = None, batch_size:
     Accepted drafts retain their authority after enrollment/year archival. Current
     student input is never consulted by this recovery path.
     """
-    quiz = Quiz.objects.get(pk=quiz_id)
+    quiz = Quiz.objects.select_for_update().only("pk").get(pk=quiz_id)
     rows = due_snapshots().filter(quiz=quiz)
     if user_id is not None:
         rows = rows.filter(user_id=user_id)
     snapshots = list(rows.select_for_update(of=("self",)).order_by("pk")[:batch_size])
     if not snapshots:
         return 0, False
-    questions = list(Question.objects.filter(quiz=quiz).order_by("pk")[:501])
+    questions = list(Question.objects.filter(quiz=quiz, removed_at__isnull=True).order_by("pk")[:501])
     if len(questions) > 500:
         raise ValidationError(_("Invalid quiz answers."))
     # Bulk write a bounded student batch; no queries inside the student loop.

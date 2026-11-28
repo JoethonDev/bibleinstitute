@@ -19,6 +19,7 @@ from ..utils.application_uploads import (
     APPLICATION_DOCUMENT_LABELS,
 )
 from ..utils.student_data import student_next_actions
+from ..utils.decorators import is_admin
 from .mode import resolve_student_mode
 
 
@@ -110,11 +111,7 @@ def build_student_profile_context(
             telegram_account, telegram_link_url = current_telegram_link(user)
         except TelegramLinkError:
             telegram_account, telegram_link_url = None, None
-        telegram_can_unlink = bool(
-            telegram_account
-            and user.role
-            and user.role.role == "admin"
-        )
+        telegram_can_unlink = bool(telegram_account and is_admin(user))
 
     next_actions = {"resume": None, "next_quizzes": [], "gaps": []}
     if profile_editable and is_student_account:

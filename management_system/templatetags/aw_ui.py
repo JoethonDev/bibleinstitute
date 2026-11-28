@@ -16,10 +16,20 @@ from ..utils.decorators import (
     can_delete_content,
     can_grade,
     can_manage_academic_setup,
+    can_manage_announcements,
     can_manage_applications,
     can_manage_content,
+    can_manage_media,
+    can_manage_releases,
+    can_manage_users,
     can_scan_attendance,
+    can_view_academic_setup,
+    can_view_calendar,
+    can_view_content,
+    can_view_jobs,
     can_view_reports,
+    can_view_students,
+    can_view_today,
 )
 
 register = template.Library()
@@ -141,14 +151,24 @@ def aw_display_name(value) -> str:
 
 
 _CAPABILITY_CHECKS = {
+    "view_today": can_view_today,
+    "view_students": can_view_students,
+    "manage_users": can_manage_users,
     "manage_applications": can_manage_applications,
+    "view_academic_setup": can_view_academic_setup,
     "manage_academic_setup": can_manage_academic_setup,
+    "view_content": can_view_content,
     "manage_content": can_manage_content,
     "delete_content": can_delete_content,
     "grade": can_grade,
     "scan_attendance": can_scan_attendance,
     "correct_attendance": can_correct_attendance,
+    "view_calendar": can_view_calendar,
     "view_reports": can_view_reports,
+    "manage_media": can_manage_media,
+    "manage_announcements": can_manage_announcements,
+    "view_jobs": can_view_jobs,
+    "manage_releases": can_manage_releases,
 }
 
 

@@ -39,6 +39,35 @@ def readable_offering_access(user: User) -> dict[str, Exists]:
     }
 
 
+def offering_access_annotations(user: User) -> dict[str, Exists]:
+    """Access-kind predicates for `offering_access_kind`; annotate() them on a
+    queryset."""
+    normal_active = Enrollment.objects.filter(
+        student=user,
+        status=Enrollment.Status.ACTIVE,
+        enrollment_type=Enrollment.Type.NORMAL,
+        academic_year_level_id=OuterRef("academic_year_level_id"),
+        academic_year_level__academic_year__is_active=True,
+    )
+    return {
+        **readable_offering_access(user),
+        "student_has_active_normal_access": Exists(normal_active),
+    }
+
+
+def offering_access_kind(offering, *, management_preview: bool = False) -> str:
+    """One access label vocabulary for the legacy and new student shells."""
+    if management_preview:
+        return "management"
+    if getattr(offering, "student_has_active_normal_access", False):
+        return "current"
+    if getattr(offering, "student_has_normal_access", False):
+        return "historical"
+    if getattr(offering, "student_has_targeted_access", False):
+        return "targeted"
+    return "exceptional"
+
+
 def accessible_offerings(user: User, include_management: bool = False) -> QuerySet[CourseOffering]:
     """Return readable offerings; callers choose related data and content loading."""
     if not user.is_authenticated:
@@ -92,14 +121,6 @@ def active_year_published_offerings_for_user(user: User) -> QuerySet[CourseOffer
             academic_year_level__academic_year__is_active=True,
         )
     return active_year_offerings_for_student(user, include_targeted=True)
-
-
-def user_can_read_offering(user: User, offering: CourseOffering) -> bool:
-    if _management_user(user):
-        return True
-    if not user.is_authenticated or offering.status != PublicationStatus.PUBLISHED:
-        return False
-    return accessible_offerings(user).filter(pk=offering.pk).exists()
 
 
 def user_can_write_offering_activity(

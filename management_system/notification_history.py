@@ -9,35 +9,22 @@ from django.db.models.functions import Cast, Coalesce, Concat, Substr
 from django.utils import timezone
 from django.utils.translation import gettext as _
 
-from .models import MobilePushDevice, PushDelivery, StudentNotification, TelegramAccount, TelegramNotificationDelivery
+# The message identity lives in models.py beside StudentNotification; the
+# history helpers below consume it and must not redefine it.
+from .models import (
+    MobilePushDevice,
+    NOTIFICATION_IDENTITY_FIELDS,
+    PushDelivery,
+    StudentNotification,
+    TelegramAccount,
+    TelegramNotificationDelivery,
+    notification_message_identity,
+)
 from .mobile_push_queries import missing_push_device_exists
 from .utils.search import normalized_contains_q
 
-
-# The identity of one notification message. Every recipient row of the same
-# event shares these fields; this is the tuple original_audience() already
-# targets, so the grouped history and a redelivery always agree on "one message".
-NOTIFICATION_GROUP_FIELDS = (
-    "notification_type",
-    "entity_id",
-    "offering_id",
-    "announcement_id",
-    "effective_opening_at",
-    "effective_closing_at",
-    "title_ar",
-    "title_en",
-    "body_ar",
-    "body_en",
-)
-
 PUSH_PENDING_STATUSES = (PushDelivery.Status.QUEUED, PushDelivery.Status.SENDING, PushDelivery.Status.TICKETED)
 TELEGRAM_PENDING_STATUSES = (TelegramNotificationDelivery.Status.QUEUED, TelegramNotificationDelivery.Status.SENDING)
-
-
-def notification_message_identity(notification: StudentNotification) -> dict[str, object]:
-    """Return the filter that selects every recipient of the same message."""
-    return {field: getattr(notification, field) for field in NOTIFICATION_GROUP_FIELDS}
-
 
 
 def _delivery_count(model, foreign_key: str, statuses=None):
@@ -45,6 +32,105 @@ def _delivery_count(model, foreign_key: str, statuses=None):
     if statuses:
         query = query.filter(status__in=statuses)
     return Coalesce(Subquery(query.order_by().values(foreign_key).annotate(n=Count("pk")).values("n")[:1]), 0)
+
+
+def notification_message_scope(notification: StudentNotification) -> dict[str, object]:
+    """Row filter selecting every recipient of one message.
+
+    New rows carry the indexed ``group_key``; legacy rows without one fall back
+    to the identity tuple so an old message still resolves completely.
+    """
+
+    if notification.group_key:
+        return {"group_key": notification.group_key}
+    return notification_message_identity(notification)
+
+
+def attach_recipient_delivery(rows):
+    """Attach per-channel counts and the status to an already-fetched page.
+
+    Two grouped queries for the page's ids replace ten correlated subqueries or
+    a group-by over every recipient column.
+    """
+
+    ids = [row.pk for row in rows]
+    if not ids:
+        return rows
+    now = timezone.now()
+    push = {
+        row["notification_id"]: row
+        for row in PushDelivery.objects.filter(notification_id__in=ids)
+        .values("notification_id")
+        .annotate(
+            total=Count("pk"),
+            sent=Count("pk", filter=Q(status=PushDelivery.Status.DELIVERED)),
+            failed=Count("pk", filter=Q(status=PushDelivery.Status.FAILED)),
+            skipped=Count("pk", filter=Q(status=PushDelivery.Status.SKIPPED)),
+            pending=Count("pk", filter=Q(status__in=PUSH_PENDING_STATUSES)),
+        )
+    }
+    telegram = {
+        row["student_notification_id"]: row
+        for row in TelegramNotificationDelivery.objects.filter(student_notification_id__in=ids)
+        .values("student_notification_id")
+        .annotate(
+            total=Count("pk"),
+            sent=Count("pk", filter=Q(status=TelegramNotificationDelivery.Status.SENT)),
+            failed=Count("pk", filter=Q(status=TelegramNotificationDelivery.Status.FAILED)),
+            skipped=Count("pk", filter=Q(status=TelegramNotificationDelivery.Status.SKIPPED)),
+            pending=Count("pk", filter=Q(status__in=TELEGRAM_PENDING_STATUSES)),
+        )
+    }
+    for row in rows:
+        push_row = push.get(row.pk, {})
+        telegram_row = telegram.get(row.pk, {})
+        inbox_visible = row.inbox_visible and row.inbox_withdrawn_at is None
+        row.history_inbox_total = 1 if inbox_visible else 0
+        row.history_inbox_done = (
+            1
+            if inbox_visible
+            and row.scheduled_for <= now
+            and row.cancelled_at is None
+            and row.withdrawn_at is None
+            else 0
+        )
+        row.history_push_total = push_row.get("total", 0)
+        row.history_push_sent = push_row.get("sent", 0)
+        row.history_push_failed = push_row.get("failed", 0)
+        row.history_push_skipped = push_row.get("skipped", 0)
+        row.history_push_pending = push_row.get("pending", 0)
+        row.history_telegram_total = telegram_row.get("total", 0)
+        row.history_telegram_sent = telegram_row.get("sent", 0)
+        row.history_telegram_failed = telegram_row.get("failed", 0)
+        row.history_telegram_skipped = telegram_row.get("skipped", 0)
+        row.history_telegram_pending = telegram_row.get("pending", 0)
+        total = row.history_inbox_total + row.history_push_total + row.history_telegram_total
+        succeeded = row.history_inbox_done + row.history_push_sent + row.history_telegram_sent
+        failed = row.history_push_failed + row.history_telegram_failed
+        skipped = row.history_push_skipped + row.history_telegram_skipped
+        pending = row.history_push_pending + row.history_telegram_pending
+        row.history_total = total
+        row.history_succeeded = succeeded
+        row.history_failed = failed
+        row.history_skipped = skipped
+        row.history_pending = pending
+        row.history_processed = succeeded + failed + skipped
+        if row.withdrawn_at is not None:
+            status = "withdrawn"
+        elif row.cancelled_at is not None:
+            status = "cancelled"
+        elif row.scheduled_for > now:
+            status = "queued"
+        elif pending > 0:
+            status = "running"
+        elif failed > 0 and succeeded == 0:
+            status = "failed"
+        elif failed > 0 or skipped > 0:
+            status = "partial"
+        else:
+            status = "completed"
+        row.history_status = status
+    return rows
 
 
 def notification_history_queryset() -> QuerySet:
@@ -64,9 +150,14 @@ def notification_history_queryset() -> QuerySet:
         history_telegram_pending=_delivery_count(TelegramNotificationDelivery, "student_notification_id", [
             TelegramNotificationDelivery.Status.QUEUED, TelegramNotificationDelivery.Status.SENDING,
         ]),
-        history_inbox_total=Case(When(inbox_visible=True, then=Value(1)), default=Value(0), output_field=IntegerField()),
+        history_inbox_total=Case(When(
+            inbox_visible=True,
+            inbox_withdrawn_at__isnull=True,
+            then=Value(1),
+        ), default=Value(0), output_field=IntegerField()),
         history_inbox_done=Case(When(
             inbox_visible=True,
+            inbox_withdrawn_at__isnull=True,
             scheduled_for__lte=now,
             cancelled_at__isnull=True,
             withdrawn_at__isnull=True,
@@ -120,10 +211,9 @@ def original_audience(notification: StudentNotification, *, audience: str = "gro
     return query.filter(pk__lte=upper_pk) if upper_pk else query
 
 
-def notification_history_groups(
+def _notification_history_rows(
     *,
     operation: str = "",
-    status: str = "",
     search: str = "",
     kinds: tuple[str, ...] = (),
     since: date | None = None,
@@ -131,13 +221,8 @@ def notification_history_groups(
     notification_announcement: int | None = None,
     redelivery_job=None,
 ) -> QuerySet:
-    """One row per notification message: recipients plus channel outcomes.
+    """Row-level filters shared by the grouped list and its count."""
 
-    Grouping happens in SQL over NOTIFICATION_GROUP_FIELDS, so the history page
-    paginates messages instead of the per-recipient rows a broadcast creates.
-    Every count is a distinct aggregate over the group's deliveries.
-    """
-    now = timezone.now()
     query = StudentNotification.objects.all()
     if operation:
         _family, _separator, kind = operation.partition(":")
@@ -161,40 +246,113 @@ def notification_history_groups(
         search_match |= Q(notification_type__in=kinds)
     if search or kinds:
         query = query.filter(search_match)
-    groups = query.values(*NOTIFICATION_GROUP_FIELDS).annotate(
-        group_id=Min("pk"),
-        recipients=Count("pk", distinct=True),
-        created_first=Min("created_at"),
-        created_last=Max("created_at"),
-        scheduled_count=Count("pk", filter=Q(scheduled_for__gt=now), distinct=True),
-        cancelled_count=Count("pk", filter=Q(cancelled_at__isnull=False), distinct=True),
-        withdrawn_count=Count("pk", filter=Q(withdrawn_at__isnull=False), distinct=True),
-        redelivered_count=Count("pk", filter=Q(is_manual_redelivery=True), distinct=True),
-        inbox_total=Count("pk", filter=Q(inbox_visible=True), distinct=True),
-        inbox_done=Count("pk", filter=Q(
-            inbox_visible=True,
-            scheduled_for__lte=now,
-            cancelled_at__isnull=True,
-            withdrawn_at__isnull=True,
-        ), distinct=True),
-        push_total=Count("push_deliveries", distinct=True),
-        push_sent=Count("push_deliveries", filter=Q(push_deliveries__status=PushDelivery.Status.DELIVERED), distinct=True),
-        push_failed=Count("push_deliveries", filter=Q(push_deliveries__status=PushDelivery.Status.FAILED), distinct=True),
-        push_skipped=Count("push_deliveries", filter=Q(push_deliveries__status=PushDelivery.Status.SKIPPED), distinct=True),
-        push_pending=Count("push_deliveries", filter=Q(push_deliveries__status__in=PUSH_PENDING_STATUSES), distinct=True),
-        telegram_total=Count("telegram_deliveries", distinct=True),
-        telegram_sent=Count("telegram_deliveries", filter=Q(
-            telegram_deliveries__status=TelegramNotificationDelivery.Status.SENT,
-        ), distinct=True),
-        telegram_failed=Count("telegram_deliveries", filter=Q(
-            telegram_deliveries__status=TelegramNotificationDelivery.Status.FAILED,
-        ), distinct=True),
-        telegram_skipped=Count("telegram_deliveries", filter=Q(
-            telegram_deliveries__status=TelegramNotificationDelivery.Status.SKIPPED,
-        ), distinct=True),
-        telegram_pending=Count("telegram_deliveries", filter=Q(
-            telegram_deliveries__status__in=TELEGRAM_PENDING_STATUSES,
-        ), distinct=True),
+    return query
+
+
+class PrecountedQuerySet:
+    """Paginator input with a known count and a sliced underlying queryset."""
+
+    def __init__(self, queryset, count: int):
+        self.queryset = queryset
+        self._count = count
+
+    def count(self) -> int:
+        return self._count
+
+    def __getitem__(self, item):
+        return self.queryset[item]
+
+
+def notification_history_group_count(**filters) -> int:
+    """Count messages without running the grouped aggregate when possible."""
+
+    status = filters.pop("status", "") or ""
+    if status:
+        # Status depends on per-channel aggregates, so that filter keeps the
+        # grouped query.
+        return notification_history_groups(status=status, **filters).count()
+    return (
+        _notification_history_rows(**filters)
+        .values("group_key")
+        .distinct()
+        .count()
+    )
+
+
+def notification_history_groups(
+    *,
+    operation: str = "",
+    status: str = "",
+    search: str = "",
+    kinds: tuple[str, ...] = (),
+    since: date | None = None,
+    until: date | None = None,
+    notification_announcement: int | None = None,
+    redelivery_job=None,
+) -> QuerySet:
+    """One row per notification message: recipients plus channel outcomes.
+
+    Grouping happens in SQL on the indexed ``group_key`` hash, so the history
+    page paginates messages without grouping the whole table on four text
+    columns. Every count is a distinct aggregate over the group's deliveries.
+    """
+    now = timezone.now()
+    query = _notification_history_rows(
+        operation=operation,
+        search=search,
+        kinds=kinds,
+        since=since,
+        until=until,
+        notification_announcement=notification_announcement,
+        redelivery_job=redelivery_job,
+    )
+    groups = (
+        query.values("group_key")
+        .annotate(
+            group_id=Min("pk"),
+            recipients=Count("pk", distinct=True),
+            title_ar=Min("title_ar"),
+            title_en=Min("title_en"),
+            notification_type=Min("notification_type"),
+            display_body_ar=Max("body_ar"),
+            display_body_en=Max("body_en"),
+            created_first=Min("created_at"),
+            created_last=Max("created_at"),
+            scheduled_count=Count("pk", filter=Q(scheduled_for__gt=now), distinct=True),
+            cancelled_count=Count("pk", filter=Q(cancelled_at__isnull=False), distinct=True),
+            withdrawn_count=Count("pk", filter=Q(withdrawn_at__isnull=False), distinct=True),
+            redelivered_count=Count("pk", filter=Q(is_manual_redelivery=True), distinct=True),
+            inbox_total=Count("pk", filter=Q(inbox_visible=True, inbox_withdrawn_at__isnull=True), distinct=True),
+            inbox_done=Count("pk", filter=Q(
+                inbox_visible=True,
+                inbox_withdrawn_at__isnull=True,
+                scheduled_for__lte=now,
+                cancelled_at__isnull=True,
+                withdrawn_at__isnull=True,
+            ), distinct=True),
+            inbox_withdrawn=Count("pk", filter=Q(inbox_withdrawn_at__isnull=False), distinct=True),
+            web_push_withdrawn=Count("pk", filter=Q(web_push_withdrawn_at__isnull=False), distinct=True),
+            mobile_push_withdrawn=Count("pk", filter=Q(mobile_push_withdrawn_at__isnull=False), distinct=True),
+            telegram_withdrawn=Count("pk", filter=Q(telegram_withdrawn_at__isnull=False), distinct=True),
+            push_total=Count("push_deliveries", distinct=True),
+            push_sent=Count("push_deliveries", filter=Q(push_deliveries__status=PushDelivery.Status.DELIVERED), distinct=True),
+            push_failed=Count("push_deliveries", filter=Q(push_deliveries__status=PushDelivery.Status.FAILED), distinct=True),
+            push_skipped=Count("push_deliveries", filter=Q(push_deliveries__status=PushDelivery.Status.SKIPPED), distinct=True),
+            push_pending=Count("push_deliveries", filter=Q(push_deliveries__status__in=PUSH_PENDING_STATUSES), distinct=True),
+            telegram_total=Count("telegram_deliveries", distinct=True),
+            telegram_sent=Count("telegram_deliveries", filter=Q(
+                telegram_deliveries__status=TelegramNotificationDelivery.Status.SENT,
+            ), distinct=True),
+            telegram_failed=Count("telegram_deliveries", filter=Q(
+                telegram_deliveries__status=TelegramNotificationDelivery.Status.FAILED,
+            ), distinct=True),
+            telegram_skipped=Count("telegram_deliveries", filter=Q(
+                telegram_deliveries__status=TelegramNotificationDelivery.Status.SKIPPED,
+            ), distinct=True),
+            telegram_pending=Count("telegram_deliveries", filter=Q(
+                telegram_deliveries__status__in=TELEGRAM_PENDING_STATUSES,
+            ), distinct=True),
+        )
     ).annotate(
         group_total=F("inbox_total") + F("push_total") + F("telegram_total"),
         group_succeeded=F("inbox_done") + F("push_sent") + F("telegram_sent"),
@@ -206,6 +364,7 @@ def notification_history_groups(
     ).annotate(
         group_status=Case(
             When(recipients=F("withdrawn_count"), then=Value("withdrawn")),
+            When(Q(inbox_withdrawn=F("recipients")) & Q(group_total=0), then=Value("withdrawn")),
             When(recipients=F("cancelled_count"), then=Value("cancelled")),
             When(Q(scheduled_count=F("recipients")) & Q(group_processed=0) & Q(group_pending=0), then=Value("queued")),
             When(group_pending__gt=0, then=Value("running")),
@@ -231,12 +390,12 @@ def notification_message_recipients(group_id: int, *, search: str = "") -> tuple
     ``search`` narrows the recipients of that one message, never the group.
     """
     notification = StudentNotification.objects.filter(pk=group_id).only(
-        *NOTIFICATION_GROUP_FIELDS, "pk",
+        *NOTIFICATION_IDENTITY_FIELDS, "pk", "group_key",
     ).first()
     if notification is None:
         return None, StudentNotification.objects.none()
-    recipients = notification_history_queryset().filter(
-        **notification_message_identity(notification),
+    recipients = StudentNotification.objects.filter(
+        **notification_message_scope(notification),
     ).select_related("student")
     if search:
         recipients = recipients.filter(normalized_contains_q(

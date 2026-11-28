@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from datetime import timedelta
 
 import telebot
 from django.db import transaction
-from django.db.models import Case, Exists, F, IntegerField, OuterRef, When
+from django.db.models import Case, Exists, F, IntegerField, OuterRef, Q, When
 from django.utils import timezone
 from django.utils.translation import gettext as _
 
 from ..models import (
     Enrollment,
+    Grade,
+    QuizSettings,
     StudentNotification,
     TelegramAccount,
     TelegramBotConfig,
@@ -22,10 +23,11 @@ from ..models import (
 )
 from ..notification_redelivery import eligible_redelivery_notification_ids, redelivery_source_queryset
 from ..student_notifications import is_active_published_lesson, is_active_published_quiz
+from ..utils.helpers import parse_lesson_links
 from ..utils.lesson_access import lesson_is_available
 from ..utils.timezones import ensure_aware
 from .media import audio_links
-from .navigation import format_lesson, format_quiz, lesson_detail_keyboard, quiz_detail_keyboard
+from .navigation import format_lesson, format_quiz, lesson_detail_keyboard, quiz_detail_keyboard, quiz_reminder_keyboard
 from .configuration import stored_token
 from .deletion import delete_bot_message
 
@@ -75,12 +77,21 @@ def _claim_due_ids(limit: int) -> list[int]:
                 if notification is None:
                     delivery.status = TelegramNotificationDelivery.Status.SKIPPED
                     delivery.last_error = _("Recipient is no longer authorized.")
-                elif notification.withdrawn_at is not None:
+                elif (
+                    notification.withdrawn_at is not None
+                    or notification.telegram_withdrawn_at is not None
+                ):
                     delivery.status = TelegramNotificationDelivery.Status.SKIPPED
                     delivery.last_error = _("The notification was withdrawn before delivery.")
                 elif notification.cancelled_at is not None:
                     delivery.status = TelegramNotificationDelivery.Status.SKIPPED
                     delivery.last_error = _("The notification was cancelled before delivery.")
+                elif (
+                    notification.push_expires_at is not None
+                    and notification.push_expires_at <= now
+                ):
+                    delivery.status = TelegramNotificationDelivery.Status.SKIPPED
+                    delivery.last_error = _("The notification expired before delivery.")
                 elif delivery.attempt_count >= MAX_DELIVERY_ATTEMPTS:
                     delivery.status = TelegramNotificationDelivery.Status.FAILED
                     delivery.last_error = _("Telegram message delivery failed.")
@@ -104,8 +115,10 @@ def _claim_due_ids(limit: int) -> list[int]:
             .filter(
                 status=TelegramNotificationDelivery.Status.QUEUED,
                 scheduled_for__lte=now,
+                student_notification__push_expires_at__gt=now,
                 student_notification__cancelled_at__isnull=True,
                 student_notification__withdrawn_at__isnull=True,
+                student_notification__telegram_withdrawn_at__isnull=True,
             )
             .order_by("scheduled_for", "pk")
             .values_list("pk", flat=True)[:batch_limit]
@@ -123,6 +136,9 @@ def _authorized_delivery(
     delivery: TelegramNotificationDelivery,
     authorized_ids: set[int],
     exceptional_windows: dict[tuple[int, int], tuple[object, object]],
+    *,
+    reminders_enabled: bool = True,
+    graded_reminder_pairs: set[tuple[int, int]] | None = None,
 ) -> bool:
     account = delivery.telegram_account
     if (
@@ -135,7 +151,22 @@ def _authorized_delivery(
     ):
         return False
     notification = delivery.student_notification
-    if notification is None or notification.cancelled_at is not None or notification.withdrawn_at is not None:
+    if (
+        notification is None
+        or notification.cancelled_at is not None
+        or notification.withdrawn_at is not None
+        or notification.telegram_withdrawn_at is not None
+    ):
+        return False
+    is_reminder = (
+        delivery.notification_type
+        == TelegramNotificationDelivery.NotificationType.QUIZ_REMINDER
+    )
+    if is_reminder and (
+        not delivery.user.quiz_reminders_enabled
+        or not reminders_enabled
+        or (delivery.user_id, delivery.quiz_id) in (graded_reminder_pairs or set())
+    ):
         return False
     if delivery.lesson_id:
         lesson = is_active_published_lesson(delivery.lesson)
@@ -149,6 +180,7 @@ def _authorized_delivery(
         return bool(
             quiz
             and delivery.pk in authorized_ids
+            and (not is_reminder or quiz.reminders_enabled)
             and _quiz_delivery_is_open(delivery, exceptional_windows)
         )
     if delivery.notification_type == TelegramNotificationDelivery.NotificationType.ANNOUNCEMENT:
@@ -207,6 +239,7 @@ def _authorized_delivery_ids(deliveries) -> set[int]:
             notification_type__in=(
                 TelegramNotificationDelivery.NotificationType.LESSON_PUBLISHED,
                 TelegramNotificationDelivery.NotificationType.QUIZ_OPENING,
+                TelegramNotificationDelivery.NotificationType.QUIZ_REMINDER,
             ),
             user__is_active=True,
             user__application_status="active",
@@ -257,7 +290,10 @@ def _mark_failed_or_retry(delivery_id: int, message: str) -> None:
     if notification is None:
         delivery.status = TelegramNotificationDelivery.Status.SKIPPED
         delivery.last_error = _("Recipient is no longer authorized.")
-    elif notification.withdrawn_at is not None:
+    elif (
+        notification.withdrawn_at is not None
+        or notification.telegram_withdrawn_at is not None
+    ):
         delivery.status = TelegramNotificationDelivery.Status.SKIPPED
         delivery.last_error = _("The notification was withdrawn before delivery.")
     elif notification.cancelled_at is not None:
@@ -281,10 +317,7 @@ def _send_delivery(
     exceptional_windows: dict[tuple[int, int], tuple[object, object]],
 ):
     if delivery.lesson_id:
-        try:
-            links = audio_links(json.loads(delivery.lesson.links))
-        except (TypeError, ValueError, json.JSONDecodeError):
-            links = []
+        links = audio_links(parse_lesson_links(delivery.lesson.links))
         text = "\n\n".join((_("Lesson now available"), format_lesson(delivery.lesson, bool(links), delivery.user)))
         markup = lesson_detail_keyboard(delivery.lesson.course_offering_id, delivery.lesson.pk, links)
     elif delivery.notification_type == TelegramNotificationDelivery.NotificationType.ANNOUNCEMENT:
@@ -296,6 +329,12 @@ def _send_delivery(
             markup = telebot.types.InlineKeyboardMarkup()
             markup.add(telebot.types.InlineKeyboardButton(announcement.action_label, url=announcement.action_url))
         text = f"{announcement.title}\n\n{announcement.body}"
+    elif delivery.notification_type == TelegramNotificationDelivery.NotificationType.QUIZ_REMINDER:
+        notification = delivery.student_notification
+        if delivery.quiz is None or notification is None:
+            raise ValueError("Reminder delivery has no source.")
+        text = f"{notification.title_ar}\n\n{notification.body_ar}".strip()
+        markup = quiz_reminder_keyboard(delivery.quiz.course_offering_id, delivery.quiz.pk)
     else:
         opening, closing = exceptional_windows.get(
             (delivery.quiz_id, delivery.user_id), (delivery.quiz.opening_date, delivery.quiz.closing_date),
@@ -344,13 +383,22 @@ def _materialize_due_deliveries(limit: int) -> int:
         StudentNotification.objects.select_for_update(skip_locked=True, of=("self",)).filter(
             is_manual_redelivery=False,
             scheduled_for__lte=now,
+            # A newly linked account must not receive the historical backlog.
+            scheduled_for__gte=now - timedelta(days=7),
+            push_expires_at__gt=now,
             cancelled_at__isnull=True,
             withdrawn_at__isnull=True,
+            telegram_withdrawn_at__isnull=True,
             notification_type__in=(
                 TelegramNotificationDelivery.NotificationType.LESSON_PUBLISHED,
                 TelegramNotificationDelivery.NotificationType.QUIZ_OPENING,
+                TelegramNotificationDelivery.NotificationType.QUIZ_REMINDER,
                 TelegramNotificationDelivery.NotificationType.ANNOUNCEMENT,
             ),
+        )
+        .exclude(
+            notification_type=StudentNotification.NotificationType.QUIZ_REMINDER,
+            student__quiz_reminders_enabled=False,
         )
         .filter(Exists(active_telegram_account))
         .filter(~Exists(already_materialized))
@@ -411,26 +459,21 @@ def _materialize_due_deliveries(limit: int) -> int:
 def process_due_notifications(bot=None, limit: int = NOTIFICATION_BATCH_SIZE) -> dict[str, int]:
     """Materialize due rows, then claim and deliver them, rechecking
     authorization immediately before send."""
+    config = TelegramBotConfig.objects.filter(is_active=True).first()
+    if config is None:
+        # Do not claim: a suspended bot must not consume delivery attempts.
+        logger.warning(
+            "telegram notifications paused",
+            extra={
+                "event": "telegram_notifications_unconfigured",
+                "reason": "inactive_bot",
+            },
+        )
+        return {"sent": 0, "skipped": 0, "failed": 0}
     _materialize_due_deliveries(limit)
     ids = _claim_due_ids(limit)
     if not ids:
         return {"sent": 0, "skipped": 0, "failed": 0}
-    config = TelegramBotConfig.objects.filter(is_active=True).first()
-    if config is None:
-        for delivery_id in ids:
-            _mark_failed_or_retry(
-                delivery_id,
-                _("The Telegram bot is inactive."),
-            )
-        logger.warning(
-            "telegram notifications unconfigured",
-            extra={
-                "event": "telegram_notifications_unconfigured",
-                "failed_count": len(ids),
-                "reason": "inactive_bot",
-            },
-        )
-        return {"sent": 0, "skipped": 0, "failed": len(ids)}
     try:
         bot_token = stored_token(config)
         bot = bot or telebot.TeleBot(bot_token, parse_mode=None, threaded=False)
@@ -467,6 +510,23 @@ def process_due_notifications(bot=None, limit: int = NOTIFICATION_BATCH_SIZE) ->
         )
     }
     authorized_ids = _authorized_delivery_ids(deliveries)
+    reminder_pairs = {
+        (delivery.user_id, delivery.quiz_id)
+        for delivery in delivery_list
+        if delivery.notification_type
+        == TelegramNotificationDelivery.NotificationType.QUIZ_REMINDER
+        and delivery.quiz_id
+    }
+    reminders_enabled = True
+    graded_reminder_pairs: set[tuple[int, int]] = set()
+    if reminder_pairs:
+        reminders_enabled = QuizSettings.load().exam_reminders_enabled
+        graded_reminder_pairs = set(
+            Grade.objects.filter(
+                user_id__in={student_id for student_id, _quiz_id in reminder_pairs},
+                quiz_id__in={quiz_id for _student_id, quiz_id in reminder_pairs},
+            ).values_list("user_id", "quiz_id")
+        ) & reminder_pairs
     manual_ids = {d.student_notification_id for d in delivery_list
                   if d.student_notification is not None and d.student_notification.is_manual_redelivery}
     if manual_ids:
@@ -477,7 +537,13 @@ def process_due_notifications(bot=None, limit: int = NOTIFICATION_BATCH_SIZE) ->
     outbound_account_ids = set()
     sent_for_withdrawal = []
     for delivery in delivery_list:
-        if not _authorized_delivery(delivery, authorized_ids, exceptional_windows):
+        if not _authorized_delivery(
+            delivery,
+            authorized_ids,
+            exceptional_windows,
+            reminders_enabled=reminders_enabled,
+            graded_reminder_pairs=graded_reminder_pairs,
+        ):
             _mark_skipped(delivery.pk, _("Recipient is no longer authorized."))
             counts["skipped"] += 1
             continue
@@ -491,6 +557,7 @@ def process_due_notifications(bot=None, limit: int = NOTIFICATION_BATCH_SIZE) ->
             ).update(
                 status=TelegramNotificationDelivery.Status.SENT,
                 telegram_message_id=message_id,
+                bot_config_id=config.pk,
                 sent_at=sent_at,
                 last_error="",
                 updated_at=timezone.now(),
@@ -511,7 +578,8 @@ def process_due_notifications(bot=None, limit: int = NOTIFICATION_BATCH_SIZE) ->
         notification_ids = {row[1] for row in sent_for_withdrawal if row[1] is not None}
         withdrawn_ids = set(StudentNotification.objects.filter(
             pk__in=notification_ids,
-            withdrawn_at__isnull=False,
+        ).filter(
+            Q(withdrawn_at__isnull=False) | Q(telegram_withdrawn_at__isnull=False),
         ).values_list("pk", flat=True))
         for delivery_id, notification_id, chat_id, message_id, sent_at in sent_for_withdrawal:
             if notification_id not in withdrawn_ids:

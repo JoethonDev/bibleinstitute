@@ -74,15 +74,15 @@ level, enrollment type or avatar image, so no such column is rendered here.
                aria-label="{% translate 'Edit' %}" title="{% translate 'Edit' %}">
                 <svg class="aw-ico" aria-hidden="true"><use href="#i-edit"></use></svg>
             </a>
+            {% if caps.delete_content %}
             <button class="aw-icon-btn" type="button"
                     hx-delete="{{ values.url }}delete/"
-                    hx-swap="delete"
-                    hx-target="closest tr"
-                    hx-confirm="{% translate 'Are you sure you want to delete this item?' %}"
-                    hx-on::after:request="if (event.detail.ctx && event.detail.ctx.response && event.detail.ctx.response.status < 400 && window.Alpine && window.Alpine.store) { window.Alpine.store('notifications').add('{% translate "Item deleted successfully" %}', 'success'); }"
-                    aria-label="{% translate 'Delete' %}" title="{% translate 'Delete' %}">
-                <svg class="aw-ico" aria-hidden="true"><use href="#i-trash"></use></svg>
+                    hx-swap="none"
+                    hx-confirm="{% translate 'Deactivate this account? All grades, attendance, progress and payments are kept.' %}"
+                    aria-label="{% translate 'Deactivate' %}" title="{% translate 'Deactivate' %}">
+                <svg class="aw-ico" aria-hidden="true"><use href="#i-x"></use></svg>
             </button>
+            {% endif %}
         </div>
     </td>
 </tr>

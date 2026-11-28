@@ -6,6 +6,8 @@ request-local cache prevents a repeated query when several rendered fragments in
 one request need the same value.
 """
 
+from logging import getLogger
+
 from django.conf import settings
 from django.db.models import Case, IntegerField, Value, When
 from django.urls import translate_url
@@ -13,6 +15,8 @@ from django.urls import translate_url
 from management_system.graduation_gallery import graduation_scopes_for_user
 from management_system.models import StudentBanner, StudentMode
 from management_system.student_experience.mode import resolve_student_mode
+
+logger = getLogger(__name__)
 
 
 def static_asset_version(request):
@@ -55,6 +59,10 @@ def graduation_gallery_visibility(request):
                 return False
             return graduation_scopes_for_user(user).exists()
         except Exception:
+            logger.exception(
+                "Graduation gallery visibility failed",
+                extra={"event": "graduation_gallery_visibility_failed"},
+            )
             return False
 
     return {"show_graduation_gallery": _memoized(request, "_show_graduation_gallery", compute)}
@@ -105,6 +113,10 @@ def student_banners(request):
                 .order_by("_severity_order", "-created_at", "-pk")[:2]
             )
         except Exception:
+            logger.exception(
+                "Student banner query failed",
+                extra={"event": "student_banners_query_failed"},
+            )
             return []
 
     return {"student_banners": _memoized(request, "_student_banners", compute)}

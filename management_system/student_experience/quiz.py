@@ -1,16 +1,11 @@
 """Student-only quiz presentation context."""
 
-from django.utils import formats, timezone
-
-from ..utils.timezones import ensure_aware, user_timezone
+from ..utils.timezones import format_human_datetime
 from .mode import is_management_student_view
 
 
 def _datetime_label(value, user) -> str:
-    if not value:
-        return ""
-    localized = timezone.localtime(ensure_aware(value), user_timezone(user))
-    return formats.date_format(localized, "l, j F Y, H:i")
+    return format_human_datetime(value, user) if value else ""
 
 
 def build_quiz_presentation_context(quiz_context: dict, *, user=None) -> dict:
@@ -22,7 +17,8 @@ def build_quiz_presentation_context(quiz_context: dict, *, user=None) -> dict:
     context["question_count"] = (
         len(questions)
         if mode in {"exam", "view", "closed_unsolved"}
-        else getattr(quiz, "question_total", None) or quiz.questions.count()
+        else getattr(quiz, "question_total", None)
+        or quiz.questions.filter(removed_at__isnull=True).count()
     )
     score_percent = (
         round(100 * (context["total_grade"] or 0) / quiz.total_grade)

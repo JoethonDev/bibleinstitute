@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import random
 from datetime import date, datetime
 
@@ -14,7 +13,8 @@ from django.utils.timezone import localdate, now
 from ..academic_access import (
     active_year_published_offerings_for_user,
     accessible_offerings,
-    readable_offering_access,
+    offering_access_annotations,
+    offering_access_kind,
     user_can_write_offering_activity,
 )
 from ..models import (
@@ -26,6 +26,7 @@ from ..models import (
     Enrollment,
     Grade,
     LectureProgress,
+    LectureWatchSession,
     Lesson,
     PublicationStatus,
     Question,
@@ -37,6 +38,7 @@ from ..models import (
     User,
 )
 from .attendance import fully_scanned_attendance_day, pair_attendance_records
+from .helpers import iter_lesson_links, parse_lesson_links, user_has_management_role
 from .lesson_access import lesson_available_filter
 from .progress_merge import unique_seconds
 from .quiz_access import (
@@ -96,24 +98,6 @@ def _can_read_offering(user: User, offering_id: int) -> bool:
     return student_offerings_queryset(user).filter(pk=offering_id).exists()
 
 
-def _access_kind(offering) -> str:
-    if getattr(offering, "student_has_targeted_access", False) and not getattr(
-        offering, "student_has_normal_access", False
-    ):
-        return "targeted"
-    if offering.academic_year_level.academic_year.is_active:
-        return "current"
-    return "historical"
-
-
-def _parse_links(lesson: Lesson) -> list[dict]:
-    try:
-        links = json.loads(lesson.links or "[]")
-    except (TypeError, json.JSONDecodeError):
-        return []
-    return links if isinstance(links, list) else []
-
-
 def _media_data(link: dict, index: int) -> dict:
     file_type = link.get("file_type") or link.get("type") or ""
     return {
@@ -128,7 +112,6 @@ def _media_data(link: dict, index: int) -> dict:
 
 
 def _lesson_data(lesson: Lesson) -> dict:
-    links = _parse_links(lesson)
     return {
         "id": lesson.pk,
         "name": lesson.name,
@@ -136,7 +119,7 @@ def _lesson_data(lesson: Lesson) -> dict:
         "status": lesson.status,
         "opening_at": lesson.opening_date.isoformat() if lesson.opening_date else None,
         "updated_at": lesson.updated_date.isoformat() if hasattr(lesson, "updated_date") else None,
-        "media": [_media_data(link, index) for index, link in enumerate(links) if isinstance(link, dict)],
+        "media": [_media_data(link, index) for index, link in iter_lesson_links(lesson.links)],
     }
 
 
@@ -169,6 +152,7 @@ def _offering_data(
     *,
     lessons_page: int = 1,
     quizzes_page: int = 1,
+    management_preview: bool = False,
 ) -> dict:
     year = offering.academic_year_level.academic_year
     level = offering.academic_year_level.level
@@ -185,7 +169,9 @@ def _offering_data(
             "ordering": level.ordering,
             "name": level.name_ar if language == "ar" else level.name_en,
         },
-        "access_kind": _access_kind(offering),
+        "access_kind": offering_access_kind(
+            offering, management_preview=management_preview
+        ),
         "instructor": offering.instructor or "",
     }
     if include_content:
@@ -247,7 +233,7 @@ def _student_offerings_with_content(
         "quiz_type__code", "quiz_type__name_en", "quiz_type__name_ar",
     ).order_by("course_offering_id", "opening_date", "pk")
     return student_offerings_queryset(user).annotate(
-        **readable_offering_access(user)
+        **offering_access_annotations(user)
     ).prefetch_related(
         Prefetch("lessons", queryset=lesson_queryset, to_attr="published_lessons"),
         Prefetch("quizzes", queryset=quiz_queryset, to_attr="published_quizzes"),
@@ -275,6 +261,7 @@ def student_courses_data(
             language,
             lessons_page=lessons_page,
             quizzes_page=quizzes_page,
+            management_preview=user_has_management_role(user),
         )
         for offering in page_obj.object_list
     ]
@@ -298,6 +285,7 @@ def student_course_data(
         language,
         lessons_page=lessons_page,
         quizzes_page=quizzes_page,
+        management_preview=user_has_management_role(user),
     ) if offering else None
 
 
@@ -332,6 +320,7 @@ def _question_payload(question: Question, mode: str) -> dict:
             else question.get_choices_list()
         ),
         "config": {},
+        "removed": question.removed_at is not None,
     }
     if question.question_type == "order_events":
         payload["items"] = [] if mode == "closed_unsolved" else list(config.get("items", []))
@@ -428,12 +417,21 @@ def student_quiz_data(
         mode=mode,
         window_closed=ensure_aware(opening.closing_date) <= current,
     )
-    questions = list(Question.objects.filter(quiz=quiz).order_by("pk")) if grade or mode == "exam" or show_answers else []
+    submitted = {}
     if grade:
         submitted = {
             row.question_id: row
             for row in Submission.objects.filter(user=user, question__quiz=quiz).select_related("question")
         }
+    question_filter = Q(removed_at__isnull=True)
+    if submitted:
+        question_filter |= Q(pk__in=submitted)
+    questions = (
+        list(Question.objects.filter(quiz=quiz).filter(question_filter).order_by("pk"))
+        if grade or mode == "exam" or show_answers
+        else []
+    )
+    if grade:
         question_data = [_submitted_question_payload(question, submitted.get(question.pk), grade, show_answers=show_answers) for question in questions]
     elif show_answers:
         question_data = []
@@ -471,6 +469,7 @@ def _student_course_quiz_rows(
     offering_id: int,
     *,
     limit: int | None = None,
+    offset: int = 0,
     include_drafts: bool = False,
 ) -> list[dict]:
     quiz_queryset = Quiz.objects.filter(course_offering_id=offering_id)
@@ -481,7 +480,10 @@ def _student_course_quiz_rows(
         "course_offering__academic_year_level__level",
     ).order_by("opening_date", "pk")
     if limit is not None:
-        quiz_queryset = quiz_queryset[:max(0, limit)]
+        start = max(0, offset)
+        quiz_queryset = quiz_queryset[start:start + max(0, limit)]
+    elif offset:
+        quiz_queryset = quiz_queryset[max(0, offset):]
     quizzes = list(quiz_queryset)
     is_management = include_drafts or bool(
         user.is_authenticated and getattr(getattr(user, "role", None), "role", None) in {"admin", "staff"}
@@ -545,6 +547,7 @@ def student_course_quiz_data(
     offering: CourseOffering,
     *,
     limit: int | None = None,
+    offset: int = 0,
     include_drafts: bool = False,
 ) -> list[dict]:
     """Return quiz state for a course offering authorized by the caller."""
@@ -552,6 +555,7 @@ def student_course_quiz_data(
         user,
         offering.pk,
         limit=limit,
+        offset=offset,
         include_drafts=include_drafts,
     )
 
@@ -661,7 +665,7 @@ def student_calendar_data(
         {
             "id": item.pk,
             "academic_year": item.academic_year.name,
-            "level": item.level.name_ar if language == "ar" else item.level.name_en,
+            "level": item.level.display_name,
             "is_active": item.academic_year.is_active,
         }
         for item in scopes
@@ -716,7 +720,11 @@ def student_calendar_data(
         "scope": {
             "id": scope.pk,
             "academic_year": year.name,
-            "level": scope.level.name_ar if language == "ar" else scope.level.name_en,
+            "level": (
+                scope.level.name_ar or scope.level.name_en or str(scope.level.ordering)
+                if language == "ar"
+                else scope.level.name_en or scope.level.name_ar or str(scope.level.ordering)
+            ),
             "level_ordering": scope.level.ordering,
             "meeting_weekdays": scope.meeting_weekdays or [],
         },
@@ -770,7 +778,7 @@ def student_course_progress_data(
         for offering_id in offering_ids
     }
     if offering_ids:
-        if user.study_mode == "online":
+        if user.study_mode in {"online", "offline"}:
             lesson_queryset = Lesson.objects.filter(course_offering_id__in=offering_ids)
             if not include_unpublished:
                 lesson_queryset = lesson_queryset.filter(
@@ -787,7 +795,7 @@ def student_course_progress_data(
                 batch_ids = {lesson.pk for lesson in batch}
                 media_parts = {}
                 for lesson in batch:
-                    for link in _parse_links(lesson):
+                    for link in parse_lesson_links(lesson.links):
                         if (
                             not isinstance(link, dict)
                             or link.get("file_type") not in {"video", "audio"}
@@ -943,7 +951,7 @@ def student_overview_data(user: User, language: str = "en", page: int = 1) -> di
     """Return bounded, own-account study summaries without per-offering queries."""
     course_page = Paginator(
         student_offerings_queryset(user).annotate(
-            **readable_offering_access(user)
+            **offering_access_annotations(user)
         ),
         PAGE_SIZE,
     ).get_page(page)
@@ -956,7 +964,12 @@ def student_overview_data(user: User, language: str = "en", page: int = 1) -> di
     for offering in offerings:
         progress = progress_by_offering[offering.pk]
         course_rows.append({
-            **_offering_data(offering, language, include_content=False),
+            **_offering_data(
+                offering,
+                language,
+                include_content=False,
+                management_preview=user_has_management_role(user),
+            ),
             "progress": progress,
         })
 
@@ -1027,6 +1040,7 @@ def student_notifications_queryset(user: User) -> QuerySet:
     return StudentNotification.objects.filter(
         student=user,
         inbox_visible=True,
+        inbox_withdrawn_at__isnull=True,
         cancelled_at__isnull=True,
         withdrawn_at__isnull=True,
         scheduled_for__lte=now(),
@@ -1045,9 +1059,12 @@ def localized_notification_text(notification: StudentNotification, language: str
 
 
 _STUDENT_NOTIFICATION_FILTERS = {
-    "lessons": StudentNotification.NotificationType.LESSON_PUBLISHED,
-    "quizzes": StudentNotification.NotificationType.QUIZ_OPENING,
-    "announcements": StudentNotification.NotificationType.ANNOUNCEMENT,
+    "lessons": (StudentNotification.NotificationType.LESSON_PUBLISHED,),
+    "quizzes": (
+        StudentNotification.NotificationType.QUIZ_OPENING,
+        StudentNotification.NotificationType.QUIZ_REMINDER,
+    ),
+    "announcements": (StudentNotification.NotificationType.ANNOUNCEMENT,),
 }
 
 
@@ -1058,9 +1075,9 @@ def filtered_student_notifications_queryset(
     unread: bool = False,
 ) -> QuerySet:
     queryset = student_notifications_queryset(user)
-    notification_type = _STUDENT_NOTIFICATION_FILTERS.get(kind)
-    if notification_type:
-        queryset = queryset.filter(notification_type=notification_type)
+    notification_types = _STUDENT_NOTIFICATION_FILTERS.get(kind)
+    if notification_types:
+        queryset = queryset.filter(notification_type__in=notification_types)
     if unread:
         queryset = queryset.filter(read_at__isnull=True)
     return queryset
@@ -1156,6 +1173,15 @@ def student_next_actions(user: User) -> dict:
     existing profile-gap signals. No per-row queries beyond the bounded sets.
     """
     readable_offerings = student_offerings_queryset(user).values("pk").order_by()
+    latest_activity = Subquery(
+        LectureWatchSession.objects.filter(
+            student_id=OuterRef("student_id"),
+            lesson_id=OuterRef("lesson_id"),
+        )
+        .order_by("-last_active_at")
+        .values("last_active_at")[:1],
+        output_field=DateTimeField(),
+    )
     resume = (
         LectureProgress.objects.filter(
             student=user,
@@ -1163,7 +1189,8 @@ def student_next_actions(user: User) -> dict:
             lesson__course_offering__in=readable_offerings,
         )
         .select_related("lesson", "lesson__course_offering__course")
-        .order_by("-id")
+        .annotate(last_activity=latest_activity)
+        .order_by(F("last_activity").desc(nulls_last=True), "-id")
         .first()
     )
     resume_data = None

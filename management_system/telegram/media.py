@@ -44,7 +44,7 @@ _READ_CHUNK = 64 * 1024
 # In-memory ceiling before the spool rolls over to a temporary file.
 _SPOOL_MEMORY_LIMIT = 8 * 1024 * 1024
 
-# Canonical HLS segment folders (mirrors utils.file_validator.validate_hls_object_key).
+# Canonical HLS segment folders (mirrors the segment guard in media_segment_keys).
 _CANONICAL_SEGMENT_FOLDERS = ("Video Segments", "Audio Segments")
 
 _MAX_KEY_LENGTH = 1024

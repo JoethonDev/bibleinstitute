@@ -16,6 +16,15 @@
             <i class="fas fa-circle-check"></i>
             {{ quiz_summary.completed }} {% translate "Completed quizzes" %}
         </a>
+        <form method="post" action="{% url 'student-quiz-reminder-preference' %}" class="ms-auto">
+            {% csrf_token %}
+            <input type="hidden" name="next" value="{{ request.path }}">
+            <input type="hidden" name="enabled" value="{% if request.user.quiz_reminders_enabled %}0{% else %}1{% endif %}">
+            <button type="submit" class="sd-btn sd-btn--gold-outline">
+                <i class="fas fa-bell"></i>
+                {% if request.user.quiz_reminders_enabled %}{% translate "Turn off exam reminders" %}{% else %}{% translate "Turn on exam reminders" %}{% endif %}
+            </button>
+        </form>
     </div>
     {% endif %}
 
@@ -42,13 +51,13 @@
                         <span class="sd-pill sd-pill--current"><i class="fas fa-circle"></i> {% translate "Current" %}</span>
                         {% elif section.access_kind == 'historical' %}
                         <span class="sd-pill sd-pill--history"><i class="fas fa-clock-rotate-left"></i> {% translate "Historical" %}</span>
-                        {% elif section.access_kind == 'exceptional' %}
+                        {% elif section.access_kind == 'exceptional' or section.access_kind == 'targeted' %}
                         <span class="sd-pill sd-pill--exception"><i class="fas fa-triangle-exclamation"></i> {% translate "Exceptional" %}</span>
                         {% elif section.access_kind == 'management' %}
                         <span class="sd-pill sd-pill--history"><i class="fas fa-user-gear"></i> {% translate "Management" %}</span>
                         {% endif %}
                         <span class="ms-auto flex-shrink-0 sd-chip">
-                            <i class="fas fa-book-open"></i> {{ section.offerings|length }} {% translate "courses" %}
+                            <i class="fas fa-book-open"></i> {{ section.total }} {% translate "courses" %}
                         </span>
                     </span>
                     <i class="fas fa-chevron-down sd-collapse-indicator"></i>
@@ -115,6 +124,19 @@
         </div>
     {% endfor %}
     </div>
+    {% if page_obj.has_other_pages %}
+    <nav aria-label="{% translate 'Courses' %}">
+        <ul class="pagination justify-content-center">
+            {% if page_obj.has_previous %}
+            <li class="page-item"><a class="page-link" href="?page={{ page_obj.previous_page_number }}{% if pagination_query %}&amp;{{ pagination_query }}{% endif %}">{% translate "Previous" %}</a></li>
+            {% endif %}
+            <li class="page-item disabled"><span class="page-link">{{ page_obj.number }} / {{ page_obj.paginator.num_pages }}</span></li>
+            {% if page_obj.has_next %}
+            <li class="page-item"><a class="page-link" href="?page={{ page_obj.next_page_number }}{% if pagination_query %}&amp;{{ pagination_query }}{% endif %}">{% translate "Next" %}</a></li>
+            {% endif %}
+        </ul>
+    </nav>
+    {% endif %}
     {% endif %}
 
 </div>

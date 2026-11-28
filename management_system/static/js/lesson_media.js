@@ -653,8 +653,17 @@
 
         const updateFullscreenUI = () => {
             const isFullscreen = isFullscreenActive();
+            const root = document.documentElement;
+            if (isFullscreen && !root.classList.contains('pdf-fs-open')) {
+                viewer.dataset.lockedScroll = String(window.scrollY || window.pageYOffset || 0);
+                if (window.scrollY) window.scrollTo(0, 0);
+            } else if (!isFullscreen && root.classList.contains('pdf-fs-open')) {
+                const locked = parseInt(viewer.dataset.lockedScroll || '0', 10) || 0;
+                delete viewer.dataset.lockedScroll;
+                if (locked) window.scrollTo(0, locked);
+            }
             viewer.classList.toggle('is-fullscreen', isFullscreen);
-            document.body.classList.toggle('pdf-fs-open', isFullscreen);
+            root.classList.toggle('pdf-fs-open', isFullscreen);
             fullscreenBtn?.setAttribute('aria-pressed', String(isFullscreen));
             const label = translate(
                 isFullscreen ? 'exitFullscreen' : 'fullscreen',
@@ -778,7 +787,10 @@
                 // Leaving fullscreen on teardown is best-effort.
             }
             if (!document.querySelector('.pdf-viewer.is-fullscreen')) {
-                document.body.classList.remove('pdf-fs-open');
+                const locked = parseInt(viewer.dataset.lockedScroll || '0', 10) || 0;
+                delete viewer.dataset.lockedScroll;
+                document.documentElement.classList.remove('pdf-fs-open');
+                if (locked) window.scrollTo(0, locked);
             }
             resizeObserver?.disconnect();
             if (renderTask) renderTask.cancel();

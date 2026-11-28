@@ -23,6 +23,7 @@ def expire_abandoned_uploads(limit: int = 500) -> dict[str, int]:
                 "event": "direct_upload_expired",
                 "expired": result["expired"],
                 "keys_removed": result["keys_removed"],
+                "purged": result.get("purged", 0),
             },
         )
     return result

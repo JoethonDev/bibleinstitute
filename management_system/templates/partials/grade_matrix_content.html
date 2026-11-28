@@ -25,12 +25,23 @@ table is added to that selector (see handoff). No inline offset remains.
     {% include "partials/components/aw_page_head_main.html" with page_eyebrow=page_eyebrow page_title=page_title page_description=page_description %}
     <div class="aw-page-actions">
       <span id="grades-loading" class="htmx-indicator" aria-hidden="true"><svg class="aw-ico aw-spin"><use href="#i-refresh"></use></svg></span>
-      <a href="{% url 'export-grades-matrix-xlsx' %}?academic_year={{ selected_year.pk }}&amp;level={{ selected_scope.level_id }}&amp;course={{ selected_course_id|default:'' }}&amp;name={{ name_value|urlencode }}" class="aw-btn aw-btn--primary aw-btn--sm">
-        <svg class="aw-ico" aria-hidden="true"><use href="#i-download"></use></svg>
-        <span>{% translate "Export XLSX" %}</span>
-      </a>
+      <form method="post" action="{% url 'export-grades-matrix-xlsx' %}">
+        {% csrf_token %}
+        <input type="hidden" name="academic_year" value="{{ selected_year.pk }}">
+        <input type="hidden" name="level" value="{{ selected_scope.level_id }}">
+        {% if selected_course_id %}<input type="hidden" name="course" value="{{ selected_course_id }}">{% endif %}
+        {% if name_value %}<input type="hidden" name="name" value="{{ name_value }}">{% endif %}
+        <button type="submit" class="aw-btn aw-btn--primary aw-btn--sm">
+          <svg class="aw-ico" aria-hidden="true"><use href="#i-download"></use></svg>
+          <span>{% translate "Export XLSX" %}</span>
+        </button>
+      </form>
     </div>
   </div>
+
+  {% if grade_export_job %}
+    {% include "partials/admin_operation_status.html" with operation_job=grade_export_job status_url=grade_export_status_url status=grade_export_job.status total=grade_export_job.total processed=grade_export_job.processed succeeded=grade_export_job.succeeded failed=grade_export_job.failed skipped=grade_export_job.skipped artifact_ready=grade_export_job.artifact_key artifact_url=grade_export_download_url %}
+  {% endif %}
 
   <div class="aw-context-strip">
     <span class="aw-ctx-item">

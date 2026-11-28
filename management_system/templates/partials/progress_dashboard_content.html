@@ -40,7 +40,7 @@ msgids.
         <span class="aw-ctx-sep" aria-hidden="true"></span>
         <span class="aw-ctx-item">
             <svg class="aw-ico" aria-hidden="true"><use href="#i-book"></use></svg>
-            <b>{{ page_obj.paginator.count }}</b>
+            <b>{% if progress_summary %}{{ progress_summary.records }}{% else %}{{ page_obj.paginator.count }}{% endif %}</b>
             {% translate "Student progress records" %}
         </span>
     </div>
@@ -90,6 +90,16 @@ msgids.
         <div><b>{% translate "Verified lesson progress" %}</b> - {% translate "Playback time is credited only while visible playback is advancing; paused and idle time is excluded." %}</div>
     </div>
 
+    {% if progress_summary %}
+    <div class="aw-card">
+        <div class="aw-card-body">
+            <h3>{% translate "Narrow the view to list records" %}</h3>
+            <p class="aw-small">
+                {% blocktranslate with records=progress_summary.records students=progress_summary.students completed=progress_summary.completed %}The current filters match {{ records }} progress records for {{ students }} students, with {{ completed }} completed. Select a lesson or search for a student to list the individual records.{% endblocktranslate %}
+            </p>
+        </div>
+    </div>
+    {% else %}
     <div class="aw-progress-list" aria-label="{% translate 'Student progress records' %}">
         {% for p in progress %}
         {% with activity=p.activity_summary %}
@@ -205,4 +215,5 @@ msgids.
     </div>
     {% translate "Progress pagination" as pagination_aria_label %}
     {% include "partials/pagination.html" with page_obj=page_obj pagination_query=pagination_query aria_label=pagination_aria_label hx_target="#content" hx_select="#content" hx_swap="outerHTML" hx_push_url="true" hx_indicator="#progress-loading" %}
+    {% endif %}
 </div>

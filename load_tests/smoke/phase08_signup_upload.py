@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import io
-import json
 import os
 import sys
 import uuid
@@ -24,11 +23,9 @@ import django
 
 django.setup()
 
-from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection, transaction
 from django.test import Client
 from django.test.utils import override_settings
-from django.urls import reverse
 from PIL import Image
 
 from management_system import direct_uploads

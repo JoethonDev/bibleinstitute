@@ -15,6 +15,7 @@ from django.urls import reverse
 
 from .models import CourseOffering, Lesson, MediaProcessingJob, Quiz, TelegramAccount, User
 from .utils.search import normalize_search_text, normalized_contains_q
+from .utils.decorators import is_admin
 
 PALETTE_LIMIT = 8
 
@@ -43,7 +44,12 @@ def _mask_phone(phone: str | None) -> str:
     return "---" + digits[-4:] if len(digits) > 4 else "---" + digits
 
 
-def palette_results(query: str, type_filter: str | None = None, show_phone: bool = False) -> list[dict]:
+def palette_results(
+    query: str,
+    type_filter: str | None = None,
+    show_phone: bool = False,
+    actor=None,
+) -> list[dict]:
     """Return up to 8 hits per group for users/offerings/lessons/quizzes/media/telegram."""
     raw_query, prefix_type = parse_palette_prefix(query)
     if type_filter not in PALETTE_TYPES:
@@ -53,7 +59,8 @@ def palette_results(query: str, type_filter: str | None = None, show_phone: bool
     if len(q) < 2:
         return []
     out: list[dict] = []
-    want = lambda *names: active is None or active in names
+    def want(*names):
+        return active is None or active in names
 
     if want("user"):
         users = (
@@ -154,10 +161,13 @@ def palette_results(query: str, type_filter: str | None = None, show_phone: bool
             })
 
     if want("media"):
-        jobs = (
-            MediaProcessingJob.objects.filter(original_filename__icontains=q.strip()[:100])
-            .order_by("-created_at")[:PALETTE_LIMIT]
+        jobs = MediaProcessingJob.objects.filter(
+            original_filename__icontains=q.strip()[:100]
         )
+        # Same rule as the media page: a non-admin sees only jobs they created.
+        if actor is None or not is_admin(actor):
+            jobs = jobs.filter(created_by=actor) if actor is not None else jobs.none()
+        jobs = jobs.order_by("-created_at")[:PALETTE_LIMIT]
         for job in jobs:
             try:
                 url = reverse("media-processing-status") + f"?q={job.public_id}"

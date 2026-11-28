@@ -294,7 +294,7 @@ def _parse_quiz_block(
     _alias, duration_value = _pick(raw, QUIZ_FIELD_ALIASES["duration_minutes"])
     try:
         duration = Quiz._meta.get_field("duration_minutes").clean(
-            60 if duration_value is None else _text(duration_value), None
+            0 if duration_value is None else _text(duration_value), None
         )
     except ValidationError as exc:
         result.errors.extend(exc.messages)

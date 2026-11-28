@@ -11,6 +11,7 @@ from django.utils import translation
 from django.utils.translation import gettext as _
 from ..models import AdminOperationJob, Grade, Question, Quiz, Submission
 from ..admin_tables import user_queryset
+from .helpers import safe_download_filename
 from .timezones import format_application_datetime
 from ..admin_operations import (
     AdminOperationError,
@@ -71,10 +72,6 @@ def export_users_to_csv(scope=None):
     response = StreamingHttpResponse(csv_rows(), content_type='text/csv')
     response['Content-Disposition'] = f'attachment; filename="users_export_{timezone.now().strftime("%Y%m%d_%H%M%S")}.csv"'
     return response
-
-
-def _safe_filename(value: str) -> str:
-    return "".join(c for c in value if c.isalnum() or c in (' ', '-', '_')).rstrip()
 
 
 def _csv_safe_cell(value):
@@ -151,7 +148,7 @@ def _new_csv_spool():
 
 
 def _quiz_export_filename(quiz, prefix: str) -> str:
-    safe_quiz_name = _safe_filename(quiz.name)
+    safe_quiz_name = safe_download_filename(quiz.name, "quiz")
     return f"{prefix}_{safe_quiz_name}_{timezone.now().strftime('%Y%m%d_%H%M%S')}.csv"
 
 
@@ -163,8 +160,8 @@ def build_quiz_detail_csv(quiz, progress=None):
     spool = _new_csv_spool()
 
     _write_csv_row(spool, [_("Quiz Export")])
-    _write_csv_row(spool, [_("Quiz Name"), quiz.name])
-    _write_csv_row(spool, [_("Course"), quiz.course_offering.course.name if quiz.course_offering_id else ""])
+    _write_csv_row(spool, [_("Quiz Name"), _csv_safe_cell(quiz.name)])
+    _write_csv_row(spool, [_("Course"), _csv_safe_cell(quiz.course_offering.course.name if quiz.course_offering_id else "")])
     _write_csv_row(spool, [_("Opening Date"), format_application_datetime(quiz.opening_date, "%Y-%m-%d %H:%M:%S") if quiz.opening_date else ""])
     _write_csv_row(spool, [_("Closing Date"), format_application_datetime(quiz.closing_date, "%Y-%m-%d %H:%M:%S") if quiz.closing_date else ""])
     _write_csv_row(spool, [])
@@ -176,6 +173,7 @@ def build_quiz_detail_csv(quiz, progress=None):
         f"  {_('Grade')}  ",
         f"  {_('Choices (for MCQ)')}  ",
         f"  {_('Correct Answer')}  ",
+        f"  {_('Status')}  ",
     ])
     for idx, question in enumerate(questions, 1):
         _write_csv_row(spool, [
@@ -185,6 +183,7 @@ def build_quiz_detail_csv(quiz, progress=None):
             f"  {_csv_safe_cell(question.grade)}  ",
             f"  {_csv_safe_cell(_question_choices_text(question))}  ",
             f"  {_csv_safe_cell(_question_answer_text(question))}  ",
+            f"  {_csv_safe_cell(_('Removed') if question.removed_at else _('Active'))}  ",
         ])
     _write_csv_row(spool, [])
     _write_csv_row(spool, [])
@@ -198,7 +197,8 @@ def build_quiz_detail_csv(quiz, progress=None):
         f"  {_('Maximum Grade')}  ",
     ]
     for idx, question in enumerate(questions, 1):
-        submission_headers.append(f"  {_('Q')}{idx}: {question.title[:30]}...  ")
+        suffix = f" ({_('Removed - not counted')})" if question.removed_at else ""
+        submission_headers.append(_csv_safe_cell(f"  {_('Q')}{idx}: {question.title[:30]}...{suffix}  "))
         submission_headers.append(f"  {_('Q')}{idx} {_('Grade')}  ")
     _write_csv_row(spool, submission_headers)
 
@@ -241,8 +241,8 @@ def build_quiz_summary_csv(quiz, progress=None):
     processed = 0
     spool = _new_csv_spool()
     _write_csv_row(spool, [_("Quiz Summary Export")])
-    _write_csv_row(spool, [_("Quiz Name"), quiz.name])
-    _write_csv_row(spool, [_("Course"), quiz.course_offering.course.name if quiz.course_offering_id else ""])
+    _write_csv_row(spool, [_("Quiz Name"), _csv_safe_cell(quiz.name)])
+    _write_csv_row(spool, [_("Course"), _csv_safe_cell(quiz.course_offering.course.name if quiz.course_offering_id else "")])
     _write_csv_row(spool, [])
     _write_csv_row(spool, [
         _("User ID"),
@@ -359,10 +359,10 @@ def export_single_submission_to_csv(grade_id):
     
     # Write submission header information
     writer.writerow([_('Individual Submission Export')])
-    writer.writerow([_('Student'), grade.user.get_full_name()])
-    writer.writerow([_('Username'), grade.user.username])
-    writer.writerow([_('Quiz Name'), quiz.name])
-    writer.writerow([_('Course'), quiz.course_offering.course.name if quiz.course_offering_id else ''])
+    writer.writerow([_('Student'), _csv_safe_cell(grade.user.get_full_name())])
+    writer.writerow([_('Username'), _csv_safe_cell(grade.user.username)])
+    writer.writerow([_('Quiz Name'), _csv_safe_cell(quiz.name)])
+    writer.writerow([_('Course'), _csv_safe_cell(quiz.course_offering.course.name if quiz.course_offering_id else '')])
     writer.writerow([_('Submission Date'), grade.submitted_at.strftime('%Y-%m-%d %H:%M:%S')])
     writer.writerow([_('Total Grade'), f"({grade.total_grade}/{quiz.total_grade}) Grade"])
     writer.writerow([])  # Empty row separator
@@ -377,36 +377,41 @@ def export_single_submission_to_csv(grade_id):
         f"  {_('Student Answer')}  ",
         f"  {_('Correct Answer')}  ",
         f"  {_('Question Grade')}  ",
-        f"  {_('Earned Grade')}  "
+        f"  {_('Earned Grade')}  ",
+        f"  {_('Status')}  "
     ]
     writer.writerow(headers)
     
     questions = Question.objects.filter(quiz=quiz).order_by('id')
     
     # Get all submissions for this user and quiz
-    user_submissions = Submission.objects.filter(
-        user=grade.user, 
-        question__quiz=quiz
-    ).select_related('question')
-    
+    # Preserve the original .first() semantics (lowest pk wins if duplicates exist).
+    submissions_by_question = {}
+    for submission in Submission.objects.filter(
+        user=grade.user,
+        question__quiz=quiz,
+    ).order_by("pk"):
+        submissions_by_question.setdefault(submission.question_id, submission)
+
     for idx, question in enumerate(questions, 1):
         # Find student's answer
         student_answer = ''
         earned_grade = 0
-        
-        user_submission = user_submissions.filter(question=question).first()
+
+        user_submission = submissions_by_question.get(question.pk)
         if user_submission:
             student_answer = user_submission.submitted_answer
             earned_grade = user_submission.grade
-        
+
         writer.writerow([
-            f"  {idx}  ",
-            f"  {question.title}  ",
-            f"  {question.get_question_type_display()}  ",
-            f"  {student_answer}  ",
-            f"  {question.correct_answer or ''}  ",
+            _csv_safe_cell(f"  {idx}  "),
+            _csv_safe_cell(f"  {question.title}  "),
+            _csv_safe_cell(f"  {question.get_question_type_display()}  "),
+            _csv_safe_cell(f"  {student_answer}  "),
+            _csv_safe_cell(f"  {_question_answer_text(question)}  "),
             f"  {question.grade}  ",
-            f"  {earned_grade}  "
+            f"  {earned_grade}  ",
+            _csv_safe_cell(f"  {_('Removed') if question.removed_at else _('Active')}  ")
         ])
     
     # Create HTTP response
@@ -414,8 +419,8 @@ def export_single_submission_to_csv(grade_id):
     response = HttpResponse(output.read(), content_type='text/csv')
     
     # Create safe filename
-    safe_username = "".join(c for c in grade.user.username if c.isalnum() or c in (' ', '-', '_')).rstrip()
-    safe_quiz_name = "".join(c for c in quiz.name if c.isalnum() or c in (' ', '-', '_')).rstrip()
+    safe_username = safe_download_filename(grade.user.username, "student")
+    safe_quiz_name = safe_download_filename(quiz.name, "quiz")
     filename = f"submission_{safe_username}_{safe_quiz_name}_{timezone.now().strftime('%Y%m%d_%H%M%S')}.csv"
     response['Content-Disposition'] = f'attachment; filename="{filename}"'
     

@@ -33,6 +33,15 @@
                 <span>{% translate "Edit" %}</span>
             </button>
             {% endif %}
+            {% if login_locked and can_edit_user %}
+            <form method="post" action="{% url 'user-unlock' profile_user.pk %}" class="aw-inline-form">
+                {% csrf_token %}
+                <button type="submit" class="aw-btn aw-btn--gold">
+                    <svg class="aw-ico" aria-hidden="true"><use href="#i-shield"></use></svg>
+                    <span>{% translate "Unlock account" %}</span>
+                </button>
+            </form>
+            {% endif %}
         </div>
     </div>
 
@@ -45,7 +54,7 @@
                 <div class="aw-identity-meta">
                     <span dir="ltr">@{{ profile_user.username }}</span>
                     {% if profile_user.email %}<span aria-hidden="true">&middot;</span><span dir="ltr">{{ profile_user.email }}</span>{% endif %}
-                    {% if profile_user.phone %}<span aria-hidden="true">&middot;</span><span dir="ltr">{{ profile_user.phone }}</span>{% endif %}
+                    {% if can_view_contact_pii and profile_user.phone %}<span aria-hidden="true">&middot;</span><span dir="ltr">{{ profile_user.phone }}</span>{% endif %}
                 </div>
                 <div class="aw-identity-chips">
                     {% if profile_user.role %}
@@ -82,6 +91,14 @@
             <svg class="aw-ico" aria-hidden="true"><use href="#i-check-square"></use></svg>
             <span>{% translate "Application status" %}</span>
             {% include "partials/components/aw_status_pill.html" with status=profile_user.application_status label=profile_user.get_application_status_display %}
+        </span>
+        {% endif %}
+        {% if login_locked %}
+        <span class="aw-ctx-sep" aria-hidden="true"></span>
+        <span class="aw-ctx-item">
+            <svg class="aw-ico" aria-hidden="true"><use href="#i-shield"></use></svg>
+            <span>{% translate "Login" %}</span>
+            <b>{% translate "Locked" %}</b>
         </span>
         {% endif %}
     </div>
@@ -154,7 +171,7 @@
                             <dd>{% include "partials/components/aw_status_pill.html" with status=profile_user.application_status label=profile_user.get_application_status_display %}</dd>
                         </div>
                         <div class="aw-kv"><dt>{% translate "Identity type" %}</dt><dd>{{ profile_user.get_identity_type_display|default:"-" }}</dd></div>
-                        <div class="aw-kv"><dt>{% translate "National ID / passport number" %}</dt><dd dir="ltr">{{ profile_user.identity_number|default:"-" }}</dd></div>
+                        {% if can_view_contact_pii %}<div class="aw-kv"><dt>{% translate "National ID / passport number" %}</dt><dd dir="ltr">{{ profile_user.identity_number|default:"-" }}</dd></div>{% endif %}
                         <div class="aw-kv"><dt>{% translate "Decision notes" %}</dt><dd>{{ profile_user.decision_notes|default:"-"|linebreaksbr }}</dd></div>
                         <div class="aw-kv">
                             <dt>{% translate "Decided by" %}</dt>
@@ -170,7 +187,9 @@
                         <div class="aw-form-section-head aw-span-2">
                             <div><h3>{% translate "Personal information" %}</h3></div>
                         </div>
+                        {% if can_view_contact_pii %}
                         <div class="aw-kv"><dt>{% translate "Phone" %}</dt><dd dir="ltr">{{ profile_user.phone|default:"-" }}</dd></div>
+                        {% endif %}
                         <div class="aw-kv"><dt>{% translate "Country" %}</dt><dd>{{ profile_user.country|default:"-" }}</dd></div>
                         <div class="aw-kv"><dt>{% translate "City" %}</dt><dd>{{ profile_user.city|default:"-" }}</dd></div>
                         <div class="aw-kv"><dt>{% translate "Educational qualification / occupation" %}</dt><dd>{{ profile_user.education_or_job|default:"-" }}</dd></div>
@@ -179,9 +198,11 @@
                         <div class="aw-form-section-head aw-span-2">
                             <div><h3>{% translate "Church information" %}</h3></div>
                         </div>
+                        {% if can_view_contact_pii %}
                         <div class="aw-kv"><dt>{% translate "Confessor name" %}</dt><dd>{{ profile_user.priest_name|default:"-" }}</dd></div>
                         <div class="aw-kv"><dt>{% translate "Confessor phone" %}</dt><dd dir="ltr">{{ profile_user.priest_phone|default:"-" }}</dd></div>
                         <div class="aw-kv"><dt>{% translate "Church" %}</dt><dd>{{ profile_user.church|default:"-" }}</dd></div>
+                        {% endif %}
                         <div class="aw-kv"><dt>{% translate "Service (if any)" %}</dt><dd>{{ profile_user.service|default:"-" }}</dd></div>
 
                         <div class="aw-kv">
@@ -248,6 +269,36 @@
                     {% else %}
                     {% include "partials/components/aw_empty.html" with icon="i-file" description=documents_empty %}
                     {% endif %}
+                </div>
+            </section>
+            {% endif %}
+            {% if can_erase_account %}
+            <section class="aw-card">
+                <div class="aw-card-head">
+                    <div class="aw-card-title">
+                        <svg class="aw-ico" aria-hidden="true"><use href="#i-trash"></use></svg>
+                        <h3>{% translate "Erase account" %}</h3>
+                    </div>
+                </div>
+                <div class="aw-card-body">
+                    <p class="aw-small">
+                        {% translate "Deactivation keeps every academic record. Erasing removes the account and all of its records permanently. Download the archive first, then type the exact username." %}
+                    </p>
+                    <a class="aw-btn aw-btn--outline" href="{% url 'student-archive' profile_user.pk %}">
+                        <svg class="aw-ico" aria-hidden="true"><use href="#i-download"></use></svg>
+                        <span>{% translate "Download archive" %}</span>
+                    </a>
+                    <form method="post" action="{% url 'student-erase' profile_user.pk %}" class="aw-mt-2">
+                        {% csrf_token %}
+                        <div class="aw-field">
+                            <label class="aw-field-label" for="erase-confirm-username">{% translate "Type the username to confirm" %}</label>
+                            <input class="aw-input" id="erase-confirm-username" name="confirm_username" autocomplete="off" required>
+                        </div>
+                        <button type="submit" class="aw-btn aw-btn--danger aw-mt-2">
+                            <svg class="aw-ico" aria-hidden="true"><use href="#i-trash"></use></svg>
+                            <span>{% translate "Erase permanently" %}</span>
+                        </button>
+                    </form>
                 </div>
             </section>
             {% endif %}

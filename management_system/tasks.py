@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from logging import getLogger
+from time import monotonic
 from uuid import uuid4
 
 from celery import shared_task
@@ -24,6 +25,32 @@ from .admin_tables import quiz_queryset
 from .models import Quiz, QuizOperationJob
 from .quiz_attempts import due_snapshots, reconcile_snapshots
 from .quiz_grading import regrade_quiz_submissions
+from .quiz_reminders import schedule_quiz_reminders
+
+
+@shared_task(ignore_result=True)
+def send_account_lock_alert(user_id: int) -> None:
+    """Send one Telegram notice in the student's bot conversation."""
+    from .models import TelegramAccount, TelegramBotConfig
+    from .telegram.configuration import stored_token
+
+    account = TelegramAccount.objects.filter(user_id=user_id, is_active=True).first()
+    config = TelegramBotConfig.objects.filter(is_active=True).first()
+    if account is None or config is None:
+        return
+    import telebot
+
+    try:
+        bot = telebot.TeleBot(stored_token(config), parse_mode=None, threaded=False)
+        bot.send_message(
+            account.telegram_chat_id,
+            "تم قفل حسابك بعد محاولات دخول فاشلة. أرسل اسم المستخدم هنا "
+            "لطلب فتح الحساب.\n"
+            "Your account was locked after failed login attempts. "
+            "Send your username here to request an unlock.",
+        )
+    except Exception:  # noqa: BLE001 - the alert is advisory
+        logger.warning("account lock Telegram alert failed", exc_info=True)
 
 
 User = get_user_model()
@@ -97,15 +124,26 @@ def recover_quiz_operations() -> None:
 @shared_task(ignore_result=True)
 def reconcile_closed_quiz_snapshots() -> None:
     quiz_ids = list(due_snapshots().order_by("quiz_id").values_list("quiz_id", flat=True).distinct()[:50])
+    # The beat runs every 60 s; bound one invocation so a large backlog cannot
+    # monopolize the worker. The rest is picked up by the next tick.
+    deadline = monotonic() + 30
     for quiz_id in quiz_ids:
         try:
             more = True
             while more:
                 _count, more = reconcile_snapshots(quiz_id)
+                if monotonic() >= deadline:
+                    return
         except Quiz.DoesNotExist:
             pass
         except Exception:
             logger.exception("Snapshot reconciliation failed for quiz %s", quiz_id)
+
+@shared_task(ignore_result=True)
+def schedule_exam_reminders() -> None:
+    """Create due exam reminders; deliveries are materialized by channel workers."""
+    schedule_quiz_reminders()
+
 
 def _send_html_email(subject: str, template_name: str, context: dict, recipient_email: str) -> None:
     """Render the HTML and plain-text alternatives, then send one multipart email."""

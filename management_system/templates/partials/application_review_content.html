@@ -15,7 +15,7 @@
                     <span aria-hidden="true">-</span>
                     <span>{{ app_user.email|default:"-" }}</span>
                     <span aria-hidden="true">-</span>
-                    <span dir="ltr">{{ app_user.phone|default:"-" }}</span>
+                    {% if show_contact_pii %}<span dir="ltr">{{ app_user.phone|default:"-" }}</span>{% endif %}
                 </div>
                 <div class="aw-identity-chips">
                     {% include "partials/components/aw_status_pill.html" with status=app_user.application_status label=app_user.get_application_status_display %}
@@ -105,7 +105,7 @@
                         <div class="aw-kv"><dt>{% translate "Username" %}</dt><dd>{{ app_user.username }}</dd></div>
                         <div class="aw-kv"><dt>{% translate "Full Name" %}</dt><dd>{{ app_user.get_full_name|default:"-" }}</dd></div>
                         <div class="aw-kv"><dt>{% translate "Email" %}</dt><dd>{{ app_user.email|default:"-" }}</dd></div>
-                        <div class="aw-kv"><dt>{% translate "Phone" %}</dt><dd dir="ltr">{{ app_user.phone|default:"-" }}</dd></div>
+                        {% if show_contact_pii %}<div class="aw-kv"><dt>{% translate "Phone" %}</dt><dd dir="ltr">{{ app_user.phone|default:"-" }}</dd></div>{% endif %}
                         <div class="aw-kv"><dt>{% translate "Country" %}</dt><dd>{{ app_user.country|default:"-" }}</dd></div>
                         <div class="aw-kv"><dt>{% translate "City" %}</dt><dd>{{ app_user.city|default:"-" }}</dd></div>
                         <div class="aw-kv"><dt>{% translate "Submitted" %}</dt><dd>{{ app_user.date_joined|date:"Y-m-d H:i" }}</dd></div>
@@ -113,13 +113,17 @@
                         <div class="aw-kv"><dt>{% translate "Account" %}</dt><dd>{% if app_user.is_active %}{% translate "Active" %}{% else %}{% translate "Inactive" %}{% endif %}</dd></div>
                         <div class="aw-kv"><dt>{% translate "Educational qualification / occupation" %}</dt><dd>{{ app_user.education_or_job|default:"-" }}</dd></div>
                         <hr class="aw-divider">
+                        {% if show_contact_pii %}
+                        {% if show_contact_pii %}
                         <div class="aw-kv"><dt>{% translate "Confessor Name" %}</dt><dd>{{ app_user.priest_name|default:"-" }}</dd></div>
                         <div class="aw-kv"><dt>{% translate "Confessor Phone" %}</dt><dd dir="ltr">{{ app_user.priest_phone|default:"-" }}</dd></div>
                         <div class="aw-kv"><dt>{% translate "Church" %}</dt><dd>{{ app_user.church|default:"-" }}</dd></div>
+                        {% endif %}
+                        {% endif %}
                         <div class="aw-kv"><dt>{% translate "Service (if any)" %}</dt><dd>{{ app_user.service|default:"-" }}</dd></div>
                         <hr class="aw-divider">
                         <div class="aw-kv"><dt>{% translate "Identity Type" %}</dt><dd>{{ app_user.get_identity_type_display|default:"-" }}</dd></div>
-                        <div class="aw-kv"><dt>{% translate "Identity Number" %}</dt><dd dir="ltr">{{ app_user.identity_number|default:"-" }}</dd></div>
+                        {% if show_contact_pii %}<div class="aw-kv"><dt>{% translate "Identity Number" %}</dt><dd dir="ltr">{{ app_user.identity_number|default:"-" }}</dd></div>{% endif %}
                         <div class="aw-kv"><dt>{% translate "Identity Front" %}</dt><dd>{% if app_user.identity_front_key %}<code>{{ app_user.identity_front_key }}</code>{% else %}-{% endif %}</dd></div>
                         <div class="aw-kv"><dt>{% translate "Identity Back" %}</dt><dd>{% if app_user.identity_back_key %}<code>{{ app_user.identity_back_key }}</code>{% else %}-{% endif %}</dd></div>
                     </div>

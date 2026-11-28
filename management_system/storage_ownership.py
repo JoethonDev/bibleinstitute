@@ -27,6 +27,37 @@ PRIVATE_USER_DOCUMENT_PREFIX = "applications/"
 # must never appear in the generic content browser or be manageable there for
 # any role. Exports are streamed only by their owner-authorized job endpoint.
 PRIVATE_OPERATION_ARTIFACT_PREFIX = "admin-operations/"
+# One canonical union shared by the storage browser, the edge gate, folder
+# validation and durable job executors. A browser role never manages a private
+# prefix through the generic browser; dedicated flows keep their own capability.
+PRIVATE_STORAGE_PREFIXES = (
+    PRIVATE_USER_DOCUMENT_PREFIX.rstrip("/"),
+    PRIVATE_OPERATION_ARTIFACT_PREFIX.rstrip("/"),
+    "galleries",
+    "Raw Files",
+    "gallery-staging",
+    "direct-upload-staging",
+    "direct-uploads",
+    "Telegram Support",
+    "Telegram Broadcast",
+    "app-releases",
+    "historical-intake",
+    "legacy-imports",
+)
+
+
+def is_private_storage_prefix(value: object) -> bool:
+    """True when a key or folder prefix belongs to the canonical private union."""
+
+    key = normalize_object_key(value)
+    if not key:
+        return False
+    decoded_key = normalize_object_key(unquote(key))
+    return any(
+        _matches_prefix(candidate, f"{prefix}/")
+        for candidate in (key, decoded_key)
+        for prefix in PRIVATE_STORAGE_PREFIXES
+    )
 
 
 def normalize_object_key(value: object) -> str:
@@ -56,16 +87,15 @@ def is_operation_artifact_key(value: object) -> bool:
 
 
 def is_private_storage_key(value: object) -> bool:
-    """True for private application or worker-artifact keys, including encoding."""
+    """True for any canonical private key, including percent-encoded input."""
 
     key = normalize_object_key(value)
     if not key:
         return False
     decoded_key = normalize_object_key(unquote(key))
     return any(
-        predicate(candidate)
+        is_private_storage_prefix(candidate)
         for candidate in (key, decoded_key)
-        for predicate in (is_private_user_document_key, is_operation_artifact_key)
     )
 
 
@@ -73,12 +103,12 @@ def user_may_manage_storage_key(user, value: object) -> bool:
     """Return whether ``user`` may operate on this bucket key or prefix.
 
     Private job-input artifacts are worker-only and are denied to every browser
-    role, including administrators: they are unguessable, read by the executor
-    and purged automatically. Private application documents require the
-    application-management capability; every other content key requires content
-    management. Empty or malformed keys are always denied so a caller cannot
-    widen scope by omitting the key. Percent-encoded input is decoded before the
-    decision so an encoded private prefix cannot slip through.
+    role, including administrators. Every other private prefix requires the
+    application-management capability (administrator); only public content keys
+    use content management. Empty or malformed keys are always denied so a
+    caller cannot widen scope by omitting the key. Percent-encoded input is
+    decoded before the decision so an encoded private prefix cannot slip
+    through.
     """
 
     key = normalize_object_key(value)
@@ -87,31 +117,43 @@ def user_may_manage_storage_key(user, value: object) -> bool:
     decoded_key = normalize_object_key(unquote(key))
     if is_operation_artifact_key(key) or is_operation_artifact_key(decoded_key):
         return False
-    if is_private_user_document_key(key) or is_private_user_document_key(decoded_key):
+    if is_private_storage_key(key):
         return can_manage_applications(user)
     return can_manage_content(user)
 
 
+def _private_prefix(value: object) -> str | None:
+    key = normalize_object_key(value)
+    for candidate in (key, normalize_object_key(unquote(key))):
+        for prefix in PRIVATE_STORAGE_PREFIXES:
+            if candidate == prefix or candidate.startswith(f"{prefix}/"):
+                return prefix
+    return None
+
+
+def _application_owner(value: object) -> str | None:
+    key = normalize_object_key(value)
+    if not is_private_user_document_key(key):
+        key = normalize_object_key(unquote(key))
+    parts = key.split("/")
+    return parts[1] if len(parts) > 1 and parts[1] else None
+
+
 def storage_key_transition_allowed(source: object, destination: object) -> bool:
-    """Keep private application documents inside the same student's namespace."""
+    """Keep a private object inside its own private namespace."""
 
-    def private_owner(value: object) -> tuple[bool, str | None]:
-        key = normalize_object_key(value)
-        candidates = (key, normalize_object_key(unquote(key)))
-        for candidate in candidates:
-            if is_private_user_document_key(candidate):
-                parts = candidate.split("/")
-                return True, parts[1] if len(parts) > 1 and parts[1] else None
-        return False, None
-
-    source_private, source_owner = private_owner(source)
-    destination_private, destination_owner = private_owner(destination)
-    if not source_private and not destination_private:
+    source_prefix = _private_prefix(source)
+    destination_prefix = _private_prefix(destination)
+    if not source_prefix and not destination_prefix:
         return True
+    if not source_prefix or not destination_prefix or source_prefix != destination_prefix:
+        return False
+    if source_prefix != PRIVATE_USER_DOCUMENT_PREFIX.rstrip("/"):
+        return True
+    source_owner = _application_owner(source)
+    destination_owner = _application_owner(destination)
     return bool(
-        source_private
-        and destination_private
-        and source_owner
+        source_owner
         and destination_owner
         and source_owner == destination_owner
     )
@@ -128,13 +170,9 @@ def filter_visible_storage_entries(user, entries: list[dict]) -> list[dict]:
     visible = []
     for entry in entries:
         entry_key = entry.get("id") or entry.get("name") or ""
-        if is_private_storage_key(entry_key) and not (
-            administrator
-            and (
-                is_private_user_document_key(entry_key)
-                or is_private_user_document_key(unquote(normalize_object_key(entry_key)))
-            )
-        ):
+        if is_operation_artifact_key(entry_key):
+            continue
+        if is_private_storage_key(entry_key) and not administrator:
             continue
         visible.append(entry)
     return visible

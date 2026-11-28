@@ -67,6 +67,7 @@ class _FakeR2:
         self.head_sizes: dict[str, int] = {}
         self.head_types: dict[str, str] = {}
         self.upload_calls = 0
+        self.on_delete = None
 
     def put(self, key: str, data: bytes, content_type: str) -> None:
         self.objects[key] = (bytes(data), content_type)
@@ -94,6 +95,8 @@ class _FakeR2:
         self.upload_calls += 1
 
     def delete_object(self, Bucket, Key) -> None:
+        if self.on_delete is not None:
+            self.on_delete(Key)
         self.objects.pop(Key, None)
         self.head_sizes.pop(Key, None)
         self.head_types.pop(Key, None)
@@ -486,7 +489,18 @@ def _run_cases(checks, fake, actor, other, tokens: list[str]) -> None:
         content_type="image/png",
     )
     fake.put(fresh_grant.staging_key, b"f" * 1024, "image/png")
+
+    def assert_terminal_before_delete(key):
+        if key == stale_grant.staging_key:
+            row = DirectUploadAuthorization.objects.get(token=stale_grant.token)
+            if row.status != DirectUploadAuthorization.Status.EXPIRED:
+                raise AssertionError(
+                    "staging bytes were deleted before the terminal state committed"
+                )
+
+    fake.on_delete = assert_terminal_before_delete
     sweep = direct_uploads.expire_abandoned_direct_uploads()
+    fake.on_delete = None
     stale_row = DirectUploadAuthorization.objects.get(token=stale_grant.token)
     fresh_row = DirectUploadAuthorization.objects.get(token=fresh_grant.token)
     if stale_row.status != DirectUploadAuthorization.Status.EXPIRED:
@@ -517,6 +531,215 @@ def _run_cases(checks, fake, actor, other, tokens: list[str]) -> None:
     if len([key for key in fake.objects if key.startswith("app-releases/")]) != 1:
         raise AssertionError("a non-owner finalize duplicated the final object")
     checks.append("case 9: the finalized token still requires its original actor")
+
+    # Case 10: the capability is bound to the document type it was minted for.
+    type_grant = direct_uploads.authorize_direct_upload(
+        actor=actor,
+        purpose=DirectUploadAuthorization.Purpose.APPLICATION_DOCUMENT,
+        target=f"user:{actor.pk}",
+        filename="phase8-type.png",
+        size=1024,
+        content_type="image/png",
+        metadata={"document_type": "profile"},
+    )
+    tokens.append(type_grant.token)
+    fake.put(type_grant.staging_key, b"t" * 1024, "image/png")
+    _expect_error(
+        "document_type_mismatch",
+        lambda: direct_uploads.finalize_direct_upload(
+            actor=actor,
+            token=type_grant.token,
+            expected_purpose=DirectUploadAuthorization.Purpose.APPLICATION_DOCUMENT,
+            expected_document_type="identity_front",
+        ),
+    )
+    type_row = DirectUploadAuthorization.objects.get(token=type_grant.token)
+    if type_row.status != DirectUploadAuthorization.Status.PENDING:
+        raise AssertionError("a wrong document field burned the capability")
+    direct_uploads.finalize_direct_upload(
+        actor=actor,
+        token=type_grant.token,
+        expected_purpose=DirectUploadAuthorization.Purpose.APPLICATION_DOCUMENT,
+        expected_document_type="profile",
+        metadata={"document_type": "identity_front"},
+        final_folder=f"applications/{actor.pk}/profile",
+    )
+    type_row.refresh_from_db()
+    if type_row.metadata.get("document_type") != "profile":
+        raise AssertionError("caller metadata overwrote the authorized document type")
+    _expect_error(
+        "document_type_mismatch",
+        lambda: direct_uploads.finalize_direct_upload(
+            actor=actor,
+            token=type_grant.token,
+            expected_document_type="identity_back",
+        ),
+    )
+    type_row.refresh_from_db()
+    if type_row.status != DirectUploadAuthorization.Status.FINALIZED:
+        raise AssertionError("the finalized document row changed")
+    checks.append("case 10: document type is bound to the capability")
+
+    # Case 11: a crash after publishing leaves a named PENDING object, the
+    # sweep removes it, and a retry reuses the same reserved key.
+    crash_grant = _grant(
+        actor,
+        tokens,
+        purpose=DirectUploadAuthorization.Purpose.APPLICATION_DOCUMENT,
+        target=f"user:{actor.pk}",
+        filename="phase8-crash.png",
+        size=1024,
+        content_type="image/png",
+    )
+    fake.put(crash_grant.staging_key, b"c" * 1024, "image/png")
+    real_publish = direct_uploads._publish_final
+
+    def publish_then_crash(**kwargs):
+        real_publish(**kwargs)
+        raise SystemExit("simulated hard crash after publish")
+
+    with patch.object(direct_uploads, "_publish_final", new=publish_then_crash):
+        try:
+            direct_uploads.finalize_direct_upload(
+                actor=actor,
+                token=crash_grant.token,
+                final_folder=f"applications/{actor.pk}/crash",
+            )
+        except SystemExit:
+            pass
+    crash_row = DirectUploadAuthorization.objects.get(token=crash_grant.token)
+    if crash_row.status != DirectUploadAuthorization.Status.PENDING:
+        raise AssertionError("a simulated crash changed the capability status")
+    if not crash_row.final_key or crash_row.final_key not in fake.objects:
+        raise AssertionError("the crash left no named final object to clean up")
+    checks.append("case 11a: a crash after publish names the object on the pending row")
+
+    DirectUploadAuthorization.objects.filter(token=crash_grant.token).update(
+        expires_at=timezone.now()
+        - direct_uploads.FINALIZE_GRACE
+        - timedelta(minutes=1)
+    )
+    direct_uploads.expire_abandoned_direct_uploads()
+    crash_row.refresh_from_db()
+    if crash_row.status != DirectUploadAuthorization.Status.EXPIRED:
+        raise AssertionError("the sweep did not expire the crashed capability")
+    if crash_row.final_key in fake.objects:
+        raise AssertionError("the sweep kept the crashed final object")
+    checks.append("case 11b: the expiry sweep removes the named orphan")
+
+    retry_grant = _grant(
+        actor,
+        tokens,
+        purpose=DirectUploadAuthorization.Purpose.APPLICATION_DOCUMENT,
+        target=f"user:{actor.pk}",
+        filename="phase8-retry.png",
+        size=1024,
+        content_type="image/png",
+    )
+    fake.put(retry_grant.staging_key, b"r" * 1024, "image/png")
+    with patch.object(direct_uploads, "_publish_final", new=publish_then_crash):
+        try:
+            direct_uploads.finalize_direct_upload(
+                actor=actor,
+                token=retry_grant.token,
+                final_folder=f"applications/{actor.pk}/retry",
+            )
+        except SystemExit:
+            pass
+    retry_row = DirectUploadAuthorization.objects.get(token=retry_grant.token)
+    reserved_key = retry_row.final_key
+    if not reserved_key:
+        raise AssertionError("the retry did not reserve a final key")
+    finalized_retry = direct_uploads.finalize_direct_upload(
+        actor=actor,
+        token=retry_grant.token,
+        final_folder=f"applications/{actor.pk}/retry",
+    )
+    if finalized_retry.key != reserved_key:
+        raise AssertionError("the retry published under a different final key")
+    retry_row.refresh_from_db()
+    if (
+        retry_row.status != DirectUploadAuthorization.Status.FINALIZED
+        or len(
+            [
+                key
+                for key in fake.objects
+                if key.startswith(f"applications/{actor.pk}/retry/")
+            ]
+        )
+        != 1
+    ):
+        raise AssertionError("the retry left a second final object")
+    checks.append("case 11c: a retry reuses the reserved key and publishes once")
+
+    # Case 11d: an aged terminal row is purged together with its bytes even
+    # when the same sweep finds no newly-stale pending row.
+    purge_grant = _grant(
+        actor,
+        tokens,
+        purpose=DirectUploadAuthorization.Purpose.APPLICATION_DOCUMENT,
+        target=f"user:{actor.pk}",
+        filename="phase8-purge.png",
+        size=1024,
+        content_type="image/png",
+    )
+    fake.put(purge_grant.staging_key, b"p" * 1024, "image/png")
+    purge_final = f"applications/{actor.pk}/purge/old.png"
+    fake.put(purge_final, b"p" * 1024, "image/png")
+    DirectUploadAuthorization.objects.filter(token=purge_grant.token).update(
+        status=DirectUploadAuthorization.Status.FAILED,
+        final_key=purge_final,
+        expires_at=timezone.now() - timedelta(days=9),
+    )
+    sweep = direct_uploads.expire_abandoned_direct_uploads()
+    if sweep["expired"] != 0 or sweep["purged"] < 1:
+        raise AssertionError(f"unexpected purge sweep: {sweep}")
+    if DirectUploadAuthorization.objects.filter(token=purge_grant.token).exists():
+        raise AssertionError("the aged terminal row was not purged")
+    if purge_grant.staging_key in fake.objects or purge_final in fake.objects:
+        raise AssertionError("the purge stranded staged or final bytes")
+    checks.append("case 11d: purge removes bytes when no stale row is expired")
+
+    # Case 11e: a failed provider delete keeps the row and retries later.
+    retry_purge = _grant(
+        actor,
+        tokens,
+        purpose=DirectUploadAuthorization.Purpose.APPLICATION_DOCUMENT,
+        target=f"user:{actor.pk}",
+        filename="phase8-purge-fail.png",
+        size=1024,
+        content_type="image/png",
+    )
+    fake.put(retry_purge.staging_key, b"f" * 1024, "image/png")
+    retry_final = f"applications/{actor.pk}/purge/retry.png"
+    fake.put(retry_final, b"f" * 1024, "image/png")
+    DirectUploadAuthorization.objects.filter(token=retry_purge.token).update(
+        status=DirectUploadAuthorization.Status.FAILED,
+        final_key=retry_final,
+        expires_at=timezone.now() - timedelta(days=9),
+    )
+
+    def fail_purge_delete(key):
+        if key in (retry_purge.staging_key, retry_final):
+            raise RuntimeError("simulated provider delete failure")
+
+    fake.on_delete = fail_purge_delete
+    first_sweep = direct_uploads.expire_abandoned_direct_uploads()
+    fake.on_delete = None
+    if first_sweep["purged"] != 0:
+        raise AssertionError(f"a failed purge deleted its row: {first_sweep}")
+    if not DirectUploadAuthorization.objects.filter(token=retry_purge.token).exists():
+        raise AssertionError("a failed purge removed the row that still names its bytes")
+    second_sweep = direct_uploads.expire_abandoned_direct_uploads()
+    if second_sweep["purged"] < 1:
+        raise AssertionError(f"the retry did not purge the kept row: {second_sweep}")
+    if (
+        DirectUploadAuthorization.objects.filter(token=retry_purge.token).exists()
+        or retry_purge.staging_key in fake.objects
+        or retry_final in fake.objects
+    ):
+        raise AssertionError("the purge retry left the row or bytes behind")
+    checks.append("case 11e: a failed purge keeps the row and retries safely")
 
 
 def main() -> int:

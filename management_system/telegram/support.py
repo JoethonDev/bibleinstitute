@@ -28,6 +28,7 @@ from ..models import (
     User,
 )
 from ..student_notifications import create_support_reply_notification
+from ..utils.decorators import can_manage_announcements
 from ..utils.storage_operations import get_r2_client, upload_to_bucket
 from .attachments import (
     AUDIO_MAX_SECONDS,
@@ -46,7 +47,6 @@ logger = logging.getLogger(__name__)
 SUPPORT_MAX_MEDIA_BYTES = 20 * 1024 * 1024
 SUPPORTED_MEDIA = {"photo", "document", "video", "voice", "audio"}
 # Telegram cannot edit or delete bot messages indefinitely.
-SUPPORT_DIGEST_ACTION_WINDOW = timedelta(hours=48)
 SUPPORT_DIGEST_RECOVERY_WINDOW = timedelta(minutes=15)
 SUPPORT_REPLY_RECOVERY_WINDOW = timedelta(minutes=10)
 SUPPORT_REPLY_RECOVERY_BATCH_SIZE = 100
@@ -63,13 +63,8 @@ class SupportMessageDeletionResult:
 
 
 def _require_admin(user: User) -> None:
-    if (
-        not user.is_authenticated
-        or not user.is_active
-        or not user.role
-        or user.role.role != "admin"
-    ):
-        raise SupportReplyError(_("Only administrators can start Telegram conversations."))
+    if not can_manage_announcements(user):
+        raise SupportReplyError(_("You are not allowed to manage Telegram conversations."))
 
 
 @transaction.atomic
@@ -278,7 +273,7 @@ def claim_conversation(*, conversation_id: int, admin: User) -> TelegramConversa
     """Assign an open conversation to one admin under a row lock."""
     _require_admin(admin)
     try:
-        conversation = TelegramConversation.objects.select_for_update().select_related(
+        conversation = TelegramConversation.objects.select_for_update(of=("self",)).select_related(
             "claimed_by", "handled_by",
         ).get(pk=conversation_id)
     except TelegramConversation.DoesNotExist as exc:
@@ -778,13 +773,32 @@ def send_support_digest(bot: telebot.TeleBot, conversation_id: int, message_id: 
                     content_type=TelegramMessage.ContentType.DIGEST,
                 ).order_by("pk")
                 sent_digest = digests.filter(
-                    delivery_status=TelegramMessage.DeliveryStatus.SENT,
+                    delivery_status__in=(
+                        TelegramMessage.DeliveryStatus.SENT,
+                        TelegramMessage.DeliveryStatus.UNKNOWN,
+                    ),
                 ).first()
                 recent_digest = digests.filter(
                     delivery_status=TelegramMessage.DeliveryStatus.SENDING,
                     created_at__gte=stale_before,
                 ).first()
                 if sent_digest is not None or recent_digest is not None:
+                    continue
+                stale_digest = digests.filter(
+                    delivery_status=TelegramMessage.DeliveryStatus.SENDING,
+                ).first()
+                if stale_digest is not None:
+                    # The provider may already have delivered this alert; its
+                    # response was lost. Never send it twice.
+                    TelegramMessage.objects.filter(
+                        pk=stale_digest.pk,
+                        delivery_status=TelegramMessage.DeliveryStatus.SENDING,
+                    ).update(
+                        delivery_status=TelegramMessage.DeliveryStatus.UNKNOWN,
+                        delivery_error=_(
+                            "The delivery outcome is unknown; the alert was not sent again."
+                        ),
+                    )
                     continue
                 digest = digests.first()
                 if digest is None:
@@ -944,6 +958,7 @@ def resolve_answered_announcements(
     ).order_by("pk")
     resolved = 0
     for digest in digests.iterator(chunk_size=100):
+        answered_text = _digest_answer_text(digest, answer_line)
         resolution = TelegramMessage.Resolution.FAILED
         if digest.telegram_message_id is None or digest.sent_at is None:
             resolution = TelegramMessage.Resolution.FAILED
@@ -956,7 +971,7 @@ def resolve_answered_announcements(
         else:
             try:
                 bot.edit_message_text(
-                    _digest_answer_text(digest, answer_line),
+                    answered_text,
                     chat_id=digest.telegram_chat_id,
                     message_id=digest.telegram_message_id,
                 )
@@ -981,6 +996,7 @@ def resolve_answered_announcements(
             resolution=resolution,
             resolved_by_id=reply.sender_user_id,
             resolution_reply_id=reply.pk,
+            text=answered_text,
         )
     return resolved
 

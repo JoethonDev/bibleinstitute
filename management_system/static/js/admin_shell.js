@@ -117,6 +117,28 @@
             var region = target.id === 'page-region'
                 ? target
                 : (target.querySelector('#page-region') || document.getElementById('page-region'));
+            if ((target.id === 'display-page' || target.id === 'page-region') && region) {
+                // Move keyboard focus to the swapped page only for navigation
+                // swaps; live filters target the same region and must keep
+                // their caret.
+                var sourceType = (
+                    event.detail
+                    && event.detail.ctx
+                    && event.detail.ctx.sourceEvent
+                    || {}
+                ).type;
+                if (
+                    sourceType !== 'input'
+                    && sourceType !== 'change'
+                    && sourceType !== 'keyup'
+                ) {
+                    try {
+                        region.focus({ preventScroll: true });
+                    } catch (error) {
+                        region.focus();
+                    }
+                }
+            }
             if (region && typeof region.animate === 'function'
                     && window.matchMedia
                     && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
@@ -227,6 +249,7 @@
         document.body.classList.remove('modal-open');
         document.body.style.removeProperty('overflow');
         document.body.style.removeProperty('padding-right');
+        if (!drawerIsOpen() && (!lightbox || lightbox.hidden)) forceUnpinPage();
     }
 
     // Bootstrap marks a dialog aria-hidden while a descendant (usually its
@@ -322,7 +345,7 @@
         menu.hidden = false;
         trigger.setAttribute('aria-expanded', 'true');
         openMenu = { menu: menu, trigger: trigger };
-        var first = menu.querySelector('.aw-menu-item');
+        var first = menu.querySelector('input[type="checkbox"], button, a[href]');
         if (first && typeof first.focus === 'function') first.focus();
     }
 
@@ -338,6 +361,8 @@
             closeWorkspaceMenu();
         }
     });
+
+    // Sortable table headers are real buttons; Enter/Space work natively.
 
     var drawer = document.getElementById('aw-drawer');
     var drawerBody = document.getElementById('aw-drawer-body');
@@ -358,20 +383,41 @@
     // Locking the page with body-level `overflow: hidden` removes the
     // scrollport, so the sticky rail/sidebar stop pinning and stay at the old
     // page offset - they ended above the viewport and left a bare canvas band
-    // under the shell. Snap the covered page to the top while the drawer is
-    // open and restore the operator's scroll position on close.
-    var drawerLockedScroll = 0;
+    // under the shell. Snap the covered page to the top while an overlay is
+    // open and restore the operator's scroll position when the last one closes.
+    var pageLockCount = 0;
+    var pageLockScroll = 0;
+
+    function pinPage() {
+        if (pageLockCount === 0) {
+            pageLockScroll = window.scrollY || window.pageYOffset || 0;
+            document.documentElement.classList.add('aw-scroll-locked');
+            if (pageLockScroll) window.scrollTo(0, 0);
+        }
+        pageLockCount += 1;
+    }
+
+    function unpinPage() {
+        pageLockCount = Math.max(0, pageLockCount - 1);
+        if (pageLockCount === 0) {
+            document.documentElement.classList.remove('aw-scroll-locked');
+            if (pageLockScroll) window.scrollTo(0, pageLockScroll);
+            pageLockScroll = 0;
+        }
+    }
+
+    function forceUnpinPage() {
+        pageLockCount = 0;
+        pageLockScroll = 0;
+        document.documentElement.classList.remove('aw-scroll-locked');
+    }
 
     function lockPageForDrawer() {
-        drawerLockedScroll = window.scrollY || window.pageYOffset || 0;
-        document.documentElement.classList.add('aw-scroll-locked');
-        if (drawerLockedScroll) window.scrollTo(0, 0);
+        pinPage();
     }
 
     function unlockPageForDrawer() {
-        document.documentElement.classList.remove('aw-scroll-locked');
-        if (drawerLockedScroll) window.scrollTo(0, drawerLockedScroll);
-        drawerLockedScroll = 0;
+        unpinPage();
     }
 
     function closeDrawer() {
@@ -491,6 +537,7 @@
     // Chat images and video open in a full-screen overlay instead of a new tab.
     // Delegated so it also covers fragments swapped in by HTMX.
     var lightbox = null;
+    var lightboxTrigger = null;
 
     function ensureLightbox() {
         if (lightbox) return lightbox;
@@ -509,7 +556,7 @@
         return lightbox;
     }
 
-    function openLightbox(src, kind) {
+    function openLightbox(src, kind, trigger) {
         if (!src) return;
         var box = ensureLightbox();
         var body = box.querySelector('.aw-lightbox-body');
@@ -523,6 +570,8 @@
             node.setAttribute('alt', '');
         }
         body.appendChild(node);
+        lightboxTrigger = trigger || null;
+        pinPage();
         box.hidden = false;
         document.body.classList.add('aw-lightbox-open');
         var close = box.querySelector('.aw-lightbox-close');
@@ -535,6 +584,12 @@
         var body = lightbox.querySelector('.aw-lightbox-body');
         if (body) body.innerHTML = '';
         document.body.classList.remove('aw-lightbox-open');
+        unpinPage();
+        var trigger = lightboxTrigger;
+        lightboxTrigger = null;
+        if (trigger && trigger.isConnected && typeof trigger.focus === 'function') {
+            trigger.focus();
+        }
     }
 
     document.addEventListener('click', function (event) {
@@ -542,7 +597,7 @@
         var image = event.target.closest('img.aw-msg-image');
         if (image) {
             event.preventDefault();
-            openLightbox(image.currentSrc || image.src, 'image');
+            openLightbox(image.currentSrc || image.src, 'image', image);
             return;
         }
         var expand = event.target.closest('[data-aw-lightbox]');
@@ -550,7 +605,8 @@
             event.preventDefault();
             openLightbox(
                 expand.getAttribute('data-aw-lightbox'),
-                expand.getAttribute('data-aw-lightbox-kind') || 'image'
+                expand.getAttribute('data-aw-lightbox-kind') || 'image',
+                expand
             );
             return;
         }
@@ -579,7 +635,9 @@
             return;
         }
         if (openMenu) {
+            var trigger = openMenu.trigger;
             closeWorkspaceMenu();
+            if (trigger) trigger.focus();
             return;
         }
         if (!drawerIsOpen()) return;
@@ -590,7 +648,8 @@
     // Minimal focus trap: keep Tab inside the open drawer.
     document.addEventListener('keydown', function (event) {
         if (event.key !== 'Tab' || !drawerIsOpen() || !drawerBody) return;
-        var focusables = drawerBody.querySelectorAll(
+        var trapScope = drawer || drawerBody;
+        var focusables = trapScope.querySelectorAll(
             'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
         );
         if (!focusables.length) return;
@@ -605,13 +664,41 @@
         }
     });
 
+    // The same trap keeps Tab inside the media lightbox.
+    document.addEventListener('keydown', function (event) {
+        if (event.key !== 'Tab' || !lightbox || lightbox.hidden) return;
+        var focusables = lightbox.querySelectorAll(
+            'a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        );
+        if (!focusables.length) return;
+        var first = focusables[0];
+        var last = focusables[focusables.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+            event.preventDefault();
+            last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+            event.preventDefault();
+            first.focus();
+        }
+    });
+
+    // Bootstrap modals hide body overflow in place, which detaches the sticky
+    // shell exactly like the drawer did; pin the page for their lifetime.
+    document.addEventListener('show.bs.modal', function () { pinPage(); });
+    document.addEventListener('hide.bs.modal', function () { unpinPage(); });
+
     // Navigation is a teardown boundary: an open peek must not survive a page
     // swap, and its pending request is fenced by closeDrawer().
     document.addEventListener('htmx:before:request', function (event) {
         var ctx = event.detail && event.detail.ctx;
         var target = (ctx && ctx.target) || event.target;
         if (!target || !(target instanceof Element)) return;
-        if (target.id === 'display-page' || target.id === 'page-region') closeDrawer();
+        if (target.id === 'display-page' || target.id === 'page-region') {
+            closeDrawer();
+            // A modal inside the swapped region never fires hide.bs.modal, so
+            // release its pin before the page is replaced.
+            forceUnpinPage();
+        }
     });
 
     var modal = document.getElementById('globalConfirmModal');

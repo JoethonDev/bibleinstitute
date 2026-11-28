@@ -24,7 +24,7 @@
             {% endif %}
         </span>
         <span class="aw-conv-main">
-            <b>{{ student_name }}{% if conversation.latest_user_message_at %}<span><time datetime="{{ conversation.latest_user_message_at|date:'c' }}">{{ conversation.latest_user_message_at|date:"SHORT_DATETIME_FORMAT" }}</time></span>{% endif %}</b>
+            <b>{{ student_name }}{% if conversation.last_message_at %}<span><time datetime="{{ conversation.last_message_at|date:'c' }}">{{ conversation.last_message_at|date:"SHORT_DATETIME_FORMAT" }}</time></span>{% endif %}</b>
             <p>{% if conversation.latest_user_message_text %}{{ conversation.latest_user_message_text|truncatechars:64 }}{% elif conversation.latest_user_message_content_type %}{% translate "Media message" %}{% else %}{% translate "No messages yet" %}{% endif %}</p>
             <span class="aw-conv-meta">
                 {% if conversation.is_unread %}

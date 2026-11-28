@@ -36,12 +36,12 @@ from .models import (
     ViewingSession,
 )
 from .media_gate import MediaGateUnavailable, gated_segment_url, published_tokens
-from .media_segment_keys import MediaAccessError
+from .media_segment_keys import MediaAccessError, validate_media_storage_key
 from .storage_ownership import is_private_storage_key
 from .utils.file_validator import downloadable_audio_key, validate_downloadable_audio_key
 from .utils.lesson_access import lesson_is_available
 from .utils.helpers import user_has_management_role
-from .utils.hls_parser import get_segment_number
+from .utils.hls_parser import MAX_HLS_MANIFEST_BYTES, get_segment_number
 
 logger = logging.getLogger(__name__)
 
@@ -324,6 +324,8 @@ def resolve_media_link(
     raw_key = link.get("id")
     file_type = raw_type if isinstance(raw_type, str) else ""
     media_key = raw_key if isinstance(raw_key, str) else ""
+    if media_key:
+        media_key = validate_media_storage_key(media_key)
     if (
         not media_key
         or is_private_storage_key(media_key)
@@ -357,7 +359,6 @@ def resolve_audio_download(
     if (
         not valid
         or is_private_storage_key(download_key)
-        or download_key != downloadable_audio_key(manifest_key)
     ):
         logger.warning(
             "Invalid downloadable audio metadata for lesson %s link %s: %s",
@@ -399,7 +400,6 @@ def open_audio_download(
     if (
         not valid
         or is_private_storage_key(download_key)
-        or download_key != downloadable_audio_key(manifest_key)
     ):
         logger.warning(
             "Invalid downloadable audio metadata for lesson %s link %s: %s",
@@ -467,11 +467,19 @@ def build_manifest_playlist(
 
     try:
         response = cloud_client.get_object(Bucket=bucket_name, Key=media.media_key)
+        content_length = response.get("ContentLength")
+        if content_length is not None and int(content_length) > MAX_HLS_MANIFEST_BYTES:
+            raise MediaAccessError("unavailable", _("The media is unavailable."))
         body = response["Body"]
         try:
-            playlist = body.read().decode()
+            data = body.read(MAX_HLS_MANIFEST_BYTES + 1)
         finally:
             body.close()
+        if len(data) > MAX_HLS_MANIFEST_BYTES:
+            raise MediaAccessError("unavailable", _("The media is unavailable."))
+        playlist = data.decode()
+    except MediaAccessError:
+        raise
     except Exception:  # noqa: BLE001 - provider boundary
         raise MediaAccessError("unavailable", _("The media is unavailable."))
 

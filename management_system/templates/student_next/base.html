@@ -17,18 +17,20 @@
   <meta name="csrf-token" content="{{ csrf_token }}">
   <link rel="stylesheet" href="{% static 'pwa/actions.css' %}?v={{ static_asset_version }}">
   <link rel="stylesheet" href="{% static 'css/student_next.css' %}?v={{ static_asset_version }}">
+  <link rel="stylesheet" href="{% static 'css/password_tools.css' %}?v={{ static_asset_version }}">
   <link rel="stylesheet" href="{% static 'css/quiz_review.css' %}?v={{ static_asset_version }}">
+  <link rel="stylesheet" href="{% static 'css/media_privacy.css' %}?v={{ static_asset_version }}">
   <script src="{% url 'javascript-catalog' %}"></script>
   <script defer src="{% static 'vendor/htmx/htmx-4.0.0.min.js' %}?v={{ static_asset_version }}"></script>
   {% block alpine_components %}{% endblock %}
   <script defer src="{% static 'vendor/alpine/alpine-3.13.3.min.js' %}?v={{ static_asset_version }}"></script>
   <script defer src="{% static 'js/student_next/shell.js' %}?v={{ static_asset_version }}"></script>
+  <script defer src="{% static 'js/password_tools.js' %}?v={{ static_asset_version }}"></script>
   <script defer src="{% static 'js/student_next/notification_center.js' %}?v={{ static_asset_version }}"></script>
   <script defer src="{% static 'pwa/register.js' %}?v={{ static_asset_version }}"></script>
   <script defer src="{% static 'pwa/offline-library.js' %}?v={{ static_asset_version }}"></script>
   <script defer src="{% static 'pwa/push.js' %}?v={{ static_asset_version }}"></script>
   <script defer src="{% static 'pwa/file-inputs.js' %}?v={{ static_asset_version }}"></script>
-  {% block extra_head %}{% endblock %}
 </head>
 <body class="sn-body sn-student sn-page-{{ student_page }}"
   data-progress-queue-pending="{% translate 'Saved progress is waiting to sync.' %}"
@@ -58,7 +60,7 @@
       </a>
       <nav class="sn-nav" aria-label="{% translate 'Student navigation' %}">
         {% for item in student_nav %}
-        <a class="sn-nav-link{% if item.active %} is-active{% endif %}" href="{{ item.url }}"{% if item.active %} aria-current="page"{% endif %}>
+        <a class="sn-nav-link{% if item.active %} is-active{% endif %}" href="{{ item.url }}" aria-label="{{ item.label }}"{% if item.active %} aria-current="page"{% endif %}>
           <svg class="sn-ico" aria-hidden="true"><use href="#i-{{ item.icon }}"></use></svg>
           <span>{{ item.label }}</span>
         </a>
@@ -107,7 +109,7 @@
     <div class="sn-toast{% if message.tags %} sn-toast--{{ message.tags }}{% endif %}">{{ message }}</div>
     {% endfor %}
   </div>
-  <main id="main" class="sn-page {% block page_class %}{% endblock %}">
+  <main id="main" class="sn-page">
     {% block body %}{% endblock %}
   </main>
   <nav class="sn-mobile-nav" aria-label="{% translate 'Mobile student navigation' %}">
@@ -119,6 +121,7 @@
     {% endfor %}
   </nav>
   {% include "partials/web_push_prompt.html" %}
+  {% include "partials/media_privacy_shield.html" %}
   <script>
     window.DIRECT_UPLOAD_I18N = {
       uploaded: "{% translate 'Uploaded' %}",
@@ -126,6 +129,7 @@
     };
   </script>
   <script src="{% static 'js/direct_upload.js' %}?v={{ static_asset_version }}" defer></script>
+  <script src="{% static 'js/media_privacy.js' %}?v={{ static_asset_version }}" defer></script>
   {% block extra_scripts %}{% endblock %}
 </body>
 </html>

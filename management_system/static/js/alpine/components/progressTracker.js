@@ -4,8 +4,8 @@ const PROGRESS_QUEUE_MAX_ENTRIES = 100;
 const PROGRESS_QUEUE_MAX_BYTES = 1024 * 1024;
 const PROGRESS_QUEUE_MAX_RANGES = 200;
 // A queue that still has work after an ack must not retry in a tight loop: a
-// server resync (throttled, budget-exhausted ranges) would otherwise turn into
-// a request storm. One retry per second is enough for a 200-range backlog.
+// server resync (throttled, sequence gap) would otherwise turn into a request
+// storm. One retry per second is enough for a 200-range backlog.
 const PROGRESS_QUEUE_RETRY_DELAY_MS = 1000;
 const MAX_MEDIA_RECOVERY_RETRIES = 5;
 const MEDIA_RECOVERY_BASE_DELAY_MS = 2000;
@@ -98,14 +98,24 @@ function progressQueueReconcilePending(pending, acknowledgement) {
     const requestedActiveSeconds = Math.max(0, Number(payload.active_seconds) || 0);
     const lastSequence = Math.max(0, Number(acknowledgement.last_sequence) || 0);
     const retryGap = acknowledgement.status === 'resync'
-        && acknowledgement.reason === 'sequence_gap'
+        && (acknowledgement.reason === 'sequence_gap' || acknowledgement.reason === 'throttled')
         && lastSequence < Number(payload.sequence);
     const creditedActiveSeconds = acknowledgement.status === 'ok'
         ? Math.min(requestedActiveSeconds, Math.max(0, Number(acknowledgement.credited_active_seconds) || 0))
         : 0;
     const remainingActiveSeconds = retryGap ? requestedActiveSeconds : 0;
+    // An older server may still answer ok with suffixes it can never credit.
+    // Ranges outside the media timeline are unreachable; a budget-deferred
+    // suffix must wait for the next normal heartbeat instead of retrying at 1 Hz.
+    const outsideTimeline = acknowledgement.status === 'ok'
+        && acknowledgement.reason === 'outside_media_timeline';
+    const deferRetry = acknowledgement.status === 'ok'
+        && (acknowledgement.reason === 'credit_budget_exhausted'
+            || acknowledgement.reason === 'partial_progress');
     return {
-        remainingRanges: progressQueueSubtractRanges(payload.ranges, confirmed),
+        remainingRanges: outsideTimeline
+            ? []
+            : progressQueueSubtractRanges(payload.ranges, confirmed),
         remainingActiveSeconds,
         unreconciledActiveSeconds: (
             (acknowledgement.status === 'ok' || (acknowledgement.status === 'resync' && !retryGap))
@@ -116,6 +126,7 @@ function progressQueueReconcilePending(pending, acknowledgement) {
             ? lastSequence + 1
             : Number(payload.sequence) + 1,
         ended: Boolean(payload.ended),
+        deferRetry,
     };
 }
 
@@ -157,6 +168,7 @@ function progressTracker() {
         accountStorageHandler: null,
         queueMemory: null,
         queueDispatching: null,
+        queueReconciling: false,
         queueStatusMessage: '',
         queueMessages: null,
         accountSuspended: false,
@@ -438,8 +450,9 @@ function progressTracker() {
                 this.dispatchProgressQueue(this.progressQueueKeyFor(previousSessionId));
             }
             const response = await fetch(this.startSessionUrl, {
+                method: 'POST',
                 credentials: 'same-origin',
-                headers: {Accept: 'application/json'},
+                headers: {Accept: 'application/json', 'X-CSRFToken': this.getCSRF()},
             });
             const contentType = response.headers?.get('content-type') || '';
             if (!response.ok || (contentType && !contentType.includes('application/json'))) {
@@ -468,7 +481,9 @@ function progressTracker() {
             this.queueEntry = this.studentId
                 ? this.ensureProgressQueueEntry(data.session_id)
                 : null;
-            this.reconcilePendingProgressQueues();
+            // The first session is preceded by the init() reconcile for every
+            // stored entry; repeating it here re-posted a deferred entry.
+            if (hadSession) this.reconcilePendingProgressQueues();
             if (Number.isFinite(data.segment_token_lifetime_seconds) && data.segment_token_lifetime_seconds > 0) {
                 this.segmentTokenLifetimeSeconds = data.segment_token_lifetime_seconds;
             }
@@ -987,26 +1002,39 @@ function progressTracker() {
         },
 
         async reconcilePendingProgressQueues() {
-            if (!this.studentId || this.accountSuspended) return;
-            const prefix = this.progressQueueAccountPrefix();
-            const keys = Object.create(null);
+            // Page init and startSession both reconcile; one pass at a time is
+            // enough and a second one would re-post the same deferred entry.
+            if (!this.studentId || this.accountSuspended || this.queueReconciling) return;
+            this.queueReconciling = true;
             try {
-                for (let index = 0; index < localStorage.length; index += 1) {
-                    const key = localStorage.key(index);
-                    if (key && key.startsWith(prefix)) keys[key] = true;
+                const prefix = this.progressQueueAccountPrefix();
+                const keys = Object.create(null);
+                try {
+                    for (let index = 0; index < localStorage.length; index += 1) {
+                        const key = localStorage.key(index);
+                        if (key && key.startsWith(prefix)) keys[key] = true;
+                    }
+                } catch (_) { /* use this tab's bounded in-memory fallback */ }
+                Object.keys(this.queueMemory || {}).forEach(key => {
+                    if (key.startsWith(prefix)) keys[key] = true;
+                });
+                for (const key of Object.keys(keys)) {
+                    const entry = this.readProgressQueue(key);
+                    if (!entry) continue;
+                    // Older builds tombstoned refused entries instead of
+                    // removing them; clear those dead entries on sight.
+                    if (entry.terminal) {
+                        this.removeProgressQueue(key);
+                        continue;
+                    }
+                    if (!this.progressQueueHasWork(entry)) {
+                        if (entry.closed || entry.sessionId !== this.sessionId) this.removeProgressQueue(key);
+                        continue;
+                    }
+                    await this.dispatchProgressQueue(key);
                 }
-            } catch (_) { /* use this tab's bounded in-memory fallback */ }
-            Object.keys(this.queueMemory || {}).forEach(key => {
-                if (key.startsWith(prefix)) keys[key] = true;
-            });
-            for (const key of Object.keys(keys)) {
-                const entry = this.readProgressQueue(key);
-                if (!entry || entry.terminal) continue;
-                if (!this.progressQueueHasWork(entry)) {
-                    if (entry.closed || entry.sessionId !== this.sessionId) this.removeProgressQueue(key);
-                    continue;
-                }
-                await this.dispatchProgressQueue(key);
+            } finally {
+                this.queueReconciling = false;
             }
         },
 
@@ -1061,10 +1089,10 @@ function progressTracker() {
                 if ([400, 401, 403, 404, 410].includes(response.status)) {
                     const latest = this.readProgressQueue(key);
                     if (latest?.pending?.fingerprint === fingerprint) {
-                        latest.terminal = true;
-                        latest.terminalReason = `http_${response.status}`;
-                        latest.updatedAt = Date.now();
-                        this.writeProgressQueue(latest);
+                        // The server refused these ranges for good (expired
+                        // session, deleted lesson). A tombstone would count
+                        // toward the storage cap forever, so drop the entry.
+                        this.removeProgressQueue(key);
                     }
                     this.showProgressQueueMessage('terminal');
                 } else {
@@ -1080,13 +1108,10 @@ function progressTracker() {
                 this.showProgressQueueMessage('pending');
                 return false;
             }
-            if (acknowledgement.status === 'rejected' && acknowledgement.terminal) {
+            if (acknowledgement.terminal) {
                 const latest = this.readProgressQueue(key);
                 if (latest?.pending?.fingerprint === fingerprint) {
-                    latest.terminal = true;
-                    latest.terminalReason = acknowledgement.reason || 'rejected';
-                    latest.updatedAt = Date.now();
-                    this.writeProgressQueue(latest);
+                    this.removeProgressQueue(key);
                 }
                 this.showProgressQueueMessage('terminal');
                 return false;
@@ -1144,7 +1169,7 @@ function progressTracker() {
                 this.heartbeatSequence = Math.max(this.heartbeatSequence, latest.nextSequence - 1);
             }
             this.showProgressQueueMessage('pending');
-            return true;
+            return !reconciled.deferRetry;
         },
 
         getCSRF() {

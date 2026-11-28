@@ -237,7 +237,7 @@ def list_current_folder(cloud_client, bucket_name, folder_name="", filter_config
     return contents, parent_folder
 
 
-def download_from_bucket(cloud_client, bucket_name, file_name):
+def download_from_bucket(cloud_client, bucket_name, file_name, *, max_bytes=None):
     """
     Download a file from R2 bucket to memory.
     
@@ -245,6 +245,7 @@ def download_from_bucket(cloud_client, bucket_name, file_name):
         cloud_client: Boto3 S3 client configured for R2
         bucket_name: Name of the R2 bucket
         file_name: Key/path of the file in the bucket
+        max_bytes: Optional hard cap; an oversized object returns None.
     
     Returns:
         BytesIO object containing file data
@@ -254,8 +255,20 @@ def download_from_bucket(cloud_client, bucket_name, file_name):
         response = cloud_client.get_object(Bucket=bucket_name, Key=file_name)
         body = response['Body']
         try:
+            content_length = response.get("ContentLength")
+            if (
+                max_bytes is not None
+                and content_length is not None
+                and int(content_length) > max_bytes
+            ):
+                logger.warning("Refusing oversized storage object: %s", file_name)
+                return None
+            data = body.read() if max_bytes is None else body.read(max_bytes + 1)
+            if max_bytes is not None and len(data) > max_bytes:
+                logger.warning("Refusing oversized storage object: %s", file_name)
+                return None
             # Write incoming data, then release the provider connection.
-            in_memory.write(body.read())
+            in_memory.write(data)
         finally:
             body.close()
         in_memory.seek(0)
@@ -368,51 +381,3 @@ def delete_from_bucket(cloud_client, bucket_name, file_key):
             exc_info=True,
         )
         return False
-
-
-def check_file_exists(cloud_client, bucket_name, file_key):
-    """
-    Check if a file exists in R2 bucket.
-    
-    Args:
-        cloud_client: Boto3 S3 client configured for R2
-        bucket_name: Name of the R2 bucket
-        file_key: Key/path of the file to check
-    
-    Returns:
-        Boolean indicating if file exists
-    """
-    try:
-        cloud_client.head_object(Bucket=bucket_name, Key=file_key)
-        return True
-    except Exception:
-        return False
-
-
-def get_file_metadata(cloud_client, bucket_name, file_key):
-    """
-    Get metadata for a file in R2 bucket.
-    
-    Args:
-        cloud_client: Boto3 S3 client configured for R2
-        bucket_name: Name of the R2 bucket
-        file_key: Key/path of the file
-    
-    Returns:
-        Dictionary containing file metadata or None
-    """
-    try:
-        response = cloud_client.head_object(Bucket=bucket_name, Key=file_key)
-        
-        metadata = {
-            'size': response.get('ContentLength', 0),
-            'last_modified': response.get('LastModified'),
-            'content_type': response.get('ContentType'),
-            'etag': response.get('ETag', '').strip('"'),
-        }
-        
-        return metadata
-        
-    except Exception as e:
-        logger.error(f"Error getting file metadata: {e}")
-        return None

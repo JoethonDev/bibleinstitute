@@ -19,10 +19,10 @@
 #
 # !  MIGRATION COMPATIBILITY
 #    Forward migrations are assumed backward-compatible with the still-running
-#    active slot.  The script does NOT roll back migrations on failure - only
-#    the Nginx pointer is reverted.  If a migration is destructive, the deploy
-#    may break the active slot temporarily; test migrations on a staging
-#    environment first.
+#    active slot.  The script does NOT roll back migrations on failure - it
+#    restores the Nginx pointer and the prior worker images.  If a migration
+#    is destructive, the deploy may break the active slot temporarily; test
+#    migrations on a staging environment first.
 # ============================================================================
 set -Eeuo pipefail
 
@@ -31,16 +31,27 @@ set -Eeuo pipefail
 # ---------------------------------------------------------------------------
 LOCK_FILE="/tmp/lms-blue-green.lock"
 LOCK_TIMEOUT=300  # seconds - a deploy should never take longer than 5 min
+# Must be set before read_env_setting is first called: resolve_runtime_dir()
+# reads LMS_RUNTIME_DIR from this file.
+COMPOSE_ENV_FILE="${COMPOSE_ENV_FILE:-.compose.env}"
 
 read_env_setting() {
-    local key="$1" configured
-    [[ -f ".env" ]] || return 0
-    configured="$(awk -v key="$key" -F= '$1 ~ "^[[:space:]]*" key "[[:space:]]*$" {sub(/^[[:space:]]*/, "", $2); sub(/[[:space:]]*$/, "", $2); print $2; exit}' .env)"
-    configured="${configured%$'\r'}"
-    configured="${configured#\"}"
-    configured="${configured%\"}"
-    configured="${configured#\'}"
-    configured="${configured%\'}"
+    local key="$1" configured="" file
+    # Compose interpolates values from COMPOSE_ENV_FILE; those override the
+    # env_file entries, so the preflight must read the same source first.
+    for file in "$COMPOSE_ENV_FILE" .env; do
+        [[ -f "$file" ]] || continue
+        configured="$(awk -v key="$key" -F= '$1 ~ "^[[:space:]]*" key "[[:space:]]*$" {sub(/^[[:space:]]*/, "", $2); sub(/[[:space:]]*$/, "", $2); print $2; exit}' "$file")"
+        configured="${configured%$'\r'}"
+        # Drop an inline comment only when it follows whitespace, so a value
+        # that legitimately contains '#' is preserved.
+        configured="$(printf '%s' "$configured" | sed 's/[[:space:]]#.*$//')"
+        configured="${configured#\"}"
+        configured="${configured%\"}"
+        configured="${configured#\'}"
+        configured="${configured%\'}"
+        [[ -n "$configured" ]] && break
+    done
     printf '%s' "$configured"
 }
 
@@ -62,13 +73,16 @@ TMP_SLOT_FILE="${ACTIVE_SLOT_FILE}.tmp"
 
 INFRA_COMPOSE="compose.infrastructure.yml"
 APP_COMPOSE="compose.application.yml"
-COMPOSE_ENV_FILE="${COMPOSE_ENV_FILE:-.compose.env}"
 
 HEALTHCHECK_URL="${DEPLOY_HEALTHCHECK_URL:-$(read_env_setting DEPLOY_HEALTHCHECK_URL)}"
 HTTPS_PORT="${NGINX_HTTPS_PORT:-$(read_env_setting NGINX_HTTPS_PORT)}"
 HTTPS_PORT="${HTTPS_PORT:-443}"
-HEALTHCHECK_URL="${HEALTHCHECK_URL:-https://127.0.0.1:${HTTPS_PORT}/}"
-HEALTH_RETRIES=5
+SITE_DOMAIN_VALUE="$(read_env_setting DJANGO_SITE_DOMAIN)"
+SITE_HOST="${SITE_DOMAIN_VALUE#http://}"
+SITE_HOST="${SITE_HOST#https://}"
+SITE_HOST="${SITE_HOST%%/*}"
+HEALTHCHECK_URL="${HEALTHCHECK_URL:-https://${SITE_HOST:-127.0.0.1}:${HTTPS_PORT}/healthz/}"
+HEALTH_RETRIES=13
 HEALTH_INTERVAL=5  # seconds
 STOP_OLD_SLOT="${STOP_OLD_SLOT:-$(read_env_setting STOP_OLD_SLOT)}"
 STOP_OLD_SLOT="${STOP_OLD_SLOT:-false}"
@@ -94,6 +108,33 @@ trap cleanup EXIT
 [[ -f "$APP_COMPOSE" ]] || die "Missing $APP_COMPOSE."
 [[ -f ".env" ]] || die "Missing .env - deployment requires it for Compose."
 [[ -f "$COMPOSE_ENV_FILE" ]] || die "Missing $COMPOSE_ENV_FILE - run 'bash deploy/setup_env.sh' first."
+
+DEBUG_VALUE="$(read_env_setting DJANGO_DEBUG)"
+case "${DEBUG_VALUE,,}" in
+    true|1|yes) die "DJANGO_DEBUG must be false for deployment." ;;
+esac
+ALLOWED_VALUE="$(read_env_setting DJANGO_ALLOWED_HOSTS)"
+[[ "$ALLOWED_VALUE" != "*" ]] || die "DJANGO_ALLOWED_HOSTS must list concrete hosts for deployment."
+TIMEOUT_VALUE="$(read_env_setting GUNICORN_TIMEOUT)"
+if [[ "$TIMEOUT_VALUE" =~ ^[0-9]+$ ]] && (( TIMEOUT_VALUE > 60 )); then
+    die "GUNICORN_TIMEOUT must be 60 seconds or less for deployment."
+fi
+TRUST_PROTO_VALUE="$(read_env_setting DJANGO_TRUST_X_FORWARDED_PROTO)"
+case "${TRUST_PROTO_VALUE,,}" in
+    true|1|yes) ;;
+    *) die "DJANGO_TRUST_X_FORWARDED_PROTO must be true: Nginx terminates TLS and Django must trust its scheme." ;;
+esac
+# Compose interpolates only $COMPOSE_ENV_FILE for service definitions, so a
+# password that exists solely in .env still makes the first compose command
+# fail with a raw interpolation error.
+COMPOSE_PASSWORD_VALUE="$(awk -F= '$1=="POSTGRES_PASSWORD"{sub(/^[^=]*=/, ""); print; exit}' "$COMPOSE_ENV_FILE" 2>/dev/null || true)"
+COMPOSE_PASSWORD_VALUE="${COMPOSE_PASSWORD_VALUE%$'\r'}"
+[[ -n "$COMPOSE_PASSWORD_VALUE" ]] \
+    || die "POSTGRES_PASSWORD must be set in $COMPOSE_ENV_FILE - rerun deploy/setup_env.sh."
+for worker_env_file in .env.celery .env.beat .env.media .env.admin; do
+    [[ -f "$worker_env_file" ]] \
+        || die "$worker_env_file is missing - rerun deploy/setup_env.sh."
+done
 
 # The automation boundary is optional, but it can never be half-configured.
 # Keep this validation here because Compose passes the complete .env through
@@ -245,6 +286,39 @@ fi
 info "Saved prior state for rollback."
 
 # ---------------------------------------------------------------------------
+# Worker rollback state. Docker records the previous image ID even after the
+# build retags the service image, so a failed deploy can put the prior workers
+# back instead of leaving new code consuming old web tasks.
+# ---------------------------------------------------------------------------
+WORKER_SERVICES="celery celery-beat media-worker admin-worker"
+WORKER_IMAGE_FILE="$RUNTIME_DIR/.prior-worker-images"
+: > "$WORKER_IMAGE_FILE"
+if ! $INITIAL_DEPLOY; then
+    for worker_service in $WORKER_SERVICES; do
+        worker_cid="$(docker compose --env-file "$COMPOSE_ENV_FILE" -f "$APP_COMPOSE" ps -q "$worker_service" 2>/dev/null || true)"
+        [[ -n "$worker_cid" ]] || continue
+        worker_ref="$(docker inspect --format '{{.Config.Image}}' "$worker_cid" 2>/dev/null || true)"
+        worker_image="$(docker inspect --format '{{.Image}}' "$worker_cid" 2>/dev/null || true)"
+        if [[ -n "$worker_ref" && -n "$worker_image" ]]; then
+            printf '%s|%s|%s\n' "$worker_service" "$worker_ref" "$worker_image" >> "$WORKER_IMAGE_FILE"
+        fi
+    done
+fi
+
+restore_prior_worker_images() {
+    [[ -s "$WORKER_IMAGE_FILE" ]] || return 0
+    warn "Restoring the prior worker images so rollback includes celery, beat, media and admin."
+    local worker_service worker_ref worker_image
+    while IFS='|' read -r worker_service worker_ref worker_image; do
+        docker tag "$worker_image" "$worker_ref" \
+            || warn "Could not retag ${worker_service} image ${worker_ref}."
+    done < "$WORKER_IMAGE_FILE"
+    docker compose --env-file "$COMPOSE_ENV_FILE" -f "$APP_COMPOSE" up -d --force-recreate --no-build \
+        $WORKER_SERVICES \
+        || warn "Could not recreate the prior workers - check them manually."
+}
+
+# ---------------------------------------------------------------------------
 # Step 1 - Build the target slot, celery, celery-beat, media-worker, and admin-worker images
 # first
 # ---------------------------------------------------------------------------
@@ -252,6 +326,38 @@ info "Building lms-app-${TARGET_SLOT}, celery, celery-beat, media-worker, and ad
 docker compose --env-file "$COMPOSE_ENV_FILE" -f "$APP_COMPOSE" build \
     "lms-app-${TARGET_SLOT}" celery celery-beat media-worker admin-worker \
     || die "Image build failed - aborting."
+
+# The app containers run as uid 10001; an existing named volume is still owned
+# by root from earlier releases, so repair it before collectstatic or media
+# writes happen.
+info "Repairing shared volume ownership for the unprivileged containers..."
+docker compose --env-file "$COMPOSE_ENV_FILE" -f "$APP_COMPOSE" run --rm --no-deps --user 0 \
+    "lms-app-${TARGET_SLOT}" chown -R 10001:10001 /app/collectstatic \
+    || die "Could not repair the static volume ownership - aborting."
+docker compose --env-file "$COMPOSE_ENV_FILE" -f "$APP_COMPOSE" run --rm --no-deps --user 0 \
+    media-worker sh -c 'chown -R 10001:10001 "${MEDIA_WORK_DIR:-/var/lib/lms-media-processing}"' \
+    || die "Could not repair the media volume ownership - aborting."
+
+# A failed migration has no restore point otherwise. Dump first, refuse to
+# continue if the archive is missing, empty or unreadable.
+DB_USER_VALUE="$(read_env_setting POSTGRES_USER)"
+DB_USER_VALUE="${DB_USER_VALUE:-lms_user}"
+DB_NAME_VALUE="$(read_env_setting POSTGRES_DB)"
+DB_NAME_VALUE="${DB_NAME_VALUE:-lms_database}"
+BACKUP_DIR="$RUNTIME_DIR/backups"
+mkdir -p "$BACKUP_DIR"
+BACKUP_FILE="$BACKUP_DIR/lms-$(date -u +%Y%m%dT%H%M%SZ).dump"
+info "Creating pre-migration PostgreSQL backup at ${BACKUP_FILE}..."
+docker compose --env-file "$COMPOSE_ENV_FILE" -f "$INFRA_COMPOSE" exec -T postgres \
+    pg_dump -Fc -U "$DB_USER_VALUE" -d "$DB_NAME_VALUE" > "$BACKUP_FILE" \
+    || { rm -f "$BACKUP_FILE"; die "Pre-migration backup failed - aborting before migrate."; }
+[[ -s "$BACKUP_FILE" ]] || die "Pre-migration backup is empty - aborting before migrate."
+docker compose --env-file "$COMPOSE_ENV_FILE" -f "$INFRA_COMPOSE" exec -T postgres \
+    pg_restore -l < "$BACKUP_FILE" > /dev/null 2>&1 \
+    || die "Pre-migration backup is unreadable - aborting before migrate."
+info "Pre-migration backup verified: $(du -h "$BACKUP_FILE" | cut -f1)."
+# Keep a small restore-point window; an unbounded dump history fills the disk.
+ls -1t "$BACKUP_DIR"/lms-*.dump 2>/dev/null | tail -n +6 | xargs -r rm -f
 
 # ---------------------------------------------------------------------------
 # Step 2 - Run migrations and collectstatic from the newly built image
@@ -287,6 +393,7 @@ docker compose --env-file "$COMPOSE_ENV_FILE" -f "$APP_COMPOSE" up -d --force-re
 info "Waiting for lms-app-${TARGET_SLOT} healthcheck..."
 TARGET_CID=$(docker compose --env-file "$COMPOSE_ENV_FILE" -f "$APP_COMPOSE" ps -q "lms-app-${TARGET_SLOT}" 2>/dev/null || true)
 if [[ -z "$TARGET_CID" ]]; then
+    restore_prior_worker_images
     die "Could not find container ID for lms-app-${TARGET_SLOT}."
 fi
 
@@ -295,10 +402,11 @@ for i in $(seq 1 "$HEALTH_RETRIES"); do
     HEALTH_STATUS=$(docker inspect --format='{{.State.Health.Status}}' "$TARGET_CID" 2>/dev/null || echo "starting")
     if [[ "$HEALTH_STATUS" == "healthy" ]]; then
         HEALTHY=true
-        info "lms-app-${TARGET_SLOT} is healthy after ~$(( i * 10 ))s."
+        info "lms-app-${TARGET_SLOT} is healthy after ~$(( i * HEALTH_INTERVAL ))s."
         break
     fi
     if [[ "$HEALTH_STATUS" == "unhealthy" ]]; then
+        restore_prior_worker_images
         die "lms-app-${TARGET_SLOT} became unhealthy - aborting. No upstream change made."
     fi
     sleep "$HEALTH_INTERVAL"
@@ -307,28 +415,55 @@ done
 if ! $HEALTHY; then
     # Collect logs before failing
     docker logs "$TARGET_CID" --tail 30 2>&1 || true
+    restore_prior_worker_images
     die "lms-app-${TARGET_SLOT} did not become healthy within timeout. Check logs above."
 fi
 info "Target slot healthcheck passed."
 
-# Celery has no HTTP health endpoint. Confirm its selected container is running
-# after the image replacement; task-level monitoring remains operational work.
+# A running container can still be crash-looping or unregistered. Require the
+# default worker to answer as a consumer of the default queue.
 CELERY_CID="$(docker compose --env-file "$COMPOSE_ENV_FILE" -f "$APP_COMPOSE" ps -q celery 2>/dev/null || true)"
-[[ -n "$CELERY_CID" ]] || die "Could not find the Celery container after startup."
+[[ -n "$CELERY_CID" ]] || { restore_prior_worker_images; die "Could not find the Celery container after startup."; }
 CELERY_STATE="$(docker inspect --format='{{.State.Status}}' "$CELERY_CID" 2>/dev/null || true)"
-[[ "$CELERY_STATE" == "running" ]] || die "Celery is not running after startup (state: ${CELERY_STATE:-unknown})."
-info "Celery container is running."
+[[ "$CELERY_STATE" == "running" ]] || { restore_prior_worker_images; die "Celery is not running after startup (state: ${CELERY_STATE:-unknown})."; }
+CELERY_READY=false
+for attempt in $(seq 1 10); do
+    if docker compose --env-file "$COMPOSE_ENV_FILE" -f "$APP_COMPOSE" exec -T celery python -c '
+from learning_platform.celery import app
+from celery.utils.nodenames import default_nodename
+queues = app.control.inspect(timeout=5, destination=[default_nodename(None)]).active_queues()
+raise SystemExit(0 if queues and any(q.get("name") == "celery" for row in queues.values() for q in row) else 1)
+'; then
+        CELERY_READY=true
+        break
+    fi
+    sleep 2
+done
+if ! $CELERY_READY; then
+    restore_prior_worker_images
+    die "Celery did not answer as a consumer of the default queue."
+fi
+info "Celery is running and consuming the default queue."
 
 # Celery Beat is the scheduler for the configured Telegram/mobile/media
-# schedules. Confirm its container is running so scheduled dispatch uses the
-# released image/settings rather than a stale beat process.
+# schedules. Require a running container with a clean restart count and a live
+# broker connection; a broken beat silently stops every scheduled task.
 BEAT_CID="$(docker compose --env-file "$COMPOSE_ENV_FILE" -f "$APP_COMPOSE" ps -q celery-beat 2>/dev/null || true)"
-[[ -n "$BEAT_CID" ]] || die "Could not find the Celery Beat container after startup."
+[[ -n "$BEAT_CID" ]] || { restore_prior_worker_images; die "Could not find the Celery Beat container after startup."; }
 BEAT_STATE="$(docker inspect --format='{{.State.Status}}' "$BEAT_CID" 2>/dev/null || true)"
-[[ "$BEAT_STATE" == "running" ]] || die "Celery Beat is not running after startup (state: ${BEAT_STATE:-unknown})."
-info "Celery Beat container is running."
+[[ "$BEAT_STATE" == "running" ]] || { restore_prior_worker_images; die "Celery Beat is not running after startup (state: ${BEAT_STATE:-unknown})."; }
+BEAT_RESTARTS="$(docker inspect --format='{{.RestartCount}}' "$BEAT_CID" 2>/dev/null || echo unknown)"
+[[ "$BEAT_RESTARTS" == "0" ]] || { restore_prior_worker_images; die "Celery Beat restarted during startup (restarts: ${BEAT_RESTARTS})."; }
+if ! docker compose --env-file "$COMPOSE_ENV_FILE" -f "$APP_COMPOSE" exec -T celery-beat python -c '
+from learning_platform.celery import app
+app.connection_for_write().ensure_connection(max_retries=2)
+'; then
+    restore_prior_worker_images
+    die "Celery Beat could not reach the broker."
+fi
+info "Celery Beat is running with a live broker connection."
 ADMIN_CID="$(docker compose --env-file "$COMPOSE_ENV_FILE" -f "$APP_COMPOSE" ps --status running -q admin-worker)"
-[[ -n "$ADMIN_CID" ]] || die "Admin worker is not running."
+[[ -n "$ADMIN_CID" ]] || { restore_prior_worker_images; die "Admin worker is not running."; }
 ADMIN_READY=false
 for attempt in $(seq 1 5); do
     if docker compose --env-file "$COMPOSE_ENV_FILE" -f "$APP_COMPOSE" exec -T admin-worker python -c '
@@ -342,7 +477,7 @@ raise SystemExit(0 if queues and any(q.get("name") == "admin" for row in queues.
     fi
     sleep 2
 done
-$ADMIN_READY || die "Admin worker did not respond as a consumer of the admin queue."
+$ADMIN_READY || { restore_prior_worker_images; die "Admin worker did not respond as a consumer of the admin queue."; }
 info "Admin worker is running and consuming the admin queue."
 
 # The media worker holds the FFmpeg queue and the deploy recreates it, so a
@@ -350,7 +485,7 @@ info "Admin worker is running and consuming the admin queue."
 # it restarted and still consumes the media queue; the worker's shutdown hook
 # has already returned its in-flight jobs to the queue before this check.
 MEDIA_CID="$(docker compose --env-file "$COMPOSE_ENV_FILE" -f "$APP_COMPOSE" ps --status running -q media-worker)"
-[[ -n "$MEDIA_CID" ]] || die "Media worker is not running."
+[[ -n "$MEDIA_CID" ]] || { restore_prior_worker_images; die "Media worker is not running."; }
 MEDIA_READY=false
 for attempt in $(seq 1 10); do
     if docker compose --env-file "$COMPOSE_ENV_FILE" -f "$APP_COMPOSE" exec -T media-worker python -c '
@@ -364,7 +499,7 @@ raise SystemExit(0 if queues and any(q.get("name") == "media" for row in queues.
     fi
     sleep 2
 done
-$MEDIA_READY || die "Media worker did not respond as a consumer of the media queue."
+$MEDIA_READY || { restore_prior_worker_images; die "Media worker did not respond as a consumer of the media queue."; }
 info "Media worker is running and consuming the media queue."
 
 # ---------------------------------------------------------------------------
@@ -378,7 +513,7 @@ NGINX
 # Validate the temporary file content before moving
 TMP_CONTENT=$(tr -d '[:space:]' < "$TMP_UPSTREAM_FILE")
 EXPECTED="set\$lms_app_upstreamhttp://lms-app-${TARGET_SLOT}:8000;"
-[[ "$TMP_CONTENT" == "$EXPECTED" ]] || die "Temporary upstream file content is malformed - aborting."
+[[ "$TMP_CONTENT" == "$EXPECTED" ]] || { restore_prior_worker_images; die "Temporary upstream file content is malformed - aborting."; }
 
 # Atomic move
 mv "$TMP_UPSTREAM_FILE" "$UPSTREAM_FILE"
@@ -391,6 +526,7 @@ info "Validating Nginx configuration inside the container..."
 docker compose --env-file "$COMPOSE_ENV_FILE" -f "$INFRA_COMPOSE" exec -T nginx nginx -t \
     || {
         warn "Nginx config test FAILED after upstream switch - restoring prior state."
+        restore_prior_worker_images
         $INITIAL_DEPLOY && die "CRITICAL: First deployment has no prior upstream; manual intervention required."
         cp "$PRIOR_UPSTREAM_FILE" "$UPSTREAM_FILE"
         docker compose --env-file "$COMPOSE_ENV_FILE" -f "$INFRA_COMPOSE" exec -T nginx nginx -t \
@@ -404,6 +540,7 @@ info "Reloading Nginx..."
 docker compose --env-file "$COMPOSE_ENV_FILE" -f "$INFRA_COMPOSE" exec -T nginx nginx -s reload \
     || {
         warn "Nginx reload FAILED - restoring prior upstream."
+        restore_prior_worker_images
         $INITIAL_DEPLOY && die "CRITICAL: First deployment has no prior upstream; manual intervention required."
         cp "$PRIOR_UPSTREAM_FILE" "$UPSTREAM_FILE"
         docker compose --env-file "$COMPOSE_ENV_FILE" -f "$INFRA_COMPOSE" exec -T nginx nginx -t \
@@ -424,7 +561,7 @@ for i in $(seq 1 "$HEALTH_RETRIES"); do
     # Accept any 2xx or 3xx (login redirect is expected for protected pages)
     if [[ "$HTTP_CODE" =~ ^[23][0-9][0-9]$ ]]; then
         SMOKE_OK=true
-        info "Smoke check passed (HTTP ${HTTP_CODE}) after ~$(( i * 10 ))s."
+        info "Smoke check passed (HTTP ${HTTP_CODE}) after ~$(( i * HEALTH_INTERVAL ))s."
         break
     fi
     if [[ "$HTTP_CODE" == "000" ]]; then
@@ -437,6 +574,7 @@ done
 
 if ! $SMOKE_OK; then
     warn "Smoke check against new slot FAILED - rolling back upstream pointer."
+    restore_prior_worker_images
     if $INITIAL_DEPLOY; then
         die "Deploy aborted - first-deployment smoke failed; target remains available for manual diagnosis."
     fi

@@ -10,7 +10,7 @@ set -Eeuo pipefail
 
 TMP=".env.$$.tmp"
 COMPOSE_TMP=".compose.env.$$.tmp"
-trap 'rm -f "$TMP" "$COMPOSE_TMP"' EXIT
+trap 'rm -f "$TMP" "$COMPOSE_TMP"; rm -f "${key_file:-}"' EXIT
 
 die() { echo "[FATAL] $*" >&2; exit 1; }
 info() { echo "[INFO] $*"; }
@@ -85,9 +85,10 @@ read_secret_value() {
 
 write_compose_env() {
     # Compose parses its interpolation env file before it processes service
-    # env_file entries.  Keep this file limited to non-secret settings so a
-    # literal '$' in .env cannot be mistaken for a Compose variable.  The
-    # services still receive the complete .env through their raw env_file.
+    # env_file entries. Keep this file limited to the settings Compose must
+    # interpolate; POSTGRES_PASSWORD is included because PostgreSQL cannot
+    # receive the full .env (it would expose every application secret to a
+    # database container) and it is stored mode 600 beside .env.
     : > "$COMPOSE_TMP"
     local key default value
     while IFS='|' read -r key default; do
@@ -96,6 +97,7 @@ write_compose_env() {
     done <<'SETTINGS'
 POSTGRES_DB|lms_database
 POSTGRES_USER|lms_user
+POSTGRES_PASSWORD|
 POSTGRES_HOST|postgres
 POSTGRES_PORT|5432
 DJANGO_DEBUG|False
@@ -140,6 +142,21 @@ SETTINGS
     mv "$COMPOSE_TMP" .compose.env
 }
 
+write_service_envs() {
+    # The full .env stays with the web slots. Each worker gets the same keys
+    # minus the integration secrets it never uses. A newly added key is
+    # included everywhere by default, so an unclassified setting can never
+    # silently disappear from a worker.
+    local worker_deny='^(WEB_PUSH_ENABLED|WEB_PUSH_VAPID_PUBLIC_KEY|WEB_PUSH_VAPID_PRIVATE_KEY|WEB_PUSH_VAPID_SUBJECT|EXPO_PUSH_ACCESS_TOKEN|CLOUDFLARE_API_TOKEN|AUTOMATION_API_KEY|DJANGO_EMAIL_HOST_USER|DJANGO_EMAIL_HOST_PASSWORD)='
+    local beat_deny='^(WEB_PUSH_ENABLED|WEB_PUSH_VAPID_PUBLIC_KEY|WEB_PUSH_VAPID_PRIVATE_KEY|WEB_PUSH_VAPID_SUBJECT|EXPO_PUSH_ACCESS_TOKEN|CLOUDFLARE_API_TOKEN|AUTOMATION_API_KEY|DJANGO_EMAIL_HOST_USER|DJANGO_EMAIL_HOST_PASSWORD|R2_ENDPOINT_URL|R2_ACCESS_KEY_ID|R2_SECRET_ACCESS_KEY)='
+    local celery_deny='^AUTOMATION_API_KEY='
+    grep -v -E "$worker_deny" .env > .env.media
+    grep -v -E "$worker_deny" .env > .env.admin
+    grep -v -E "$beat_deny" .env > .env.beat
+    grep -v -E "$celery_deny" .env > .env.celery
+    chmod 600 .env.media .env.admin .env.beat .env.celery
+}
+
 gen_secret() {
     if command -v openssl >/dev/null 2>&1; then openssl rand -hex 32
     else dd if=/dev/urandom bs=48 count=1 2>/dev/null | base64 | tr -d '\n='
@@ -168,7 +185,7 @@ generate_vapid_pair() {
     # Print PUBLIC=base64url and PRIVATE=base64url without logging the private
     # value. OpenSSL generates the EC key; the small stdlib parser only encodes
     # the P-256 scalar and uncompressed public point as VAPID expects.
-    local key_file python_bin
+    local python_bin
     command -v openssl >/dev/null 2>&1 || die "openssl is required to generate VAPID keys"
     if command -v python3 >/dev/null 2>&1; then
         python_bin=python3
@@ -206,6 +223,7 @@ print("PUBLIC=" + encode(public_hex))
 print("PRIVATE=" + encode(private_hex))
 PY
     rm -f "$key_file"
+    key_file=""
 }
 
 
@@ -237,9 +255,10 @@ domain="${raw#https://}"; domain="${domain#http://}"; domain="${domain%%/*}"
 write_value DJANGO_ALLOWED_HOSTS "$domain,.$domain"
 write_value DJANGO_CSRF_TRUSTED_ORIGINS "https://$domain,https://*.$domain"
 write_value DJANGO_TRUSTED_PROXY_IPS "${LMS_NETWORK_SUBNET:-172.31.240.0/24}"
+write_value DJANGO_TRUST_X_FORWARDED_PROTO True
 write_value DJANGO_SITE_DOMAIN "https://$domain"
 write_value MONITORING_DOMAIN "monitor.$domain"
-write_value DEPLOY_HEALTHCHECK_URL "https://${domain}/"
+write_value DEPLOY_HEALTHCHECK_URL "https://${domain}/healthz/"
 echo ""
 
 # -- 1b. PWA, Web Push and WebAuthn ------------------------------------
@@ -307,6 +326,24 @@ else
 fi
 echo ""
 
+
+# -- 1c. Email ---------------------------------------------------------
+# Password reset and application emails must leave the server. The console
+# backend is refused by settings when DEBUG is false, so a fresh production
+# .env configures SMTP here.
+echo "Email delivery"
+echo ""
+write_value DJANGO_EMAIL_BACKEND django.core.mail.backends.smtp.EmailBackend
+write_value DJANGO_EMAIL_HOST "$(read_value DJANGO_EMAIL_HOST "SMTP host" "smtp.gmail.com")"
+write_value DJANGO_EMAIL_PORT "$(normalize_positive_int "$(read_value DJANGO_EMAIL_PORT "SMTP port" "587")")"
+write_value DJANGO_EMAIL_USE_TLS "$(normalize_bool "$(read_value DJANGO_EMAIL_USE_TLS "SMTP STARTTLS? (true/false)" "true")")"
+write_value DJANGO_EMAIL_HOST_USER "$(read_value DJANGO_EMAIL_HOST_USER "SMTP username" "")"
+write_value DJANGO_EMAIL_HOST_PASSWORD "$(read_secret_value DJANGO_EMAIL_HOST_PASSWORD "SMTP password")"
+write_value DJANGO_DEFAULT_FROM_EMAIL "$(read_value DJANGO_DEFAULT_FROM_EMAIL "From address" "noreply@$domain")"
+if [[ -z "$(value_from_tmp DJANGO_EMAIL_HOST_USER "")" || -z "$(value_from_tmp DJANGO_EMAIL_HOST_PASSWORD "")" ]]; then
+    warn "SMTP username or password is blank: reset and application emails will fail until it is configured."
+fi
+echo ""
 
 # -- 2. PostgreSQL ------------------------------------------------------
 write_value POSTGRES_DB "$(read_value POSTGRES_DB "Database name" lms_database)"
@@ -424,15 +461,16 @@ write_value NGINX_HTTPS_PORT 443
 write_value GUNICORN_TIMEOUT 60
 write_value WEB_CONCURRENCY 3
 write_value WEB_THREADS 4
-write_value DJANGO_DATA_UPLOAD_MAX_MEMORY_SIZE 2147483648
+write_value DJANGO_DATA_UPLOAD_MAX_MEMORY_SIZE 4194304
 write_value DJANGO_FILE_UPLOAD_MAX_MEMORY_SIZE 10485760
 
 # -- Atomic write -------------------------------------------------------
 chmod 600 "$TMP"
 write_compose_env
 mv "$TMP" .env
+write_service_envs
 
-info ".env and .compose.env written with mode 600"
+info ".env, .compose.env and the four worker env files written with mode 600"
 echo ""
 echo "  Next steps:"
 echo "    1. Provision TLS certificates at: $tls_dir"

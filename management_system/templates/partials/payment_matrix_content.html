@@ -24,7 +24,7 @@ No payments export route exists.
     {% include "partials/components/aw_page_head_main.html" with page_eyebrow=page_eyebrow page_title=page_title page_description=page_description %}
     <div class="aw-page-actions">
       <span id="payments-loading" class="htmx-indicator" aria-hidden="true"><svg class="aw-ico aw-spin"><use href="#i-refresh"></use></svg></span>
-      {% if caps.manage_applications %}
+      {% if caps.manage_releases %}
       <a href="{% url 'signup-settings' %}" class="aw-btn aw-btn--ghost aw-btn--sm">
         <svg class="aw-ico" aria-hidden="true"><use href="#i-settings"></use></svg>
         <span>{% translate "Signup Settings" %}</span>

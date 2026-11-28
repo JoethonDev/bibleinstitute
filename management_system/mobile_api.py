@@ -60,6 +60,7 @@ from .mobile_downloads import (
 from .models import (
     PublicationStatus,
     Quiz,
+    QuizSettings,
     LectureProgress,
     MobilePushDevice,
     AcademicYearLevel,
@@ -486,6 +487,20 @@ def profile(request):
     payload = _json_body(request)
     if payload is None:
         return _error(request, "invalid_request", _("Invalid request format."), 400)
+    new_password = payload.get("password")
+    if new_password:
+        current_password = payload.get("current_password")
+        if (
+            not isinstance(current_password, str)
+            or not current_password
+            or not request.user.check_password(current_password)
+        ):
+            return _error(
+                request,
+                "current_password_required",
+                _("Enter your current password to set a new password."),
+                400,
+            )
     with transaction.atomic():
         user = User.objects.select_for_update().get(pk=request.user.pk)
         form = SignupDetailsForm(payload, instance=user)
@@ -612,6 +627,8 @@ def quiz_status(request, offering_id):
 @require_mobile_session
 @require_POST
 def quiz_submit(request, offering_id, quiz_id):
+    if len(request.body) > 1100000:
+        return _error(request, "invalid_request", _localized(request, "Invalid quiz answers."), 400)
     payload = _json_body(request)
     if payload is None or not isinstance(payload.get("answers"), (list, dict)):
         return _error(request, "invalid_request", _("Invalid quiz submission."), 400)
@@ -648,7 +665,12 @@ def quiz_submit(request, offering_id, quiz_id):
         normalized_answers[str(question_id)] = answer if isinstance(answer, str) else str(answer)
 
     try:
-        grade = submit_answers(quiz.pk, request.user, normalized_answers)
+        grade = submit_answers(
+            quiz.pk,
+            request.user,
+            normalized_answers,
+            require_complete=QuizSettings.load().require_all_answers,
+        )
     except PermissionDenied:
         return _error(request, "submission_closed", _("The quiz is closed or already submitted."), 400)
     except ValidationError as exc:

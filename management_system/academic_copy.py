@@ -15,14 +15,14 @@ from .models import (
     Quiz,
     User,
 )
-from .utils.decorators import can_manage_academic_setup, can_manage_content
+from .utils.decorators import can_manage_academic_setup, can_manage_content, is_admin
 
 from .admin_operations import AdminOperationError, assert_admin_operation_progress, require_admin_operation_actor
 
 
 
 def _require_admin(actor: User) -> None:
-    if not getattr(actor, "is_authenticated", False) or not can_manage_academic_setup(actor):
+    if not is_admin(actor):
         raise PermissionDenied(_("Only administrators can copy academic offerings."))
 
 
@@ -122,7 +122,7 @@ def _copy_offering_children(
                     grade=question.grade,
                     auto_grade=question.auto_grade,
                 )
-                for question in quiz.questions.all()
+                for question in quiz.questions.filter(removed_at__isnull=True)
             ]
             if questions:
                 Question.objects.bulk_create(questions, batch_size=500)

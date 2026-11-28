@@ -87,7 +87,12 @@ STATIC_ASSET_VERSION = _static_asset_version()
 # Nginx terminates TLS and forwards the original protocol. Secure cookie
 # defaults turn on automatically for production while remaining convenient for
 # local HTTP development.
-SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+SECURE_PROXY_SSL_HEADER = (
+    ("HTTP_X_FORWARDED_PROTO", "https")
+    if os.getenv("DJANGO_TRUST_X_FORWARDED_PROTO", "False").strip().lower()
+    in ("true", "1", "yes")
+    else None
+)
 SESSION_COOKIE_SECURE = os.getenv(
     "DJANGO_SESSION_COOKIE_SECURE", "False" if DEBUG else "True"
 ).lower() in ("true", "1", "yes")
@@ -124,6 +129,10 @@ for configured_host in _env_csv('DJANGO_ALLOWED_HOSTS', '*'):
         if _is_plain_domain(configured_host):
             ALLOWED_HOSTS.append(f'.{configured_host}')
 ALLOWED_HOSTS = list(dict.fromkeys(ALLOWED_HOSTS))
+if not DEBUG and (not ALLOWED_HOSTS or "*" in ALLOWED_HOSTS):
+    raise ImproperlyConfigured(
+        "DJANGO_ALLOWED_HOSTS must list concrete hosts when DEBUG is false."
+    )
 
 CSRF_TRUSTED_ORIGINS = []
 for configured_origin in _env_csv('DJANGO_CSRF_TRUSTED_ORIGINS'):
@@ -160,7 +169,7 @@ CSRF_TRUSTED_ORIGINS = list(dict.fromkeys(CSRF_TRUSTED_ORIGINS))
 # The built-in MobileApiCorsMiddleware consumes these settings; no CORS
 # dependency is needed for bearer-authenticated API requests.
 CORS_ALLOWED_ORIGINS = _env_csv('DJANGO_CORS_ALLOWED_ORIGINS')
-CORS_ALLOW_ALL_ORIGINS = DEBUG and _env_bool('DJANGO_CORS_ALLOW_ALL_ORIGINS')
+CORS_ALLOW_ALL_ORIGINS = _env_bool('DJANGO_CORS_ALLOW_ALL_ORIGINS')
 
 # Ingress identity: only these explicit peer networks may supply X-Client-IP.
 # Nginx is the internal hop and rewrites the header from the validated
@@ -296,7 +305,7 @@ CELERY_WORKER_HIJACK_ROOT_LOGGER = False
 REDIS_CACHE_URL = os.getenv("REDIS_CACHE_URL", "redis://redis:6379/1")
 CACHES = {
     "default": {
-        "BACKEND": "django.core.cache.backends.redis.RedisCache",
+        "BACKEND": "management_system.cache.SafeRedisCache",
         "LOCATION": REDIS_CACHE_URL,
         "TIMEOUT": None,
     },
@@ -328,7 +337,9 @@ CELERY_TASK_ROUTES = {
     "management_system.admin_operation_tasks.run_admin_operation": {"queue": "admin"},
     # Recovery is a lightweight coordinator and must remain runnable when the
     # dedicated admin worker is busy with a population-sized operation.
-    "management_system.admin_operation_tasks.recover_admin_operations": {"queue": "default"},
+    # The general worker consumes Celery's default "celery" queue; "default" has
+    # no consumer, which would strand every recovery delivery.
+    "management_system.admin_operation_tasks.recover_admin_operations": {"queue": "celery"},
     "management_system.attendance_tasks.cleanup_viewing_sessions": {"queue": "admin"},
     "management_system.direct_upload_tasks.expire_abandoned_uploads": {"queue": "admin"},
 }
@@ -362,10 +373,25 @@ CELERY_BEAT_SCHEDULE = {
     },
     "recover-quiz-operations": {"task": "management_system.tasks.recover_quiz_operations", "schedule": 60.0},
     "reconcile-closed-quiz-snapshots": {"task": "management_system.tasks.reconcile_closed_quiz_snapshots", "schedule": 60.0},
+    "schedule-exam-reminders": {"task": "management_system.tasks.schedule_exam_reminders", "schedule": 300.0},
     "recover-pending-media-jobs": {
         "task": "management_system.media_tasks.recover_pending_media_jobs",
         "schedule": 60.0,
         "kwargs": {"limit": 100},
+    },
+    "recover-stale-gallery-jobs": {
+        "task": "management_system.gallery_tasks.recover_stale_gallery_jobs",
+        "schedule": 300.0,
+        "kwargs": {"limit": 50},
+    },
+    "recover-pending-telegram-updates": {
+        "task": "management_system.telegram_tasks.recover_pending_telegram_updates",
+        "schedule": 60.0,
+        "kwargs": {"limit": 50},
+    },
+    "purge-telegram-webhook-updates": {
+        "task": "management_system.telegram_tasks.purge_telegram_webhook_updates",
+        "schedule": crontab(hour=3, minute=30),
     },
     "dispatch-due-mobile-push": {
         "task": "management_system.mobile_push_tasks.dispatch_due_mobile_push",
@@ -465,7 +491,6 @@ WEB_PUSH_VAPID_PRIVATE_KEY = os.getenv("WEB_PUSH_VAPID_PRIVATE_KEY", "").strip()
 WEB_PUSH_VAPID_SUBJECT = os.getenv("WEB_PUSH_VAPID_SUBJECT", "").strip()
 WEB_PUSH_TIMEOUT_SECONDS = float(os.getenv("WEB_PUSH_TIMEOUT_SECONDS", "15"))
 WEB_PUSH_BATCH_SIZE = max(1, min(int(os.getenv("WEB_PUSH_BATCH_SIZE", "100")), 500))
-WEB_PUSH_MAX_ATTEMPTS = 3
 WEB_PUSH_DELIVERY_LEASE_SECONDS = 300
 
 
@@ -601,6 +626,23 @@ FFPROBE_BINARY = os.getenv("FFPROBE_BINARY", "ffprobe")
 MEDIA_MAX_SOURCE_SIZE = int(os.getenv("MEDIA_MAX_SOURCE_SIZE", str(2 * 1024 ** 3)))
 MEDIA_MAX_DURATION_SECONDS = int(os.getenv("MEDIA_MAX_DURATION_SECONDS", str(3 * 60 * 60)))
 MEDIA_JOB_TIMEOUT_SECONDS = int(os.getenv("MEDIA_JOB_TIMEOUT_SECONDS", str(2 * 60 * 60)))
+# One wall-clock budget covers every adaptive encode, audio stage and retry
+# attempt of a media job.
+MEDIA_JOB_BUDGET_SECONDS = int(os.getenv("MEDIA_JOB_BUDGET_SECONDS", str(4 * 60 * 60)))
+# Derive the worker limits from the budget so raising it cannot be cut short
+# by a stale hardcoded Celery limit.
+CELERY_TASK_ANNOTATIONS = {
+    "management_system.media_tasks.process_media_job": {
+        "soft_time_limit": MEDIA_JOB_BUDGET_SECONDS + 1800,
+        "time_limit": MEDIA_JOB_BUDGET_SECONDS + 2100,
+    },
+}
+# The Redis transport restores an unacknowledged message after its visibility
+# timeout. That must outlive the longest media job, otherwise a running
+# encode is delivered a second time.
+CELERY_BROKER_TRANSPORT_OPTIONS = {
+    "visibility_timeout": MEDIA_JOB_TIMEOUT_SECONDS + 1800,
+}
 # Signed playback capability lifetime. The viewing session token and the
 # per-segment manifest tokens are both minted for this window; the client still
 # renews proactively at 80% of the segment-token lifetime so an expired token
@@ -614,7 +656,6 @@ CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
 MEDIA_SEGMENT_SECONDS = int(os.getenv("MEDIA_SEGMENT_SECONDS", "6"))
 MEDIA_SOURCE_RETENTION_HOURS = int(os.getenv("MEDIA_SOURCE_RETENTION_HOURS", "24"))
 MEDIA_FAILED_SOURCE_RETENTION_HOURS = int(os.getenv("MEDIA_FAILED_SOURCE_RETENTION_HOURS", "72"))
-MEDIA_SUCCESSFUL_JOB_RETENTION_DAYS = int(os.getenv("MEDIA_SUCCESSFUL_JOB_RETENTION_DAYS", "90"))
 # Number of media jobs the dedicated worker processes at once (prefetch stays 1).
 # Two jobs on a two-CPU worker keep both cores busy while one job uploads or
 # waits on storage; each job is memory-bounded, so this stays small.
@@ -657,8 +698,10 @@ MEDIA_MAX_SEGMENT_BYTES = int(os.getenv("MEDIA_MAX_SEGMENT_BYTES", str(512 * 100
 # plus quiz fields); just beyond the supported contract Django returns 400.
 DATA_UPLOAD_MAX_NUMBER_FIELDS = 5000
 
+# Non-file request bodies are small; file bodies are spooled by
+# FILE_UPLOAD_MAX_MEMORY_SIZE. A multi-gigabyte ceiling only enables memory DoS.
 DATA_UPLOAD_MAX_MEMORY_SIZE = int(
-    os.getenv("DJANGO_DATA_UPLOAD_MAX_MEMORY_SIZE", str(2 * 1024 ** 3))
+    os.getenv("DJANGO_DATA_UPLOAD_MAX_MEMORY_SIZE", str(4 * 1024 * 1024))
 )
 FILE_UPLOAD_MAX_MEMORY_SIZE = int(
     os.getenv("DJANGO_FILE_UPLOAD_MAX_MEMORY_SIZE", str(10 * 1024 ** 2))
@@ -731,7 +774,7 @@ CLOUDFLARE_ACCOUNT_ID = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
 # (ResponseCacheControl `public, max-age, immutable`) that are reused until
 # shortly before expiry so Cloudflare and browsers can cache them. The album
 # listing itself stays authenticated + graduation-checked.
-GALLERY_URL_EXPIRES_SECONDS = int(os.getenv("GALLERY_URL_EXPIRES_SECONDS", "21600"))
+GALLERY_URL_EXPIRES_SECONDS = int(os.getenv("GALLERY_URL_EXPIRES_SECONDS", "3600"))
 GALLERY_R2_PUBLIC_CACHE_MAX_AGE = int(os.getenv("GALLERY_R2_PUBLIC_CACHE_MAX_AGE", "31536000"))
 
 # Change Auth Model
@@ -758,15 +801,30 @@ SESSION_COOKIE_AGE = 60 * 60 * 24 * 7 # Seconds Minutes Hours Days
 # Make tempalte always use absolute urls
 FORCE_SCRIPT_NAME = '/'
 
-# Email - set EMAIL_HOST_USER and EMAIL_HOST_PASSWORD for Gmail SMTP
-EMAIL_BACKEND = os.getenv('DJANGO_EMAIL_BACKEND', 'django.core.mail.backends.console.EmailBackend')
+# Email. A production deployment must not write reset links and
+# notifications to the container log, so the console backend is only the
+# DEBUG default; selecting it explicitly with DEBUG=false is refused below.
+EMAIL_BACKEND = os.getenv('DJANGO_EMAIL_BACKEND', '').strip()
+if not EMAIL_BACKEND:
+    EMAIL_BACKEND = (
+        'django.core.mail.backends.console.EmailBackend'
+        if DEBUG
+        else 'django.core.mail.backends.smtp.EmailBackend'
+    )
+if not DEBUG and EMAIL_BACKEND.endswith('console.EmailBackend'):
+    raise ImproperlyConfigured(
+        'The console email backend cannot be used when DEBUG is false; '
+        'configure SMTP or another delivery backend.'
+    )
 EMAIL_HOST = os.getenv('DJANGO_EMAIL_HOST', 'smtp.gmail.com')
 EMAIL_PORT = int(os.getenv('DJANGO_EMAIL_PORT', '587'))
 EMAIL_USE_TLS = os.getenv('DJANGO_EMAIL_USE_TLS', 'True').lower() in ('true', '1', 'yes')
 EMAIL_TIMEOUT = int(os.getenv('DJANGO_EMAIL_TIMEOUT', '20'))
 EMAIL_HOST_USER = os.getenv('DJANGO_EMAIL_HOST_USER', '')
 EMAIL_HOST_PASSWORD = os.getenv('DJANGO_EMAIL_HOST_PASSWORD', '')
-DEFAULT_FROM_EMAIL = os.getenv('DJANGO_DEFAULT_FROM_EMAIL', 'noreply@bibleinstitute.edu')
+DEFAULT_FROM_EMAIL = os.getenv('DJANGO_DEFAULT_FROM_EMAIL', '').strip() or (
+    'noreply@%s' % (urlsplit(DJANGO_SITE_DOMAIN).hostname or 'bibleinstitute-eg.org')
+)
 LOGIN_URL_REVERSE = 'user_login'
 LOGIN_URL = reverse_lazy('user_login')
 LOGIN_REDIRECT_URL = 'home'

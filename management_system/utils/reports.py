@@ -42,7 +42,7 @@ class ReportBatch:
     facts: ReportFacts
 
 
-def report_enrollments(academic_year_level, student_search=None, study_mode=None, course_offering_id=None):
+def report_enrollments(academic_year_level, student_search=None, study_mode=None):
     """Return one SQL-backed normal-enrollment row per student in a scope."""
     # Totals are computed by the canonical row builder from the bounded grade
     # detail query; annotating them here duplicated that work and made the
@@ -68,34 +68,6 @@ def report_enrollments(academic_year_level, student_search=None, study_mode=None
     return enrollments.order_by("student__last_name", "student__first_name", "student__username")
 
 
-def get_grade_summary(student, academic_year_level, course_offering_id=None):
-    """Build a grade summary from one bounded grade query."""
-    grades = Grade.objects.filter(
-        user=student,
-        **({"quiz__course_offering__academic_year_level": academic_year_level}),
-    ).filter(
-        **({"quiz__course_offering_id": course_offering_id} if course_offering_id else {})
-    ).select_related("quiz__course_offering__course")
-    earned = 0
-    available = 0
-    details = []
-    for grade in grades:
-        earned += grade.total_grade
-        available += grade.quiz.total_grade
-        details.append({
-            "quiz_name": grade.quiz.name,
-            "course_name": grade.quiz.course_offering.course.name,
-            "grade": grade.total_grade,
-            "total": grade.quiz.total_grade,
-        })
-    return {
-        "earned": earned,
-        "available": available,
-        "percent": round(earned / available * 100, 1) if available else 0,
-        "details": details,
-    }
-
-
 def load_report_facts(academic_year_level, course_offering_id=None) -> ReportFacts:
     """Load scope facts once for the paginated report or bounded export."""
 
@@ -109,12 +81,14 @@ def load_report_facts(academic_year_level, course_offering_id=None) -> ReportFac
     if course_offering_id:
         offerings = offerings.filter(pk=course_offering_id)
     year = academic_year_level.academic_year
+    year_end = timezone.make_aware(datetime.combine(year.ends_on, time.max))
     return ReportFacts(
         policy=AttendancePolicy.load(),
         expected_count=lesson_counts.count(),
         offering_ids=tuple(offerings.values_list("pk", flat=True)),
         window_start=timezone.make_aware(datetime.combine(year.starts_on, time.min)),
-        window_end=timezone.now(),
+        # An archived year's window must not grow with later content.
+        window_end=min(timezone.now(), year_end),
     )
 
 
@@ -254,7 +228,7 @@ def iter_report_batches(
     when the population is non-empty.
     """
     search = str(student_id) if student_id else None
-    queryset = report_enrollments(academic_year_level, search, study_mode, course_offering_id)
+    queryset = report_enrollments(academic_year_level, search, study_mode)
     page = []
     for enrollment in queryset.iterator(chunk_size=REPORT_BATCH_SIZE):
         page.append(enrollment)

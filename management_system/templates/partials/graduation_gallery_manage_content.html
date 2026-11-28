@@ -15,10 +15,12 @@ unchanged.
     <div class="aw-page-head">
         {% include "partials/components/aw_page_head_main.html" with page_eyebrow=page_eyebrow page_title=page_title page_description=page_description %}
         <div class="aw-page-actions">
+            {% if caps.manage_media %}
             <a class="aw-btn" href="{% url 'r2-management-dashboard' %}">
                 <svg class="aw-ico" aria-hidden="true"><use href="#i-server"></use></svg>
                 <span>{% translate "R2 Storage Management" %}</span>
             </a>
+            {% endif %}
             {% if scope %}
             <a class="aw-btn aw-btn--primary" href="#gallery-upload">
                 <svg class="aw-ico" aria-hidden="true"><use href="#i-upload"></use></svg>
@@ -182,10 +184,10 @@ unchanged.
                 <div class="aw-table-wrap">
                     <table class="aw-table">
                         <caption class="visually-hidden">{% translate "Gallery background jobs" %}</caption>
-                        <thead><tr><th scope="col">{% translate "File" %}</th><th scope="col">{% translate "Status" %}</th><th scope="col">{% translate "Processed" %}</th><th scope="col">{% translate "Failed" %}</th><th scope="col">{% translate "Error" %}</th></tr></thead>
+                        <thead><tr><th scope="col">{% translate "File" %}</th><th scope="col">{% translate "Status" %}</th><th scope="col">{% translate "Processed" %}</th><th scope="col">{% translate "Failed" %}</th><th scope="col">{% translate "Error" %}</th><th scope="col">{% translate "Actions" %}</th></tr></thead>
                         <tbody>
                         {% for job in jobs_page_obj.object_list %}
-                        <tr><td class="aw-cell-strong">{{ job.original_filename }}</td><td>{% include "partials/components/aw_status_pill.html" with label=job.get_status_display status=job.status %}</td><td class="aw-num">{{ job.processed_files }}/{{ job.total_files }}</td><td class="aw-num">{{ job.failed_files }}</td><td>{{ job.last_error|truncatechars:120 }}</td></tr>
+                        <tr><td class="aw-cell-strong">{{ job.original_filename }}</td><td>{% include "partials/components/aw_status_pill.html" with label=job.get_status_display status=job.status %}</td><td class="aw-num">{{ job.processed_files }}/{{ job.total_files }}</td><td class="aw-num">{{ job.failed_files }}</td><td>{{ job.last_error|truncatechars:120 }}</td><td>{% if job.status == "failed" %}<form method="post" action="{% url 'gallery-job-retry' job.public_id %}" class="aw-inline-form">{% csrf_token %}<button type="submit" class="aw-btn aw-btn--outline aw-btn--sm">{% translate "Retry" %}</button></form>{% endif %}</td></tr>
                         {% endfor %}
                         </tbody>
                     </table>

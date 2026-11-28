@@ -12,7 +12,7 @@ from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Max, Q
 from django.db.models.functions import Lower
 from django.utils.timezone import now
@@ -413,6 +413,11 @@ def _validate_row(row: dict[str, str], index: int, lookups: IntakeLookups | None
     if not source_name:
         raise ValidationError(_("Row %(row)d has no source student name.") % {"row": index})
     source_scope = lookups.source_scope(row, index)
+    if source_scope.academic_year.is_active:
+        raise ValidationError(
+            _("Row %(row)d cannot use the active academic year as a previous-studies source.")
+            % {"row": index}
+        )
     outcome = _text(row.get("historical_outcome"))
     if outcome not in HistoricalAcademicSummary.Outcome.values:
         raise ValidationError(_("Row %(row)d has an invalid historical outcome.") % {"row": index})
@@ -568,7 +573,7 @@ def execute_historical_intake(job, token) -> dict:
                         cursor={"index": index + 1},
                         result={"row_errors": errors, "rows": processed_rows},
                     )
-            except (ValidationError, User.DoesNotExist, PermissionDenied) as exc:
+            except (ValidationError, User.DoesNotExist, Enrollment.DoesNotExist, PermissionDenied, IntegrityError) as exc:
                 failed += 1
                 message = "; ".join(exc.messages) if isinstance(exc, ValidationError) else str(exc)
                 if len(errors) < MAX_ROW_ERRORS:
@@ -659,13 +664,26 @@ def intake_historical_row(
             raise ValidationError(_("The selected LMS account is not a student account."))
     else:
         student = _create_or_get_user(plan, lookups)
-    source_scope = AcademicYearLevel.objects.select_for_update().get(pk=plan["source_scope"].pk)
+    source_scope = AcademicYearLevel.objects.select_for_update().select_related("academic_year").get(pk=plan["source_scope"].pk)
+    if source_scope.academic_year.is_active:
+        raise ValidationError(_("A previous-studies record cannot use the active academic year as its source."))
     summary = HistoricalAcademicSummary.objects.select_for_update().filter(source_key=source_key).first()
     if summary is None:
         summary = HistoricalAcademicSummary.objects.select_for_update().filter(
             student=student,
             academic_year_level=source_scope,
         ).first()
+        if summary is not None:
+            same_file = (
+                summary.source_key.startswith("upload:")
+                and source_key.startswith("upload:")
+                and summary.source_key.rsplit(":", 1)[0]
+                == source_key.rsplit(":", 1)[0]
+            )
+            if same_file:
+                raise ValidationError(
+                    _("This student and source scope appear more than once in the same intake file.")
+                )
     if summary is None:
         summary = HistoricalAcademicSummary.objects.create(
             source_key=source_key,
@@ -700,6 +718,8 @@ def intake_historical_row(
         raise ValidationError(_("The historical source enrollment is not a normal enrollment."))
     if enrollment.status == Enrollment.Status.WITHDRAWN:
         raise ValidationError(_("The historical source enrollment is withdrawn."))
+    if enrollment.status == Enrollment.Status.ACTIVE:
+        raise ValidationError(_("A historical record cannot complete an active enrollment."))
     if enrollment.status != Enrollment.Status.COMPLETED:
         enrollment.status = Enrollment.Status.COMPLETED
         enrollment.enrolled_by = enrollment.enrolled_by or actor
@@ -727,7 +747,7 @@ def assign_exceptional_courses(*, student_id: int, offering_ids: Iterable[int], 
     ids = list(dict.fromkeys(int(value) for value in offering_ids))
     if not ids or len(ids) > 100:
         raise ValidationError(_("Select between one and 100 exceptional course offerings."))
-    offerings = list(CourseOffering.objects.select_for_update().select_related("academic_year_level").filter(
+    offerings = list(CourseOffering.objects.select_for_update(of=("self",)).select_related("academic_year_level").filter(
         pk__in=ids,
         academic_year_level__academic_year_id=active_years[0],
         status="published",

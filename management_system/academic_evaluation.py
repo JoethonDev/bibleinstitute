@@ -38,6 +38,7 @@ from .models import (
     Quiz,
 )
 from .utils.attendance import attendance_scores_for_students
+from .utils.decorators import is_admin
 from .utils.timezones import application_timezone
 
 logger = logging.getLogger(__name__)
@@ -80,6 +81,7 @@ def _selected_quiz_query(rules, offering, starts_on, ends_on):
 
 def _possible_points(rule, offering, starts_on, ends_on) -> int:
     value = Question.objects.filter(
+        removed_at__isnull=True,
         quiz__in=Quiz.objects.filter(_quiz_scope(rule, offering, starts_on, ends_on))
     ).aggregate(total=Sum("grade"))["total"]
     return int(value or 0)
@@ -88,7 +90,12 @@ def _possible_points(rule, offering, starts_on, ends_on) -> int:
 def _quiz_mismatch_errors(rules, offering, starts_on, ends_on) -> tuple[str, ...]:
     mismatches = Quiz.objects.filter(
         _selected_quiz_query(rules, offering, starts_on, ends_on)
-    ).annotate(question_total=Coalesce(Sum("questions__grade"), Value(0))).exclude(
+    ).annotate(
+        question_total=Coalesce(
+            Sum("questions__grade", filter=Q(questions__removed_at__isnull=True)),
+            Value(0),
+        )
+    ).exclude(
         total_grade=F("question_total")
     ).values_list("name", "total_grade", "question_total")
     return tuple(
@@ -149,6 +156,7 @@ def evaluation_enrollments(plan: EvaluationPlan):
     unresolved = Submission.objects.filter(
         user=OuterRef("student_id"),
         question__quiz__in=Quiz.objects.filter(selected_quizzes),
+        question__removed_at__isnull=True,
         is_graded=False,
     ).values("user").annotate(
         count=Count("question_id", distinct=True),
@@ -173,11 +181,13 @@ def evaluation_enrollments(plan: EvaluationPlan):
             earned = Submission.objects.filter(
                 user=OuterRef("student_id"),
                 question__quiz__in=rule_quizzes,
+                question__removed_at__isnull=True,
                 is_graded=True,
             ).values("user").annotate(total=Sum("grade")).values("total")[:1]
             unresolved_rule = Submission.objects.filter(
                 user=OuterRef("student_id"),
                 question__quiz__in=rule_quizzes,
+                question__removed_at__isnull=True,
                 is_graded=False,
             ).values("user").annotate(points=Sum("question__grade")).values("points")[:1]
             annotations[f"{prefix}_earned"] = Coalesce(
@@ -229,6 +239,7 @@ def evaluate_enrollment_page(enrollments, plan: EvaluationPlan) -> list[dict]:
 def evaluate_enrollment(enrollment, plan: EvaluationPlan, attendance_score: Decimal | None = None) -> dict:
     """Calculate one already-annotated course row; callers pass bounded pages."""
     metrics = []
+    metric_errors = []
     online = enrollment.student.study_mode == "online"
     for rule in plan.rules:
         prefix = f"evaluation_rule_{rule.pk}"
@@ -243,19 +254,27 @@ def evaluate_enrollment(enrollment, plan: EvaluationPlan, attendance_score: Deci
             )
             earned = getattr(enrollment, f"{prefix}_earned", 0)
         denominator = max(int(denominator), 0)
+        if denominator == 0 and rule.metric != PromotionRule.Metric.ATTENDANCE:
+            # Zero graded points is missing evidence, never an earned 0 percent.
+            # Use one neutral message for both "no questions" and "all points
+            # still awaiting manual grading" so the saved error is not a lie.
+            no_evidence = _("No graded questions were available for this quiz rule.")
+            if no_evidence not in metric_errors:
+                metric_errors.append(no_evidence)
         percent = (Decimal(earned) * Decimal("100") / Decimal(denominator)) if denominator else Decimal("0")
+        display_percent = percent.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         metrics.append({
             "rule_id": rule.pk,
             "metric": rule.metric,
             "quiz_type_id": rule.quiz_type_id,
-            "percent": percent.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
+            "percent": display_percent,
             "minimum_percent": rule.minimum_percent,
-            "passed": percent >= rule.minimum_percent,
+            "passed": display_percent >= rule.minimum_percent,
             "denominator": denominator,
             "earned": _json_number(earned),
         })
 
-    errors = list(plan.grading_errors)
+    errors = list(plan.grading_errors) + metric_errors
     unresolved_count = int(getattr(enrollment, "unresolved_question_count", 0))
     unresolved_points = int(getattr(enrollment, "unresolved_question_points", 0))
     if unresolved_count:
@@ -263,7 +282,11 @@ def evaluate_enrollment(enrollment, plan: EvaluationPlan, attendance_score: Deci
             "count": unresolved_count,
             "points": unresolved_points,
         })
-    if plan.published_lesson_count == 0:
+    if (
+        plan.published_lesson_count == 0
+        and not online
+        and any(rule.metric == PromotionRule.Metric.ATTENDANCE for rule in plan.rules)
+    ):
         errors.append(_("This course has no published lectures."))
 
     applicable = [metric for metric in metrics if metric["metric"] != PromotionRule.Metric.ATTENDANCE or not online]
@@ -285,7 +308,8 @@ def evaluate_enrollment(enrollment, plan: EvaluationPlan, attendance_score: Deci
     if errors:
         status = EvaluationResult.Status.UNEVALUABLE
     else:
-        passed = all(metric["passed"] for metric in applicable) and weighted_score >= plan.formula.overall_pass_percent
+        overall_score = weighted_score.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        passed = all(metric["passed"] for metric in applicable) and overall_score >= plan.formula.overall_pass_percent
         status = EvaluationResult.Status.PASS if passed else EvaluationResult.Status.FAIL
     return {
         "enrollment": enrollment,
@@ -405,9 +429,19 @@ def _persist_aggregate_batch(formula, results_by_enrollment, *, preserve_overrid
     new_results = []
     changed_results = []
     for enrollment_id, course_results in results_by_enrollment.items():
-        failed = sum(result.computed_status == EvaluationResult.Status.FAIL for result in course_results)
-        unevaluable = any(result.computed_status == EvaluationResult.Status.UNEVALUABLE for result in course_results)
-        score = sum((result.computed_score for result in course_results), Decimal("0")) / len(course_results)
+        # Overrides change the course final status; the aggregate must reflect
+        # the decision the operator actually saved, not the original computed
+        # status.
+        failed = sum(result.final_status == EvaluationResult.Status.FAIL for result in course_results)
+        unevaluable = any(result.final_status == EvaluationResult.Status.UNEVALUABLE for result in course_results)
+        evaluable = [
+            result for result in course_results
+            if result.computed_status != EvaluationResult.Status.UNEVALUABLE
+        ]
+        score = (
+            sum((result.computed_score for result in evaluable), Decimal("0")) / len(evaluable)
+            if evaluable else Decimal("0")
+        )
         status = EvaluationResult.Status.UNEVALUABLE if unevaluable else (
             EvaluationResult.Status.PASS if failed == 0 else EvaluationResult.Status.FAIL
         )
@@ -732,7 +766,7 @@ def execute_formula_recalculation(job, token) -> dict:
 
 @transaction.atomic
 def override_evaluation_result(*, result_id: int, final_status: str, note: str, actor):
-    if not actor.is_authenticated or not actor.role or actor.role.role != "admin":
+    if not is_admin(actor):
         raise PermissionError(_("Only administrators can override evaluation results."))
     if final_status not in EvaluationResult.Status.values:
         raise ValueError(_("Invalid evaluation status."))
@@ -742,7 +776,7 @@ def override_evaluation_result(*, result_id: int, final_status: str, note: str, 
     AcademicYearLevel.objects.select_for_update().get(pk=scope_id)
     if formula_calculation_active(scope_id):
         raise ValidationError(_("A formula calculation is already in progress for this academic scope."))
-    result = EvaluationResult.objects.select_for_update().select_related("formula").get(pk=result_id)
+    result = EvaluationResult.objects.select_for_update(of=("self",)).select_related("formula").get(pk=result_id)
     if hasattr(result, "promotion_history"):
         raise ValidationError(_("A promoted result is immutable and cannot be overridden."))
     result.final_status = final_status
@@ -764,7 +798,11 @@ def override_evaluation_result(*, result_id: int, final_status: str, note: str, 
                 enrollment_id=result.enrollment_id,
                 course_offering__isnull=False,
             ).select_related("course_offering__course"))
-            _persist_aggregate_batch(global_formula, {result.enrollment_id: course_results})
+            _persist_aggregate_batch(
+                global_formula,
+                {result.enrollment_id: course_results},
+                preserve_overrides=True,
+            )
     logger.info(
         "evaluation override saved",
         extra={

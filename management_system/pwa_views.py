@@ -23,9 +23,10 @@ from django.utils import timezone, translation
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.utils.translation import gettext as _
 from django.views.decorators.csrf import csrf_protect, ensure_csrf_cookie
+from .utils.helpers import safe_download_filename
 from django.views.decorators.http import require_GET, require_POST
 
-from .academic_access import get_accessible_offering_or_403
+from .academic_access import accessible_offerings
 from .media_delivery import (
     MediaAccessError,
     open_audio_download,
@@ -37,10 +38,9 @@ from .storage_clients import CLOUD_CLIENT, bucket_name
 from .models import (
     Lesson,
     PublicationStatus,
-    StudentNotification,
+    User,
     WebPushDelivery,
     WebPushSubscription,
-    WebAuthnCredential,
 )
 from .passkey_auth import (
     PasskeyError,
@@ -53,6 +53,7 @@ from .passkey_auth import (
     mark_fresh_auth,
     revoke_credential,
 )
+from .utils.client_identity import client_ip
 from .utils.lesson_access import lesson_is_available
 
 logger = logging.getLogger(__name__)
@@ -95,16 +96,18 @@ def _rate_limited(key: str, limit: int, window: int) -> bool:
     except ValueError:
         cache.set(cache_key, 1, timeout=window)
         return False
+    if count is None:
+        # Cache outage: subscription limit is best-effort, do not 500.
+        return False
     return count > limit
 
 
-def _client_ip(request) -> str:
-    return request.META.get("REMOTE_ADDR") or "unknown"
-
-
-def _safe_filename(value: str, fallback: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", value or "").strip("._")
-    return (cleaned or fallback)[:120]
+def _redirect_allowed_hosts(request) -> set[str]:
+    """Only concrete configured hosts; a spoofable Host header is never an allowlist source."""
+    configured = {host for host in settings.ALLOWED_HOSTS if host and host not in {"*", ".*"}}
+    if "*" in settings.ALLOWED_HOSTS or not configured:
+        return configured
+    return configured | {request.get_host()}
 
 
 def _content_version(media) -> str:
@@ -273,7 +276,7 @@ def pwa_save_media(request, offering_id: int, lesson_id: int, file_index: int):
             return _json_error(exc.message, 503, exc.code)
         content_type = "application/pdf"
         content_length = stream.content_length
-        filename = f"{_safe_filename(media.lesson.name, 'lesson')}.pdf"
+        filename = f"{safe_download_filename(media.lesson.name, 'lesson')}.pdf"
         body = stream.body
         descriptor = _("PDF")
     if (
@@ -314,6 +317,7 @@ def pwa_validate_offline(request):
         return _json_error(_("Items must be a list."), 400)
     allowed = []
     seen = set()
+    requested: list[tuple[int, int]] = []
     for item in items[:100]:
         if not isinstance(item, dict):
             continue
@@ -326,21 +330,28 @@ def pwa_validate_offline(request):
         if key in seen:
             continue
         seen.add(key)
-        try:
-            offering = get_accessible_offering_or_403(
-                request.user,
-                offering_id,
-            )
-        except PermissionDenied:
-            continue
-        lesson = Lesson.objects.filter(
-            pk=lesson_id,
-            course_offering=offering,
-            status=PublicationStatus.PUBLISHED,
-        ).first()
-        if lesson is None or not lesson_is_available(lesson):
-            continue
-        allowed.append({"offering_id": offering_id, "lesson_id": lesson_id})
+        requested.append(key)
+    if requested:
+        # Two bounded IN queries instead of two SELECTs per saved item.
+        accessible_ids = set(
+            accessible_offerings(request.user)
+            .filter(pk__in={offering_id for offering_id, _ in requested})
+            .values_list("pk", flat=True)
+        )
+        lessons = {
+            (lesson.course_offering_id, lesson.pk): lesson
+            for lesson in Lesson.objects.filter(
+                pk__in={lesson_id for _, lesson_id in requested},
+                course_offering_id__in=accessible_ids,
+                status=PublicationStatus.PUBLISHED,
+            ).only("pk", "course_offering_id", "opening_date")
+        }
+        current_time = timezone.now()
+        for offering_id, lesson_id in requested:
+            lesson = lessons.get((offering_id, lesson_id))
+            if lesson is None or not lesson_is_available(lesson, current_time):
+                continue
+            allowed.append({"offering_id": offering_id, "lesson_id": lesson_id})
     return JsonResponse({"ok": True, "allowed": allowed})
 
 
@@ -372,6 +383,12 @@ def _subscription_payload(value) -> tuple[str, str, str]:
         or parsed.password
         or parsed.fragment
     ):
+        raise ValueError("Subscription endpoint is invalid.")
+    # Resolve the hostname too: a literal-IP check misses DNS names that point
+    # at loopback or the private network (e.g. 127.0.0.1.nip.io).
+    from .utils.network import public_https_endpoint
+
+    if not public_https_endpoint(endpoint):
         raise ValueError("Subscription endpoint is invalid.")
     p256dh = keys.get("p256dh")
     auth = keys.get("auth")
@@ -414,7 +431,7 @@ def web_push_subscribe(request):
             disabled_at=now,
             updated_at=now,
         )
-        subscription, _ = WebPushSubscription.objects.update_or_create(
+        subscription, _created = WebPushSubscription.objects.update_or_create(
             user=request.user,
             endpoint_hash=endpoint_hash,
             defaults={
@@ -489,7 +506,7 @@ def web_push_status(request):
 def passkey_login_options(request):
     if not settings.WEBAUTHN_ENABLED:
         return _json_error(_("Passkeys are not enabled."), 404, "disabled")
-    if _rate_limited(f"passkey-options:{_client_ip(request)}", 60, 900):
+    if _rate_limited(f"passkey-options:{client_ip(request)}", 60, 900):
         return _json_error(_("Too many passkey attempts."), 429, "rate_limited")
     try:
         return JsonResponse({"ok": True, **begin_authentication()})
@@ -502,7 +519,7 @@ def passkey_login_options(request):
 def passkey_login_verify(request):
     if not settings.WEBAUTHN_ENABLED:
         return _json_error(_("Passkeys are not enabled."), 404, "disabled")
-    if _rate_limited(f"passkey-login:{_client_ip(request)}", 20, 900):
+    if _rate_limited(f"passkey-login:{client_ip(request)}", 20, 900):
         return _json_error(_("Too many passkey attempts."), 429, "rate_limited")
     try:
         payload = _json_body(request)
@@ -524,7 +541,7 @@ def passkey_login_verify(request):
         next_url
         if isinstance(next_url, str)
         and url_has_allowed_host_and_scheme(
-            next_url, {request.get_host()}, require_https=request.is_secure()
+            next_url, _redirect_allowed_hosts(request), require_https=request.is_secure()
         )
         else default_redirect(user)
     )
@@ -603,9 +620,46 @@ class PwaLoginView(LoginView):
     """Password login that also records a fresh-auth window for passkey changes."""
 
     def form_valid(self, form):
+        from .login_lockout import clear_login_failures
+
+        clear_login_failures(form.get_user())
         response = super().form_valid(form)
         mark_fresh_auth(self.request)
         return response
+
+    def form_invalid(self, form):
+        from .login_lockout import is_account_locked, register_login_failure
+
+        username = ""
+        if hasattr(form, "cleaned_data"):
+            username = str(form.cleaned_data.get("username") or "")
+        username = username or str(form.data.get("username") or "")
+        user = None
+        if username:
+            user = (
+                User.objects.filter(username=username)
+                .only("pk", "is_active", "locked_until")
+                .first()
+            )
+        if (
+            user is not None
+            and user.is_active
+            and not is_account_locked(user)
+            and register_login_failure(user)
+        ):
+            form.add_error(
+                None,
+                _("Too many failed attempts. This account is locked; contact support to request an unlock."),
+            )
+        logger.warning(
+            "login failed",
+            extra={
+                "event": "login_failed",
+                "username": username[:150],
+                "ip": client_ip(self.request),
+            },
+        )
+        return super().form_invalid(form)
 
 
 class PwaLogoutView(LogoutView):

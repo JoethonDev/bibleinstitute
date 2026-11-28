@@ -32,6 +32,10 @@ page in one response.
                 {% if group.redelivered %}<span class="aw-pill aw-pill--teal">{{ group.redelivered }} {% translate "redelivered" %}</span>{% endif %}
                 {% if group.failed %}<span class="aw-pill aw-pill--red">{{ group.failed }} {% translate "failed" %}</span>{% endif %}
                 {% if group.pending %}<span class="aw-pill aw-pill--amber">{{ group.pending }} {% translate "pending" %}</span>{% endif %}
+                {% if group.inbox_withdrawn %}<span class="aw-pill aw-pill--muted">{{ group.inbox_withdrawn }} {% translate "inbox withdrawn" %}</span>{% endif %}
+                {% if group.web_push_withdrawn %}<span class="aw-pill aw-pill--muted">{{ group.web_push_withdrawn }} {% translate "browser push withdrawn" %}</span>{% endif %}
+                {% if group.mobile_push_withdrawn %}<span class="aw-pill aw-pill--muted">{{ group.mobile_push_withdrawn }} {% translate "mobile push withdrawn" %}</span>{% endif %}
+                {% if group.telegram_withdrawn %}<span class="aw-pill aw-pill--muted">{{ group.telegram_withdrawn }} {% translate "Telegram withdrawn" %}</span>{% endif %}
             </div>
             <div class="aw-notif-group-status">
                 {% include "partials/components/aw_status_pill.html" with status=group.status label=group.status_label %}
@@ -55,11 +59,28 @@ page in one response.
             {% if group.status != "withdrawn" %}
             <form method="post"
                   action="{% url 'notification-group-withdraw' group.group_id %}"
-                  class="aw-inline-form"
-                  data-confirm-message="{% translate 'Withdraw this notification for every recipient? It leaves their inbox, pending push and Telegram sends are cancelled, and bot copies are removed where the 48-hour window allows.' %}">
+                  class="aw-inline-form aw-notif-group-withdraw"
+                  data-confirm-message="{% translate 'Withdraw this notification from the selected channels for every recipient? Queued sends are cancelled, Telegram copies are deleted where the 48-hour window allows, and the mobile app dismisses push copies on its next sync.' %}">
                 {% csrf_token %}
+                <span class="aw-small aw-muted">{% translate "Withdraw from" %}</span>
+                <label class="aw-check">
+                    <input type="checkbox" name="channels" value="inbox" checked>
+                    <span>{% translate "Inbox" %}</span>
+                </label>
+                <label class="aw-check">
+                    <input type="checkbox" name="channels" value="web_push" checked>
+                    <span>{% translate "Browser push" %}</span>
+                </label>
+                <label class="aw-check">
+                    <input type="checkbox" name="channels" value="mobile_push" checked>
+                    <span>{% translate "Mobile push" %}</span>
+                </label>
+                <label class="aw-check">
+                    <input type="checkbox" name="channels" value="telegram" checked>
+                    <span>{% translate "Telegram" %}</span>
+                </label>
                 <button type="submit" class="aw-btn aw-btn--ghost aw-btn--sm aw-text-danger"
-                        aria-label="{% blocktranslate with title=group.title %}Withdraw {{ title }} for every recipient{% endblocktranslate %}">
+                        aria-label="{% blocktranslate with title=group.title %}Withdraw {{ title }} from the selected channels for every recipient{% endblocktranslate %}">
                     <svg class="aw-ico" aria-hidden="true"><use href="#i-trash"></use></svg>
                     <span>{% translate "Withdraw" %}</span>
                 </button>

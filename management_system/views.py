@@ -1,24 +1,34 @@
 # Django Core Imports
 from django.shortcuts import render, redirect, get_object_or_404
-from django.http import Http404, HttpRequest, HttpResponse, FileResponse, JsonResponse, StreamingHttpResponse
+from django.http import (
+    FileResponse,
+    Http404,
+    HttpRequest,
+    HttpResponse,
+    HttpResponseBadRequest,
+    JsonResponse,
+    StreamingHttpResponse,
+)
 from django.urls import reverse, reverse_lazy
 from django.views.generic import CreateView, UpdateView, DeleteView, FormView, DetailView
 from django.utils.translation import gettext as _, gettext_lazy
 from django.utils import translation
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth import views, update_session_auth_hash
-from django.db.models import Case, Count, IntegerField, Prefetch, Q, Sum, When
-from django.db import IntegrityError, transaction
+from django.db.models import Case, Count, IntegerField, OuterRef, Prefetch, Q, Subquery, Value, When
+from django.db.models.functions import Coalesce
+from django.db import IntegrityError, connection, transaction
 from django.contrib import messages
 from django.contrib.messages import success, error
 from django.conf import settings
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core import signing
+from django.core.serializers.json import DjangoJSONEncoder
 from django.core.cache import cache
 from django.db.models.deletion import ProtectedError
 from django.utils import timezone
 from django.utils import formats
-from django.utils.dateparse import parse_date
+from django.utils.dateparse import parse_date, parse_datetime
 from django.utils.timezone import now
 from django.views.decorators.http import require_GET, require_POST, require_http_methods
 from django.forms import formset_factory
@@ -42,22 +52,67 @@ from datetime import date, timedelta
 from functools import wraps
 
 # Internal Imports - Models
-from .models import *
+from .models import (
+    AcademicHoliday,
+    AcademicPayment,
+    AcademicYear,
+    AcademicYearLevel,
+    AcademicYearLevelMeeting,
+    AdminOperationJob,
+    AttendancePolicy,
+    AttendanceRecord,
+    Course,
+    CourseOffering,
+    DirectUploadAuthorization,
+    Enrollment,
+    EvaluationResult,
+    Grade,
+    HistoricalAcademicSummary,
+    LectureProgress,
+    Lesson,
+    Level,
+    format_application_datetime,
+    MediaAttachmentStatus,
+    MediaCleanupStatus,
+    MediaProcessingJob,
+    MediaProcessingPhase,
+    MediaProcessingStatus,
+    PromotionFormula,
+    PromotionHistory,
+    PromotionRule,
+    PublicationStatus,
+    Question,
+    Quiz,
+    QuizOperationJob,
+    QuizSettings,
+    QuizStudentOpening,
+    QuizType,
+    QUIZ_TYPE_CODES,
+    Role,
+    SignupSettings,
+    StudentMode,
+    Submission,
+    TelegramAccount,
+    TelegramAttachment,
+    User,
+    WebAuthnCredential,
+)
 
 # Internal Imports - Forms
 from .forms import LessonEditorForm, CSVUploadForm, CourseForm, UserCreationForm, UserUpdateForm, SignupForm, SignupDetailsForm, MissingApplicationDocumentsForm, AcademicPaymentForm, ApplicationAdminForm, QuizExceptionalOpeningForm, AcademicYearForm, CourseOfferingForm, AcademicYearLevelWeekdayForm, AttendancePolicyForm, OfferingCopyForm, PromotionFormulaForm, PromotionRuleForm, HistoricalIntakeForm, ExceptionalCourseAssignmentForm, HistoricalExistingBulkForm, SignupSettingsForm, QuizSettingsForm, apply_cleaned_data_to_locked_instance
 
 # Internal Imports - Utilities
-from .utils.csv_export import export_users_to_csv, export_single_submission_to_csv, _csv_safe_cell, _safe_filename, enqueue_quiz_export
+from .utils.csv_export import export_users_to_csv, export_single_submission_to_csv, _csv_safe_cell, enqueue_quiz_export
 from .grade_matrix import (
     GRADE_MATRIX_PAGE_SIZE,
+    enqueue_grades_matrix_export,
     grade_matrix_courses,
     grade_matrix_page,
     grade_matrix_selection,
     grade_matrix_student_queryset,
-    grade_matrix_workbook,
+    grades_matrix_export_conflict_key,
 )
-from .quiz_grading import regrade_quiz_submissions
+from .quiz_grading import regrade_quiz_submissions, regrade_submission
 from .tasks import recalculate_quizzes_task
 from .quiz_attempts import (
     reconcile_snapshots,
@@ -68,6 +123,9 @@ from .quiz_attempts import (
 from .attendance_matrix import (
     ATTENDANCE_MATRIX_PAGE_SIZE,
     ATTENDANCE_MATRIX_STATUS_VALUES,
+    DEFAULT_WINDOW_DAYS,
+    MAX_MATRIX_COLUMNS,
+    _meeting_record_queryset,
     attendance_matrix_meetings,
     attendance_matrix_page,
     attendance_matrix_student_queryset,
@@ -90,12 +148,12 @@ from .student_experience.profile import (
     build_student_profile_context,
     profile_signup_details_form_class,
 )
-from .student_experience.mode import resolve_student_mode
+from .student_experience.mode import is_management_student_view, resolve_student_mode
 from .student_experience.render import render_student_page, student_shell_context
 from .passkey_auth import has_fresh_auth
 from .calendar_grid import build_month_agenda as _build_month_agenda
 from .calendar_grid import build_month_grid as _build_month_grid
-from .models import StudentMode
+from .calendar_grid import weekday_header_labels
 from .forms import (
     StudentExperienceOverrideForm,
 )
@@ -111,8 +169,16 @@ from .utils.file_validator import (
     validate_downloadable_audio_key,
 )
 from .utils.storage_operations import list_current_folder, list_current_folder_page, search_files_page, generate_unique_url, get_r2_client
-from .utils.helpers import build_scan_url, render_dashboard, select_content_academic_year, unpack_quiz_form, get_student_quiz_status, get_student_quiz_status_map, user_has_management_role, pagination_query_string, generate_breadcrumb, hx_target_id, is_htmx, render_page
-from .utils.decorators import ajax_login_required, capability_required, can_manage_content, can_delete_content, can_grade, can_view_reports, can_manage_applications, can_manage_academic_setup, can_scan_attendance, can_correct_attendance
+from .utils.helpers import build_scan_url, render_dashboard, select_content_academic_year, unpack_quiz_form, get_student_quiz_status, get_student_quiz_status_map, user_has_management_role, pagination_query_string, parse_lesson_links, iter_lesson_links, safe_download_filename, generate_breadcrumb, hx_target_id, is_htmx, render_page
+from .utils.decorators import (
+    ajax_login_required, api_login_required, capability_required, is_admin,
+    can_manage_content, can_delete_content, can_grade, can_view_reports,
+    can_manage_applications, can_manage_academic_setup, can_scan_attendance,
+    can_correct_attendance, can_view_today, can_view_students, can_manage_users,
+    can_view_academic_setup, can_view_content, can_view_calendar,
+    can_manage_calendar, can_manage_media, can_manage_releases,
+)
+from .utils.client_identity import client_ip
 from .utils.email import send_application_received, send_application_status_notification
 from .progress_activity import (
     ProgressHeartbeatError,
@@ -129,7 +195,6 @@ from .direct_uploads import (
     read_finalized_object,
 )
 from .direct_upload_views import applicant_session_digest, body_upload_rejection
-from .models import DirectUploadAuthorization
 from django.core.files.uploadedfile import SimpleUploadedFile
 from .utils.application_uploads import (
     APPLICATION_DOCUMENT_FIELDS,
@@ -166,7 +231,7 @@ from .utils.timezones import (
     timezone_name,
 )
 from .utils.lesson_access import lesson_is_available
-from .utils.validators import normalize_username, parse_strict_bool
+from .utils.validators import normalize_username, parse_bool
 from .utils.search import normalize_search_text, normalized_contains_q
 from .admin_navigation import quick_create_actions_for
 from .admin_tables import (
@@ -216,7 +281,6 @@ from .historical_intake import (
 )
 from .legacy_user_import import (
     enqueue_legacy_user_import,
-    read_legacy_import_upload,
     validate_legacy_import_rows,
 )
 from .academic_formula import normalize_formula_rules, validate_formula_rules
@@ -234,7 +298,7 @@ from .report_export import (
     report_export_conflict_key,
 )
 from .xlsx_export import XLSX_CONTENT_TYPE
-from .academic_access import READABLE_ENROLLMENT_STATUSES, accessible_offerings, get_accessible_offering_or_403
+from .academic_access import READABLE_ENROLLMENT_STATUSES, accessible_offerings, get_accessible_offering_or_403, offering_access_annotations, offering_access_kind
 from .media_delivery import (
     MEDIA_SEGMENT_TOKEN_LIFETIME,
     MediaAccessError,
@@ -245,7 +309,6 @@ from .media_delivery import (
     resolve_audio_download,
     resolve_media_link,
     sign_session,
-    valid_session_token,
 )
 from .media_gate import MediaGateUnavailable, gate_payload
 from .course_content import course_navigation, with_offering_content_counts
@@ -253,9 +316,12 @@ from .mobile_auth import revoke_user_mobile_access
 from .utils.grouped_choices import offering_option_groups
 from .media_processing import (
     ACTIVE_WORKER_STATUSES,
+    ATTACHMENT_RETRY_LEASE_SECONDS,
+    canonical_academic_media_folder,
     claim_attachment_retry,
     initialize_deadlines,
     job_is_visible_to,
+    media_jobs_visible_to,
     request_media_job_cleanup,
     request_automation_publication_retry,
     request_media_job_stop,
@@ -312,8 +378,14 @@ import qrcode
 from django.core.paginator import Paginator
 
 from .admin_operations import create_admin_operation, enqueue_admin_operation
+from .account_deletion import (
+    HISTORY_SOURCES,
+    account_has_history,
+    deactivate_account,
+)
+from .login_lockout import is_account_locked, unlock_account
+from django.apps import apps
 from django.http import QueryDict
-
 
 # Constants
 LOGIN_URL = reverse_lazy("user_login")
@@ -463,12 +535,35 @@ class LoginProtection(object):
             return super().dispatch(request, *args, **kwargs)
         return redirect(f"{reverse('user_login')}?next={request.path}")
 
+class ProtectedDeleteMixin:
+    """Return the 409 contract for any delete that a student record protects.
+
+    Django's DeleteView deletes through ``form_valid`` for POST and through
+    ``delete`` for DELETE, so both paths must share the same refusal.
+    """
+
+    protected_delete_message = _(
+        "This item has student records and cannot be deleted. Archive or hide it instead."
+    )
+
+    def form_valid(self, form):
+        try:
+            return super().form_valid(form)
+        except ProtectedError:
+            return HttpResponse(self.protected_delete_message, status=409)
+
+    def delete(self, request, *args, **kwargs):
+        try:
+            return super().delete(request, *args, **kwargs)
+        except ProtectedError:
+            return HttpResponse(self.protected_delete_message, status=409)
+
+
 class AdminPermissionView(LoginProtection):
     def dispatch(self, request, *args, **kwargs):
         if not request.user.is_authenticated:
             return redirect(f"{LOGIN_URL}?next={request.get_full_path()}")
-        user = User.objects.get(username=request.user)
-        if can_manage_content(user):
+        if can_manage_content(request.user):
             return super(LoginProtection, self).dispatch(request, *args, **kwargs)
         raise PermissionDenied
 
@@ -494,12 +589,15 @@ class FormBase(AdminPermissionView, FormView):
         return super().form_invalid(form)
     
     def form_valid(self, form):
-        """If the form is invalid, render the invalid form.
-           Display error_message 
+        """Persist first, then announce success.
+
+        A protected delete raises before this point; announcing first would
+        leave a false success toast for the next page.
         """
+        response = super().form_valid(form)
         self.request.session["saved_dashboard_form"] = str(self.view_name)
         success(self.request, self.get_success_msg(), extra_tags="alert-success")
-        return super().form_valid(form)
+        return response
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -536,7 +634,7 @@ class UserBaseView(FormBase):
     view_slug = "user"
 
     def dispatch(self, request, *args, **kwargs):
-        if request.user.is_authenticated and not can_manage_applications(request.user):
+        if request.user.is_authenticated and not can_view_students(request.user):
             raise PermissionDenied
         return super().dispatch(request, *args, **kwargs)
   
@@ -612,6 +710,30 @@ class LogoutView(views.LogoutView):
 
 def index(request):
     return render(request, "home.html", get_institute_copy(translation.get_language(), "home"))
+
+
+@require_GET
+def healthz(request):
+    """Liveness plus dependency probe for the deploy health gate.
+
+    A slot answering the public home page while its database or cache is
+    broken must not pass the gate, so this checks both cheaply. The body is
+    intentionally detail-free; the exception stays in the server log.
+    """
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT 1")
+            cursor.fetchone()
+        cache.set("healthz:roundtrip", "1", 10)
+        if cache.get("healthz:roundtrip") != "1":
+            raise RuntimeError("cache round trip failed")
+    except Exception:
+        logger.exception("Health check failed.")
+        return JsonResponse({"status": "unavailable"}, status=503)
+    response = JsonResponse({"status": "ok"})
+    response["Cache-Control"] = "no-store"
+    return response
+
 
 @login_required(login_url=LOGIN_URL)
 def portal(request):
@@ -774,11 +896,7 @@ class ProfileDetail(LoginProtection, DetailView):
                 telegram_account, telegram_link_url = None, None
             context["telegram_account"] = telegram_account
             context["telegram_link_url"] = telegram_link_url
-            context["telegram_can_unlink"] = bool(
-                telegram_account
-                and user.role
-                and user.role.role == "admin"
-            )
+            context["telegram_can_unlink"] = bool(telegram_account and is_admin(user))
 
         # Recent quiz grade submissions (last 5)
         context['recent_grades'] = (
@@ -848,6 +966,7 @@ def view_courses(request, course_id=None):
     user = request.user
     if course_id is None and resolve_student_mode(request) == StudentMode.NEW:
         context = build_learning_context(request)
+        context["is_management_student_view"] = is_management_student_view(user)
         if request.headers.get("HX-Request") == "true":
             return render(
                 request,
@@ -874,14 +993,16 @@ def view_courses(request, course_id=None):
     if course_id is not None:
         get_object_or_404(Course, pk=course_id)
         offerings_queryset = offerings_queryset.filter(course_id=course_id)
-    offerings = list(offerings_queryset)
-    normal_scopes = set()
-    if not management_preview:
-        normal_scopes = set(Enrollment.objects.filter(
-            student=user,
-            status__in=READABLE_ENROLLMENT_STATUSES,
-            enrollment_type=Enrollment.Type.NORMAL,
-        ).values_list("academic_year_level_id", flat=True))
+    section_totals = dict(
+        offerings_queryset.order_by()
+        .values_list("academic_year_level_id")
+        .annotate(total=Count("pk"))
+    )
+    offerings_queryset = offerings_queryset.annotate(
+        **offering_access_annotations(user)
+    )
+    offerings_page = Paginator(offerings_queryset, 20).get_page(request.GET.get("page", 1))
+    offerings = list(offerings_page.object_list)
 
     grouped = defaultdict(list)
     for offering in offerings:
@@ -891,22 +1012,22 @@ def view_courses(request, course_id=None):
     for (year_id, level_id), section_offerings in grouped.items():
         first = section_offerings[0]
         scope = first.academic_year_level
-        if management_preview:
-            access_kind = "management"
-        elif first.academic_year_level_id in normal_scopes:
-            access_kind = "current" if scope.academic_year.is_active else "historical"
-        else:
-            access_kind = "exceptional"
+        access_kind = offering_access_kind(
+            first, management_preview=management_preview
+        )
         sections.append({
             "academic_year": scope.academic_year,
             "level": scope.level,
             "level_name": scope.level.display_name,
             "access_kind": access_kind,
             "offerings": section_offerings,
+            "total": section_totals.get(first.academic_year_level_id, len(section_offerings)),
         })
 
     return render(request, "course_view.html", {
         "sections": sections,
+        "page_obj": offerings_page,
+        "pagination_query": pagination_query_string(request),
         "quiz_summary": None if management_preview else quiz_home_summary(user),
     })
 
@@ -936,6 +1057,16 @@ def view_course_details(request, offering_id):
                 user,
                 offering,
                 management_preview=management_preview,
+                lesson_page=(
+                    int(request.GET["lesson_page"])
+                    if request.GET.get("lesson_page", "").isdigit()
+                    else 1
+                ),
+                quiz_page=(
+                    int(request.GET["quiz_page"])
+                    if request.GET.get("quiz_page", "").isdigit()
+                    else 1
+                ),
             ),
         )
     return render(request, "course_detail.html", {
@@ -968,7 +1099,6 @@ def view_lesson_details(request, offering_id, lesson_id):
         raise PermissionDenied(_("You do not have access to this lesson."))
     if not management_preview and not lesson_is_available(lesson):
         raise PermissionDenied(_("This lesson is not available yet."))
-    lesson_links = json.loads(lesson.links)
     context = {
         "offering": offering,
         "offering_id": offering.pk,
@@ -989,7 +1119,7 @@ def view_lesson_details(request, offering_id, lesson_id):
                 f"{reverse('audio-download', args=[offering.pk, lesson_id])}?file_index={file_index}"
                 if file.get("file_type") == "audio" else ""
             ),
-        } for file_index, file in enumerate(lesson_links)]
+        } for file_index, file in iter_lesson_links(lesson.links)]
     }
     if student_next:
         next_context = build_lesson_context(
@@ -1126,7 +1256,13 @@ def take_exam(request, offering_id, quiz_id, *, allow_management=False):
                 "quiz_type",
                 "course_offering__academic_year_level__academic_year",
                 "course_offering__academic_year_level__level",
-            ).annotate(question_total=Count("questions")),
+            ).annotate(
+                question_total=Count(
+                    "questions",
+                    filter=Q(questions__removed_at__isnull=True),
+                    distinct=True,
+                )
+            ),
             **quiz_filters,
         )
 
@@ -1163,11 +1299,15 @@ def take_exam(request, offering_id, quiz_id, *, allow_management=False):
             # Determine quiz mode using cohort-year window logic
             if preview_requested:
                 quiz_mode = "preview"
-                query_set = Question.objects.filter(quiz_id=quiz_id)
+                query_set = Question.objects.filter(quiz_id=quiz_id, removed_at__isnull=True)
             elif user_has_management_role(user):
                 # Admins/teachers always see in "view" mode for student quizzes
                 quiz_mode = "view"
-                query_set = Submission.objects.filter(question__quiz_id=quiz_id, user=user) if grade else Question.objects.filter(quiz_id=quiz_id)
+                query_set = (
+                    Submission.objects.filter(question__quiz_id=quiz_id, user=user)
+                    if grade
+                    else Question.objects.filter(quiz_id=quiz_id, removed_at__isnull=True)
+                )
             elif grade:
                 # Student has already submitted - always show their submission
                 quiz_mode = "view"
@@ -1177,13 +1317,13 @@ def take_exam(request, offering_id, quiz_id, *, allow_management=False):
                 ).select_related("question")
             elif quiz_mode == "exam":
                 quiz_mode = "exam"
-                query_set = Question.objects.filter(quiz_id=quiz_id)
+                query_set = Question.objects.filter(quiz_id=quiz_id, removed_at__isnull=True)
             elif quiz_mode in {"ready", "upcoming"}:
                 query_set = Question.objects.none()
             else:
                 # Quiz is closed or re-opened for a newer cohort; student never submitted
                 quiz_mode = "closed_unsolved"
-                query_set = Question.objects.filter(quiz_id=quiz_id)
+                query_set = Question.objects.filter(quiz_id=quiz_id, removed_at__isnull=True)
 
             quiz_policy = QuizSettings.load()
             quiz_window_closed = ensure_aware(effective_closing_date) <= submission_datetime
@@ -1410,11 +1550,12 @@ def _admin_panel_today_context(request, shared_context):
     today_context = build_today_context(
         actor=user,
         active_year=active_year,
-        can_see_admin_queues=can_manage_academic_setup(user),
+        can_see_admin_queues=can_manage_applications(user),
         can_grade=can_grade(user),
+        can_manage_media_jobs=can_manage_media(user),
     )
-    metrics = shared_context.get("admin_metrics", {})
     queue_by_key = {queue["key"]: queue for queue in today_context["queues"]}
+
 
     def _queue_kpi(key, label, icon, tone, meta):
         queue = queue_by_key.get(key)
@@ -1489,7 +1630,7 @@ def _admin_panel_today_context(request, shared_context):
     }
 
 
-@capability_required(can_manage_content)
+@capability_required(can_view_today)
 def admin_panel(request):
     """Today cockpit: shared cached aggregates plus fresh actor-scoped queues."""
     today = timezone.now().date()
@@ -1509,7 +1650,7 @@ def admin_panel(request):
         context,
     )
 
-@capability_required(can_manage_content)
+@capability_required(can_view_students)
 def export_users_csv(request):
     return export_users_to_csv(user_scope(request))
 
@@ -1658,24 +1799,13 @@ def _content_status_tabs(request, *, view, scope, counts):
     return tabs
 
 
-@capability_required(can_manage_content)
+@capability_required(can_view_students)
 def user_dashboard(request):
     view = "user"
-    user = request.user
 
     scope = user_scope(request)
     users = user_queryset(scope)
     counts = user_tab_counts(scope)
-
-    logger.info(
-        "User : %s filters users using search=%s role=%s application=%s mode=%s account=%s",
-        user,
-        scope["search"],
-        scope["role"],
-        scope["application_status"],
-        scope["study_mode"],
-        scope["account"],
-    )
 
     export_query = request.GET.copy()
     export_query.pop("page", None)
@@ -1684,7 +1814,7 @@ def user_dashboard(request):
         export_url = f"{export_url}?{export_query.urlencode()}"
 
     page_actions = []
-    if can_manage_applications(request.user):
+    if can_manage_users(request.user):
         page_actions.append({
             "label": _("Create student"),
             "url": reverse("user-create"),
@@ -1776,7 +1906,7 @@ def _finalized_intake_upload(request):
     )
 
 
-@capability_required(can_manage_content)
+@capability_required(can_view_students)
 def user_profile(request, user_id):
     if request.method == "POST" and not can_manage_applications(request.user):
         raise PermissionDenied
@@ -1916,10 +2046,14 @@ def user_profile(request, user_id):
         "application_documents": application_documents,
         "telegram_account": telegram_account,
         "telegram_can_unlink": bool(
-            telegram_account
-            and getattr(getattr(request.user, "role", None), "role", None) == "admin"
+            telegram_account and is_admin(request.user)
         ),
         "telegram_unlink_url": reverse("telegram-admin-unlink", args=[user.pk]),
+        "can_view_contact_pii": is_admin(request.user),
+        "login_locked": is_account_locked(user),
+        "can_erase_account": bool(
+            request.user.is_superuser and user.pk != request.user.pk
+        ),
     })
 
 
@@ -2270,7 +2404,7 @@ def exceptional_course_assign(request, user_id):
         messages.error(request, str(exc))
     return redirect("historical-intake")
 
-@capability_required(can_manage_applications)
+@capability_required(can_manage_users)
 def user_bulk_create(request):
     if request.method == 'POST':
         form = CSVUploadForm(request.POST, None)
@@ -2379,10 +2513,17 @@ class CreateUser(UserBaseView, CreateView):
     success_url = reverse_lazy("user-create")
     action = gettext_lazy("create")
 
+    def dispatch(self, request, *args, **kwargs):
+        if request.user.is_authenticated and not can_manage_users(request.user):
+            raise PermissionDenied
+        return super().dispatch(request, *args, **kwargs)
+
 def _restrict_user_update_form(form, actor):
-    actor_role = getattr(getattr(actor, "role", None), "role", None)
-    if actor_role != "admin":
+    if not is_admin(actor):
         for field_name in UserUpdateForm.admin_only_fields:
+            form.fields.pop(field_name, None)
+        # Contact PII stays Admin-only even though Staff may edit the student.
+        for field_name in ("phone", "priest_name", "priest_phone", "church"):
             form.fields.pop(field_name, None)
         form.fields.pop("password", None)
     return form
@@ -2472,10 +2613,130 @@ class DeleteUser(UserBaseView, DeleteView):
         return super(UserBaseView, self).dispatch(request, *args, **kwargs)
     success_url = reverse_lazy("user-dashboard")
 
+    def delete(self, request, *args, **kwargs):
+        account = self.get_object()
+        if account.pk == request.user.pk:
+            return JsonResponse(
+                {"error": _("You cannot deactivate your own account.")}, status=400
+            )
+        deactivate_account(account)
+        response = HttpResponse(status=200)
+        # Refresh in both cases so an already-inactive row shows its state.
+        response["HX-Refresh"] = "true"
+        return response
+
+
+@capability_required(can_manage_users)
+@require_POST
+def user_unlock(request, user_id):
+    """Clear a login lockout; the only unlock path after the threshold."""
+    account = get_object_or_404(User, pk=user_id)
+    unlock_account(account)
+    logger.warning(
+        "admin unlocked account",
+        extra={
+            "event": "account_unlocked",
+            "user_id": account.pk,
+            "actor_id": request.user.pk,
+        },
+    )
+    messages.success(request, _("The account was unlocked."))
+    return redirect("user-profile", user_id=account.pk)
+
+
+@login_required(login_url=LOGIN_URL)
+@require_GET
+def student_archive(request, user_id):
+    """Download every record owned by one account before a superuser erase."""
+    if not request.user.is_superuser:
+        raise PermissionDenied
+    account = get_object_or_404(User, pk=user_id)
+    archive = {
+        "exported_at": timezone.now().isoformat(),
+        "account": {
+            "id": account.pk,
+            "username": account.username,
+            "email": account.email,
+            "full_name": account.get_full_name(),
+            "role": getattr(getattr(account, "role", None), "role", ""),
+            "application_status": account.application_status,
+            "study_mode": account.study_mode,
+            "date_joined": account.date_joined,
+        },
+        "history": {},
+    }
+    for model_name, field, label in HISTORY_SOURCES:
+        model = apps.get_model("management_system", model_name)
+        archive["history"][label] = list(
+            model.objects.filter(**{field: account.pk}).values()
+        )
+    request.session[f"student_erase_archive_{account.pk}"] = (
+        timezone.now().isoformat()
+    )
+    response = HttpResponse(
+        json.dumps(archive, cls=DjangoJSONEncoder, ensure_ascii=False),
+        content_type="application/json",
+    )
+    response["Content-Disposition"] = (
+        f'attachment; filename="student-{account.pk}-archive.json"'
+    )
+    response["Cache-Control"] = "private, no-store"
+    return response
+
+
+@login_required(login_url=LOGIN_URL)
+@require_POST
+def student_erase(request, user_id):
+    """Hard-delete one account after its archive was downloaded.
+
+    Reserved for a superuser because the archive request is the deliberate
+    first half of the action; typing the exact username is the second.
+    """
+    if not request.user.is_superuser:
+        raise PermissionDenied
+    account = get_object_or_404(User, pk=user_id)
+    if account.pk == request.user.pk:
+        messages.error(request, _("You cannot erase your own account."))
+        return redirect("user-dashboard")
+    typed = str(request.POST.get("confirm_username") or "").strip()
+    marker_key = f"student_erase_archive_{account.pk}"
+    archive_marker = request.session.get(marker_key, "")
+    marker_time = parse_datetime(archive_marker) if archive_marker else None
+    if (
+        marker_time is None
+        or timezone.now() - marker_time > timedelta(minutes=10)
+        or typed != account.username
+    ):
+        messages.error(
+            request,
+            _("Download the archive and type the exact username to erase this account."),
+        )
+        return redirect("user-profile", user_id=account.pk)
+    logger.warning(
+        "Superuser %s erased account %s after archive download.",
+        request.user.username,
+        account.username,
+    )
+    document_keys, telegram_keys = _user_storage_keys(account)
+    try:
+        account.delete()
+    except ProtectedError:
+        messages.error(
+            request,
+            _("This account is referenced by protected history and cannot be erased."),
+        )
+        return redirect("user-profile", user_id=account.pk)
+    request.session.pop(marker_key, None)
+    transaction.on_commit(
+        lambda: _delete_user_storage(document_keys, telegram_keys)
+    )
+    messages.success(request, _("The account and all of its records were erased."))
+    return redirect("user-dashboard")
+
+
 # Course Dashboard
-@capability_required(can_manage_content)
+@capability_required(can_view_content)
 def course_dashboard(request):   
-    user = request.user
     view = "course"
 
     scope = course_scope(request)
@@ -2485,13 +2746,6 @@ def course_dashboard(request):
         offering_count=Count("offerings", distinct=True),
         lesson_count=Count("offerings__lessons", distinct=True),
         quiz_count=Count("offerings__quizzes", distinct=True),
-    )
-
-    logger.info(
-        "User : %s filters courses using %s name and %s level",
-        user,
-        scope["search"],
-        scope["level_value"],
     )
 
     level_options = [
@@ -2533,12 +2787,12 @@ def course_dashboard(request):
         "page_eyebrow": _("Curriculum"),
         "page_title": _("Courses"),
         "page_description": _("Manage the course catalog for each academic level."),
-        "page_actions": [{
+        "page_actions": ([{
             "label": _("Create course"),
             "url": reverse("course-create"),
             "icon": "i-plus",
             "variant": "primary",
-        }],
+        }] if can_manage_content(request.user) else []),
     }
 
     return render_dashboard(request, courses, view, context)
@@ -2553,14 +2807,16 @@ class UpdateCourse(CourseBaseView, UpdateView):
     def get_success_url(self):
         return reverse_lazy("course-update", args=[self.kwargs.get(self.pk_url_kwarg)])
     
-class DeleteCourse(CourseBaseView, DeleteView):
+class DeleteCourse(ProtectedDeleteMixin, CourseBaseView, DeleteView):
     def dispatch(self, request, *args, **kwargs):
         if not request.user.is_authenticated:
             return redirect(f"{LOGIN_URL}?next={request.get_full_path()}")
         if not can_delete_content(request.user):
             raise PermissionDenied
         return super(CourseBaseView, self).dispatch(request, *args, **kwargs)
+
     success_url = reverse_lazy("course-dashboard")
+    action = gettext_lazy("delete")
 
 
 def _content_offering_filter_options(academic_year_id=None):
@@ -2583,7 +2839,7 @@ def _requested_publication_status(request):
     return status if status in PublicationStatus.values else None
 
 
-@capability_required(can_manage_content)
+@capability_required(can_view_content)
 def lesson_detail(request, lesson_id):
     lesson = get_object_or_404(
         Lesson.objects.select_related(
@@ -2593,10 +2849,7 @@ def lesson_detail(request, lesson_id):
         ),
         pk=lesson_id,
     )
-    try:
-        lesson_links = json.loads(lesson.links) if lesson.links else []
-    except (TypeError, json.JSONDecodeError):
-        lesson_links = []
+    lesson_links = parse_lesson_links(lesson.links)
     normalized_links = []
     if isinstance(lesson_links, list):
         for link in lesson_links:
@@ -2654,7 +2907,7 @@ def quiz_detail(request, quiz_id):
         "offering": quiz.course_offering,
         "is_quiz": True,
         "lesson_links": (),
-        "questions": quiz.questions.all(),
+        "questions": quiz.questions.filter(removed_at__isnull=True),
         "back_url": reverse("quiz-dashboard"),
         "edit_url": reverse("quiz-update", args=[quiz.pk]),
         "exception_form": exception_form,
@@ -2672,10 +2925,9 @@ def quiz_detail(request, quiz_id):
 @require_POST
 @capability_required(can_manage_academic_setup)
 def regrade_quiz_question(request, quiz_id, question_id):
-    with transaction.atomic():
-        get_object_or_404(Quiz.objects.select_for_update().only("pk"), pk=quiz_id)
-        question = get_object_or_404(Question, pk=question_id, quiz_id=quiz_id, auto_grade=True)
-        evaluated = regrade_quiz_submissions(quiz_id, [question.pk])
+    get_object_or_404(Quiz, pk=quiz_id)
+    question = get_object_or_404(Question, pk=question_id, quiz_id=quiz_id, auto_grade=True)
+    evaluated = regrade_quiz_submissions(quiz_id, [question.pk])
     messages.success(request, _("%(count)s saved answers regraded.") % {"count": evaluated})
     return redirect(reverse("quiz-view", args=[quiz_id]))
 
@@ -2708,7 +2960,7 @@ def recalculate_quizzes(request):
     except (ValueError, TypeError, UnicodeDecodeError):
         return JsonResponse({"error": _("Invalid JSON")}, status=400)
     try:
-        select_all = parse_strict_bool(payload.get("select_all"))
+        select_all = parse_bool(payload.get("select_all"))
         lists = []
         for name in ("ids", "excluded_ids"):
             raw = payload.get(name, [])
@@ -2805,9 +3057,8 @@ def quiz_exceptional_opening(request, quiz_id):
 
 
 # Lesson Dashboard
-@capability_required(can_manage_content)
+@capability_required(can_view_content)
 def lesson_dashboard(request):   
-    user = request.user
     view = "lesson"
     try:
         selected_year, academic_years = select_content_academic_year(request)
@@ -2822,15 +3073,6 @@ def lesson_dashboard(request):
     )
     status_counts = content_status_counts(view, scope)
     subjects = _content_offering_filter_options(selected_year.pk)
-
-    logger.info(
-        "User %s filters lessons using %s name, academic year %s, %s course and %s status",
-        user,
-        scope["search"],
-        selected_year.pk,
-        scope["offering"],
-        scope["status"],
-    )
 
     context = {
         "name_value" : scope["search"],
@@ -2870,12 +3112,12 @@ def lesson_dashboard(request):
         "page_eyebrow": _("Curriculum"),
         "page_title": _("Lessons"),
         "page_description": _("Author lessons, attach media and control publication."),
-        "page_actions": [{
+        "page_actions": ([{
             "label": _("Create lesson"),
             "url": reverse("lesson-create"),
             "icon": "i-plus",
             "variant": "primary",
-        }],
+        }] if can_manage_content(request.user) else []),
     }
 
     return render_dashboard(request, lessons, view, context)
@@ -2895,7 +3137,7 @@ def _render_lesson_editor(request: HttpRequest, lesson: Lesson | None, form: Les
             "part_number": groups[index] if index < len(groups) else "",
         } for index, key in enumerate(keys)]
     else:
-        videos = json.loads(lesson.links or "[]") if lesson else []
+        videos = parse_lesson_links(lesson.links) if lesson else []
         if not isinstance(videos, list):
             videos = []
         videos = [
@@ -2950,7 +3192,7 @@ def _edit_lesson(request: HttpRequest, lesson: Lesson | None = None) -> HttpResp
         try:
             with transaction.atomic():
                 saved = Lesson.objects.select_for_update().get(pk=lesson.pk) if lesson else Lesson()
-                links = _lesson_links_from_form(request, json.loads(saved.links or "[]") if saved.pk else [])
+                links = _lesson_links_from_form(request, parse_lesson_links(saved.links) if saved.pk else [])
                 storage_keys = lesson_storage_keys(links)
                 if storage_keys:
                     lock_storage_namespace(*storage_keys)
@@ -2980,7 +3222,9 @@ def _edit_lesson(request: HttpRequest, lesson: Lesson | None = None) -> HttpResp
                     bool(saved.pk)
                     and previous_status == PublicationStatus.PUBLISHED
                     and saved.status == PublicationStatus.PUBLISHED
-                    and previous_notification_facts != current_notification_facts
+                    # A rename is a text refresh, not a new publication: keep
+                    # the event version so students are not re-announced.
+                    and previous_notification_facts[1:] != current_notification_facts[1:]
                 )
                 unpublish = (
                     bool(saved.pk)
@@ -3011,7 +3255,7 @@ def _edit_lesson(request: HttpRequest, lesson: Lesson | None = None) -> HttpResp
 def create_lesson(request):
     return _edit_lesson(request)
 
-@capability_required(can_manage_content)
+@capability_required(can_manage_media)
 def navigate_folder(request, folder_id=None):
     # Check if folders_only mode is requested (for upload_video page)
     folders_only = request.GET.get('folders_only', 'false').lower() == 'true'
@@ -3042,14 +3286,16 @@ def navigate_folder(request, folder_id=None):
 def update_lesson(request, lesson_id):
     return _edit_lesson(request, get_object_or_404(Lesson, pk=lesson_id))
 
-class DeleteLesson(LessonBaseView, DeleteView):
+class DeleteLesson(ProtectedDeleteMixin, LessonBaseView, DeleteView):
     def dispatch(self, request, *args, **kwargs):
         if not request.user.is_authenticated:
             return redirect(f"{LOGIN_URL}?next={request.get_full_path()}")
         if not can_delete_content(request.user):
             raise PermissionDenied
         return super(LessonBaseView, self).dispatch(request, *args, **kwargs)
+
     success_url = reverse_lazy("lesson-dashboard")
+    action = gettext_lazy("delete")
 
 def _media_job_lesson_target(lesson_id, part_id):
     if lesson_id in (None, ""):
@@ -3070,7 +3316,7 @@ def _media_api_required(view_func):
     def wrapper(request, *args, **kwargs):
         if not request.user.is_authenticated:
             return JsonResponse({"message": _("Authentication required.")}, status=401)
-        if not can_manage_content(request.user):
+        if not can_manage_media(request.user):
             return JsonResponse({"message": _("Unauthorized")}, status=403)
         return view_func(request, *args, **kwargs)
     return wrapper
@@ -3120,10 +3366,22 @@ def _media_job_ui_state(job, *, phase=None, now=None):
         and job.attempt_count - job.interrupted_count < MAX_MEDIA_ATTEMPTS
         and not job.staging_deleted_at
     )
+    attachment_retry_stale_before = timezone.now() - timedelta(
+        seconds=ATTACHMENT_RETRY_LEASE_SECONDS
+    )
     can_retry_attachment = bool(
         job.status == MediaProcessingStatus.SUCCEEDED
-        and job.attachment_status == MediaAttachmentStatus.FAILED
         and job.cleanup_status == MediaCleanupStatus.NOT_REQUESTED
+        and (
+            job.attachment_status == MediaAttachmentStatus.FAILED
+            or (
+                job.attachment_status == MediaAttachmentStatus.PENDING
+                and (
+                    job.last_heartbeat_at is None
+                    or job.last_heartbeat_at <= attachment_retry_stale_before
+                )
+            )
+        )
     )
     can_publish = bool(
         is_automation_job(job)
@@ -3333,7 +3591,10 @@ def media_job_create(request):
         files = payload["files"]
         if not files or len(files) > 100:
             raise ValidationError(_("Select between one and 100 files."))
-        folder = validate_requested_folder(payload.get("requested_folder", ""))
+        folder = canonical_academic_media_folder(
+            validate_requested_folder(payload.get("requested_folder", ""))
+        )
+        folder = validate_requested_folder(folder)
         default_lesson_id = payload.get("lesson_id")
         default_part_id = payload.get("part_id")
         default_lesson, default_part_id = _media_job_lesson_target(default_lesson_id, default_part_id)
@@ -3527,9 +3788,10 @@ def media_job_list(request):
         page_size = min(100, max(1, int(request.GET.get("page_size", "25"))))
     except (TypeError, ValueError):
         return JsonResponse({"message": _("Invalid pagination.")}, status=400)
-    queryset = MediaProcessingJob.objects.select_related("lesson", "created_by")
-    if getattr(getattr(request.user, "role", None), "role", None) != "admin":
-        queryset = queryset.filter(created_by=request.user)
+    queryset = media_jobs_visible_to(
+        request.user,
+        MediaProcessingJob.objects.select_related("lesson", "created_by"),
+    )
     paginator = Paginator(queryset, page_size)
     page = paginator.get_page(page_number)
     return JsonResponse({
@@ -3613,7 +3875,7 @@ def media_job_publish_retry(request, job_uuid):
         return JsonResponse({"message": _("Could not start publication. Please try again.")}, status=503)
     return JsonResponse({"job": _serialize_media_job(jobs[0]), "status": "queued"}, status=202)
 
-@capability_required(can_manage_content)
+@capability_required(can_manage_media)
 def upload_file(request):
     course_offerings = CourseOffering.objects.filter(
         academic_year_level__academic_year__is_active=True,
@@ -3654,7 +3916,7 @@ def upload_file(request):
     })
 
 
-@capability_required(can_manage_content)
+@capability_required(can_manage_media)
 def media_processing_status(request):
     """Render the SQL-paginated operational media-job status page."""
     status_filter = request.GET.get("status", "").strip()
@@ -3662,9 +3924,10 @@ def media_processing_status(request):
     valid_statuses = {value for value, _label in MediaProcessingStatus.choices}
     if status_filter not in valid_statuses:
         status_filter = ""
-    queryset = MediaProcessingJob.objects.select_related("lesson", "created_by").order_by("-created_at", "-pk")
-    if getattr(getattr(request.user, "role", None), "role", None) != "admin":
-        queryset = queryset.filter(created_by=request.user)
+    queryset = media_jobs_visible_to(
+        request.user,
+        MediaProcessingJob.objects.select_related("lesson", "created_by").order_by("-created_at", "-pk"),
+    )
 
     # Drawer fragment: one job peek for the shared right-hand drawer. The
     # trigger keeps a full-page fallback, and this endpoint applies the same
@@ -3683,10 +3946,7 @@ def media_processing_status(request):
         job = MediaProcessingJob.objects.select_related("lesson", "created_by").filter(
             public_id=job_uuid
         ).first()
-        if job is None or (
-            getattr(getattr(request.user, "role", None), "role", None) != "admin"
-            and job.created_by_id != request.user.pk
-        ):
+        if job is None or not job_is_visible_to(request.user, job):
             return HttpResponse(status=404)
         for key, value in _media_job_ui_state(job, now=timezone.now()).items():
             setattr(job, key, value)
@@ -3819,7 +4079,7 @@ def promotion_formula(request):
         ).prefetch_related("rules").first()
     preview_formula = formula
     if request.method == "POST":
-        if not request.user.role or request.user.role.role != "admin":
+        if not is_admin(request.user):
             raise PermissionDenied(_("Only administrators can save promotion formulas."))
         formula_form = PromotionFormulaForm(request.POST)
         rule_formset = PromotionRuleFormSet(request.POST, prefix="rules")
@@ -4040,15 +4300,16 @@ def promotion_formula(request):
             .first()
         )
 
-    # Scope size for the context strip: distinct students with an active
-    # enrollment in the selected scope, the same notion of "scope students"
-    # the attendance matrix uses.
+    # Scope size for the context strip: the same normal full-year roster the
+    # promotion preview and the attendance matrix use.
     scope_student_count = 0
     if selected_scope is not None:
         scope_student_count = (
             Enrollment.objects.filter(
-                course_offering__academic_year_level=selected_scope,
-                status=Enrollment.Status.ACTIVE,
+                academic_year_level=selected_scope,
+                status__in=READABLE_ENROLLMENT_STATUSES,
+                enrollment_type=Enrollment.Type.NORMAL,
+                course_offering__isnull=True,
             )
             .values("student_id")
             .distinct()
@@ -4108,7 +4369,7 @@ def promotion_formula(request):
         "result_override": result_override,
         "result_study_mode": result_study_mode,
         "result_grading_errors": result_grading_errors,
-        "is_formula_admin": bool(request.user.role and request.user.role.role == "admin"),
+        "is_formula_admin": is_admin(request.user),
         "is_aggregate_formula": bool(formula and formula.course_offering_id is None),
     })
 
@@ -4236,7 +4497,6 @@ def promotion_history(request):
 
 @capability_required(can_manage_content)
 def quiz_dashboard(request):   
-    user = request.user
     view = "quiz"
     try:
         selected_year, academic_years = select_content_academic_year(request)
@@ -4245,8 +4505,29 @@ def quiz_dashboard(request):
 
     scope = content_scope(request, year_id=selected_year.pk, view="quiz")
     quizzes = quiz_queryset(scope).annotate(
-        submissions_count=Count("grade", distinct=True),
-        question_count=Count("questions", distinct=True),
+        submissions_count=Coalesce(
+            Subquery(
+                Grade.objects.filter(quiz_id=OuterRef("pk"))
+                .values("quiz_id")
+                .annotate(total=Count("pk"))
+                .values("total")[:1],
+                output_field=IntegerField(),
+            ),
+            Value(0),
+        ),
+        question_count=Coalesce(
+            Subquery(
+                Question.objects.filter(
+                    quiz_id=OuterRef("pk"),
+                    removed_at__isnull=True,
+                )
+                .values("quiz_id")
+                .annotate(total=Count("pk"))
+                .values("total")[:1],
+                output_field=IntegerField(),
+            ),
+            Value(0),
+        ),
     ).select_related(
         "course_offering__course",
         "course_offering__academic_year_level__level",
@@ -4262,17 +4543,6 @@ def quiz_dashboard(request):
         subjects=subjects,
     )
     filter_fields.extend(_quiz_content_filter_fields(scope))
-
-    logger.info(
-        "User %s filters quizzes using %s name, academic year %s, %s course, %s level, %s quiz type and %s status",
-        user,
-        scope["search"],
-        selected_year.pk,
-        scope["offering"],
-        scope["level"],
-        scope["quiz_type"],
-        scope["status"],
-    )
 
     context = {
         "name_value" : scope["search"],
@@ -4324,20 +4594,19 @@ def quiz_dashboard(request):
         "page_description": _(
             "Build quizzes, review attempts and keep grading consistent."
         ),
-        "page_actions": [
-            {
-                "label": _("Create quiz"),
-                "url": reverse("quiz-create"),
-                "icon": "i-plus",
-                "variant": "primary",
-            },
-            {
-                "label": _("Import JSON"),
-                "url": f"{reverse('quiz-create')}?import=1",
-                "icon": "i-file",
-                "variant": "ghost",
-            },
-        ],
+    "page_actions": ([{
+            "label": _("Create quiz"),
+            "url": reverse("quiz-create"),
+            "icon": "i-plus",
+            "variant": "primary",
+        },
+        {
+            "label": _("Import JSON"),
+            "url": f"{reverse('quiz-create')}?import=1",
+            "icon": "i-file",
+            "variant": "ghost",
+        },
+    ] if can_manage_content(request.user) else []),
     }
 
     return render_dashboard(request, quizzes, view, context)
@@ -4366,6 +4635,50 @@ def quiz_json_preview(request):
         },
         "question_types": Question.QUESTION_TYPES,
     })
+
+
+def _question_answer_label(question: Question) -> str:
+    """Readable old answer text for the removal confirmation and removed list."""
+    payload = question.get_correct_answer_payload()
+    if isinstance(payload, dict):
+        return ", ".join(f"{left} = {right}" for left, right in payload.items())
+    if isinstance(payload, list):
+        return " -> ".join(str(item) for item in payload)
+    return str(payload or "")
+
+
+def _removal_question_rows(questions) -> list[dict]:
+    """Old question text/answer plus how many saved answers each one has."""
+    questions = list(questions)
+    if not questions:
+        return []
+    counts = dict(
+        Submission.objects.filter(question_id__in=[question.pk for question in questions])
+        .values_list("question_id")
+        .annotate(total=Count("pk"))
+    )
+    return [
+        {
+            "id": question.pk,
+            "title": question.title,
+            "type": question.get_question_type_display(),
+            "grade": question.grade,
+            "answer": _question_answer_label(question),
+            "submitted": counts.get(question.pk, 0),
+            "removed_at": question.removed_at,
+        }
+        for question in questions
+    ]
+
+
+def _posted_question_total(rows) -> int:
+    total = 0
+    for row in rows:
+        try:
+            total += int(row.get("grade") or 0)
+        except (TypeError, ValueError):
+            continue
+    return total
 
 
 def _rejected_quiz_context(request, key):
@@ -4398,7 +4711,9 @@ def _rejected_quiz_context(request, key):
                      "correct_answer": row.get("answer", ""), "answer_payload_json": row.get("answer", "")})
     return {**{key: fields.get(key, "") for key in ("quiz_name", "opening_date", "closing_date", "duration_minutes")}, "questions": rows, "selected_offering_id": fields.get("course_offering"),
             "selected_quiz_type_id": int(fields["quiz_type"]) if str(fields.get("quiz_type", "")).isdigit() else None,
-            "content_status": fields.get("status", PublicationStatus.DRAFT), "form_errors": True}
+            "content_status": fields.get("status", PublicationStatus.DRAFT), "form_errors": True,
+            "reminders_enabled": fields.get("reminders_enabled") == "on",
+            "posted_total": _posted_question_total(rows)}
 
 
 @capability_required(can_manage_content)
@@ -4419,6 +4734,7 @@ def create_quiz(request):
             "question_types" : Question.QUESTION_TYPES,
             "questions" : [],
             "duration_minutes": 0,
+            "reminders_enabled": True,
             "application_timezone": timezone_name(),
             "content_status" : PublicationStatus.DRAFT,
             "content_status_display" : PublicationStatus.DRAFT.label,
@@ -4463,6 +4779,7 @@ def create_quiz(request):
                 opening_date=opening_date,
                 closing_date=closing_date,
                 duration_minutes=duration_minutes,
+                reminders_enabled=request.POST.get("reminders_enabled") == "on",
                 publication_event_version=1 if publication_status == PublicationStatus.PUBLISHED else 0,
             )
             # Create Questions
@@ -4531,13 +4848,25 @@ def update_quiz(request, quiz_id):
                 "academic_year_level__level__ordering", "course__name",
                 "academic_year_level__academic_year__ordering", "pk",
             )
+            rejected_context = _rejected_quiz_context(request, f"rejected-quiz-{quiz_id}")
+            removal_confirmation = _removal_question_rows(
+                Question.objects.filter(
+                    pk__in=request.session.pop(f"quiz-removal-{quiz_id}", None) or [],
+                ).order_by("pk")
+            )
+            removed_questions = _removal_question_rows(
+                Question.objects.filter(quiz=quiz, removed_at__isnull=False).order_by("pk")
+            )
             return render_page(request, "quiz_form.html", "partials/quiz_form_content.html", {
                 "offering_groups" : offering_option_groups(course_offerings, include_year=True),
                 "selected_offering_id" : quiz.course_offering_id,
                 "selected_quiz_type_id" : quiz.quiz_type_id,
                 "quiz_types": QuizType.objects.filter(code__in=QUIZ_TYPE_CODES).order_by("code"),
                 "question_types" : Question.QUESTION_TYPES,
-                "questions" : [question.serialize() for question in quiz.questions.all()],
+                "questions" : [
+                    question.serialize()
+                    for question in quiz.questions.filter(removed_at__isnull=True)
+                ],
                 **quiz.serialize(),
                 "content_status" : quiz.status,
                 "content_status_display" : quiz.get_status_display(),
@@ -4550,7 +4879,11 @@ def update_quiz(request, quiz_id):
                 "quiz_import_max_bytes": MAX_PAYLOAD_BYTES,
                 "draft_saved": request.session.pop("saved_content_form", None) == f"quiz-{quiz_id}",
                 "application_timezone": timezone_name(),
-                **_rejected_quiz_context(request, f"rejected-quiz-{quiz_id}"),
+                **rejected_context,
+                "removal_confirmation": removal_confirmation,
+                "removal_confirmation_total": rejected_context.get("posted_total", 0),
+                "removed_questions": removed_questions,
+                "can_delete_removed_questions": can_delete_content(request.user),
             })
         except Http404:
             logger.error(f"Quiz with id : {quiz_id} is not found!")
@@ -4600,7 +4933,7 @@ def update_quiz(request, quiz_id):
             )
             if requested_closing_date <= requested_opening_date:
                 raise ValidationError(_("Closing date must be after opening date."))
-            requested_total_grade = quiz_data['total_grade']
+            requested_total_grade = quiz_data.get('total_grade', 0)
             quiz_type_id = request.POST.get("quiz_type")
             requested_quiz_type = get_object_or_404(QuizType, pk=quiz_type_id, code__in=QUIZ_TYPE_CODES)
             offering_id = request.POST.get("course_offering")
@@ -4619,7 +4952,10 @@ def update_quiz(request, quiz_id):
 
                 current_questions = {
                     question.pk: question
-                    for question in Question.objects.filter(quiz_id=quiz_id)
+                    for question in Question.objects.filter(
+                        quiz_id=quiz_id,
+                        removed_at__isnull=True,
+                    )
                 }
                 questions_obj = []
                 questions_exists = []
@@ -4659,6 +4995,38 @@ def update_quiz(request, quiz_id):
                             clamp_manual_ids.add(question_pk)
 
                 removed_ids = set(current_questions) - set(questions_id)
+                removal_choice = request.POST.get("removal_choice")
+                removed_with_submissions = []
+                if removed_ids:
+                    removal_counts = dict(
+                        Submission.objects.filter(question_id__in=removed_ids)
+                        .values_list("question_id")
+                        .annotate(total=Count("pk"))
+                    )
+                    removed_with_submissions = [
+                        question_pk
+                        for question_pk in removed_ids
+                        if removal_counts.get(question_pk)
+                    ]
+                if removed_with_submissions and removal_choice not in {"preserve", "delete"}:
+                    # Nothing is written yet. Restore the posted form with the
+                    # removed questions listed so the operator chooses.
+                    request.session[f"quiz-removal-{quiz_id}"] = removed_with_submissions
+                    error(
+                        request,
+                        _(
+                            "Some removed questions have submitted answers. "
+                            "Choose whether to preserve them for the old answers or delete them permanently."
+                        ),
+                        extra_tags="alert-warning",
+                    )
+                    return redirect(reverse("quiz-update", args=[quiz_id]))
+                if (
+                    removal_choice == "delete"
+                    and removed_with_submissions
+                    and not can_delete_content(request.user)
+                ):
+                    raise PermissionDenied
                 previous_status = quiz.status
                 previous_offering_id = quiz.course_offering_id
                 previous_opening_date = quiz.opening_date
@@ -4671,6 +5039,7 @@ def update_quiz(request, quiz_id):
                 quiz.status = publication_status
                 quiz.quiz_type = requested_quiz_type
                 quiz.course_offering = requested_offering
+                quiz.reminders_enabled = request.POST.get("reminders_enabled") == "on"
                 # Only a different offering, an extended closing date or a
                 # status change may announce the exam again. Renaming, retyping,
                 # re-grading or changing the duration refreshes the queued text
@@ -4689,8 +5058,31 @@ def update_quiz(request, quiz_id):
                     previous_status != PublicationStatus.PUBLISHED or announcement_scope_changed
                 ):
                     quiz.publication_event_version += 1
-                # Delete Removed Questions
-                Question.objects.filter(quiz=quiz).exclude(pk__in=questions_id).delete()
+                # Removed questions with saved answers are archived (hidden from
+                # later attempts, kept for the old answer review, excluded from
+                # totals) unless an administrator explicitly deletes them.
+                if removed_ids:
+                    if removal_choice == "delete" and removed_with_submissions:
+                        list(
+                            Question.objects.select_for_update()
+                            .filter(pk__in=removed_ids)
+                            .values_list("pk", flat=True)
+                        )
+                        Submission.objects.filter(question_id__in=removed_ids).delete()
+                        Question.objects.filter(pk__in=removed_ids).delete()
+                    else:
+                        preserved_ids = set(
+                            Submission.objects.filter(question_id__in=removed_ids)
+                            .values_list("question_id", flat=True)
+                            .distinct()
+                        )
+                        if preserved_ids:
+                            Question.objects.filter(pk__in=preserved_ids).update(
+                                removed_at=timezone.now(),
+                            )
+                        plain_ids = removed_ids - preserved_ids
+                        if plain_ids:
+                            Question.objects.filter(pk__in=plain_ids).delete()
 
                 # Update Current Questions
                 Question.objects.bulk_update(questions_exists, ["title", "correct_answer", "question_type", "choices", "config", "grade", "auto_grade"])
@@ -4698,13 +5090,19 @@ def update_quiz(request, quiz_id):
                 # Current New Questions
                 Question.objects.bulk_create(questions_obj)
                 quiz.save()
-                if regrade_ids or removed_ids:
+
+            # Regrade after the definition transaction commits: each batch
+            # commits on its own instead of holding the Quiz row for the run.
+            if regrade_ids or removed_ids:
+                try:
                     regrade_quiz_submissions(
                         quiz_id,
                         regrade_ids,
                         reset_manual_ids=reset_manual_ids,
                         clamp_manual_ids=clamp_manual_ids,
                     )
+                except Exception:
+                    logger.exception("Quiz %s was saved but its regrade failed", quiz_id)
                 # Refresh only pending opening events when their copied exam
                 # facts change; already-delivered messages remain historical.
                 if publication_status == PublicationStatus.PUBLISHED and previous_status != PublicationStatus.PUBLISHED:
@@ -4729,6 +5127,7 @@ def update_quiz(request, quiz_id):
                 len(questions_exists),
             )
             request.session.pop(f"rejected-quiz-{quiz_id}", None)
+            request.session.pop(f"quiz-removal-{quiz_id}", None)
             request.session["saved_content_form"] = f"quiz-{quiz_id}"
             success(request, _("Quiz is updated successfully"), extra_tags="alert-success") # Translate
 
@@ -4748,14 +5147,16 @@ def update_quiz(request, quiz_id):
         
         return redirect(reverse("quiz-update", args=[quiz_id]))
 
-class DeleteQuiz(QuizBaseView, DeleteView):
+class DeleteQuiz(ProtectedDeleteMixin, QuizBaseView, DeleteView):
     def dispatch(self, request, *args, **kwargs):
         if not request.user.is_authenticated:
             return redirect(f"{LOGIN_URL}?next={request.get_full_path()}")
         if not can_delete_content(request.user):
             raise PermissionDenied
         return super(QuizBaseView, self).dispatch(request, *args, **kwargs)
+
     success_url = reverse_lazy("lesson-dashboard")
+    action = gettext_lazy("delete")
 
 # Submission Dashboard
 def _queue_quiz_export(request, quiz_id, kind):
@@ -4796,9 +5197,10 @@ def export_quiz_summary_csv(request, quiz_id):
 def export_submission_csv(request, grade_id):
     return export_single_submission_to_csv(grade_id)
 
-def _grade_matrix_request_state(request):
-    academic_year_id = request.GET.get("academic_year")
-    level_id = request.GET.get("level")
+def _grade_matrix_request_state(request, params=None):
+    params = request.GET if params is None else params
+    academic_year_id = params.get("academic_year")
+    level_id = params.get("level")
     selected_year_id = int(academic_year_id) if academic_year_id and academic_year_id.isdigit() else None
     selected_level_id = int(level_id) if level_id and level_id.isdigit() else None
     years, selected_year, levels, selected_scope = grade_matrix_selection(
@@ -4806,14 +5208,14 @@ def _grade_matrix_request_state(request):
         level_id=selected_level_id,
     )
 
-    course_value = request.GET.get("course", "").strip()
+    course_value = params.get("course", "").strip()
     selected_course_id = int(course_value) if course_value.isdigit() else None
     course_options = grade_matrix_courses(selected_scope)
     valid_course_ids = {course["id"] for course in course_options}
     if selected_course_id not in valid_course_ids:
         selected_course_id = None
 
-    name = request.GET.get("name", "").strip()[:100]
+    name = params.get("name", "").strip()[:100]
     return {
         "years": years,
         "selected_year": selected_year,
@@ -4825,34 +5227,41 @@ def _grade_matrix_request_state(request):
     }
 
 
+@require_http_methods(["GET", "POST"])
 @capability_required(can_view_reports)
 def export_grades_matrix_xlsx(request):
-    state = _grade_matrix_request_state(request)
-    selected_scope = state["selected_scope"]
-    selected_course_id = state["selected_course_id"]
-    courses = (
-        state["course_options"]
-        if selected_course_id is None
-        else grade_matrix_courses(selected_scope, course_id=selected_course_id)
+    if request.method != "POST":
+        # The matrix is population-sized; the durable export job owns the only
+        # workbook path and the page submits a CSRF-protected POST.
+        return HttpResponse(_("Start the grades export from the matrix page."), status=400)
+    state = _grade_matrix_request_state(request, request.POST)
+    try:
+        job = enqueue_grades_matrix_export(
+            actor=request.user,
+            scope=state["selected_scope"],
+            course_id=state["selected_course_id"],
+            name=state["name_value"],
+            language=translation.get_language() or "ar",
+        )
+    except ValidationError as exc:
+        return HttpResponse("; ".join(exc.messages), status=400)
+    try:
+        enqueue_admin_operation(job.pk, queue="admin")
+    except Exception:
+        logger.warning("grades matrix export awaits worker recovery", exc_info=True)
+    messages.success(
+        request,
+        _("Grades export was queued. The download link appears here when it is ready."),
     )
-    offering_ids = tuple(course["offering_id"] for course in courses)
-    students = grade_matrix_student_queryset(
-        selected_scope,
-        name=state["name_value"],
-        course_offering_ids=offering_ids if selected_course_id else (),
-    )
-    workbook = grade_matrix_workbook(students, courses)
-    response = FileResponse(
-        workbook,
-        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    )
-    safe_name = _safe_filename(
-        f"{state['selected_year'].name}-{selected_scope.level.display_name}"
-    )
-    response["Content-Disposition"] = (
-        f'attachment; filename="grades_{safe_name}_{timezone.now().strftime("%Y%m%d_%H%M%S")}.xlsx"'
-    )
-    return response
+    query = {
+        "academic_year": state["selected_year"].pk,
+        "level": state["selected_scope"].level_id,
+    }
+    if state["selected_course_id"]:
+        query["course"] = state["selected_course_id"]
+    if state["name_value"]:
+        query["name"] = state["name_value"]
+    return redirect(f"{reverse('grades-matrix-dashboard')}?{urlencode(query)}")
 
 
 @capability_required(can_view_reports)
@@ -4893,6 +5302,17 @@ def grades_matrix_dashboard(request):
         }
         for level in state["levels"]
     ]
+    export_job = (
+        AdminOperationJob.objects.filter(
+            actor=request.user,
+            kind=AdminOperationJob.Kind.GRADES_MATRIX_EXPORT,
+            conflict_key=grades_matrix_export_conflict_key(
+                selected_scope, selected_course_id, state["name_value"]
+            ),
+        )
+        .order_by("-created_at")
+        .first()
+    )
 
     context = {
         "title": _("Grades matrix"),
@@ -4906,6 +5326,13 @@ def grades_matrix_dashboard(request):
         "quiz_count": sum(len(course["quizzes"]) for course in matrix_courses),
         "total_matrix_columns": 1 + sum(course["detail_span"] for course in matrix_courses),
         "active_year": state["selected_year"].is_active,
+        "grade_export_job": export_job,
+        "grade_export_status_url": (
+            reverse("admin-operation-status", args=[export_job.pk]) if export_job else ""
+        ),
+        "grade_export_download_url": (
+            reverse("admin-operation-download", args=[export_job.pk]) if export_job else ""
+        ),
     }
     return render_page(request, "yearly_transcript_dashboard.html", "partials/grade_matrix_content.html", context)
 
@@ -4941,25 +5368,38 @@ def payments_matrix_dashboard(request):
             row["receipt_url"] = None
             row["download_url"] = None
 
-    level_counts = {
-        level.pk: payment_matrix_student_queryset(level).count()
-        for level in levels
-    }
+    level_counts = dict(
+        User.objects.filter(
+            role__role="student",
+            enrollments__academic_year_level__in=levels,
+            enrollments__status__in=READABLE_ENROLLMENT_STATUSES,
+        )
+        .values("enrollments__academic_year_level_id")
+        .annotate(count=Count("pk", distinct=True))
+    )
     level_tabs = [
         {
             "level_id": level.level_id,
             "name": level.level.display_name,
-            "student_count": level_counts[level.pk],
+            "student_count": level_counts.get(level.pk, 0),
             "selected": level.pk == selected_scope.pk,
         }
         for level in levels
     ]
-    # One aggregate replaces three population COUNTs on every render.
-    payment_counts = all_students.aggregate(
-        all_count=Count("pk"),
-        paid_count=Count("pk", filter=Q(payment_uploaded=True)),
-        unpaid_count=Count("pk", filter=Q(payment_uploaded=False)),
+    # One aggregate, cached for a minute: rerenders and tab changes reuse it
+    # while the page itself still runs the bounded roster query.
+    cache_key = (
+        f"payment-matrix-counts:v2:{selected_scope.pk}:"
+        f"{normalize_search_text(name_value)}"
     )
+    payment_counts = cache.get(cache_key)
+    if payment_counts is None:
+        payment_counts = all_students.aggregate(
+            all_count=Count("pk"),
+            paid_count=Count("pk", filter=Q(payment_uploaded=True)),
+            unpaid_count=Count("pk", filter=Q(payment_uploaded=False)),
+        )
+        cache.set(cache_key, payment_counts, 60)
     context = {
         "title": _("Payments matrix"),
         "years": years,
@@ -5034,7 +5474,6 @@ def submission_dashboard(request, quiz_id):
 
     min_grade = grade_bound(request.GET.get("min-grade", 0), 0)
     max_grade = grade_bound(request.GET.get("max-grade", quiz.total_grade), quiz.total_grade)
-    user = request.user
     view = "submission"
     query = Q(quiz_id=quiz_id)
     if name:
@@ -5048,15 +5487,6 @@ def submission_dashboard(request, quiz_id):
     if year:
         query &= Q(submitted_at__year=int(year))
     query &= Q(total_grade__gte=min_grade, total_grade__lte=max_grade)
-
-    logger.info(
-        "User %s filters quiz submissions (search=%s, year=%s, grades=%s-%s)",
-        user,
-        bool(name),
-        year or "all",
-        min_grade,
-        max_grade,
-    )
 
     grades = (
         Grade.objects.filter(query)
@@ -5232,6 +5662,12 @@ def submission_user(request, quiz_id, user_id):
                             _("The grading form contains a question that does not belong to this submission.")
                         )
                         continue
+                    if (
+                        question_submission.question is None
+                        or question_submission.question.removed_at is not None
+                    ):
+                        validation_errors.append(_("A removed question cannot be graded."))
+                        continue
                     try:
                         manual_grade = int(question["manual_grade"])
                     except (TypeError, ValueError):
@@ -5253,23 +5689,14 @@ def submission_user(request, quiz_id, user_id):
                     corrections.append((question_submission, manual_grade))
 
                 if not validation_errors:
-                    for question_submission, manual_grade in corrections:
-                        question_submission.assign_grade(True, manual_grade)
-                    Submission.objects.bulk_update(
-                        [item for item, _value in corrections], ["is_graded", "grade"]
-                    )
-                    grade.total_grade = Submission.objects.filter(
-                        user_id=user_id,
-                        question__quiz_id=quiz_id,
-                    ).aggregate(total=Sum("grade"))["total"] or 0
-                    grade.save(update_fields=["total_grade"])
+                    total_grade = regrade_submission(grade, corrections)
                     modified_count = len(corrections)
                     logger.info(
                         "Grades updated for quiz=%s user=%s questions=%s total=%s",
                         quiz_id,
                         user_id,
                         modified_count,
-                        grade.total_grade,
+                        total_grade,
                     )
         except Exception:
             logger.exception(
@@ -5392,7 +5819,7 @@ def _storage_delete_reference_conflict(file_key: str) -> JsonResponse | None:
     return None
 
 
-@capability_required(can_delete_content)
+@capability_required(can_manage_media)
 def api_delete_file(request):
     """
     API endpoint to delete a single file from R2
@@ -5467,7 +5894,7 @@ def api_delete_file(request):
         )
         return JsonResponse({'error': _('Failed to delete file')}, status=500)
 
-@capability_required(can_delete_content)
+@capability_required(can_manage_media)
 def api_delete_m3u8_file(request):
     """
     API endpoint to delete an m3u8 file and all its related .ts segment files.
@@ -5529,7 +5956,7 @@ def api_delete_m3u8_file(request):
         )
         return JsonResponse({'error': _('Failed to delete file')}, status=500)
 
-@capability_required(can_delete_content)
+@capability_required(can_manage_media)
 def api_delete_files_batch(request):
     """
     API endpoint to delete multiple files in batch.
@@ -5622,7 +6049,7 @@ def api_delete_files_batch(request):
         )
         return JsonResponse({'error': _('Failed to delete file')}, status=500)
 
-@capability_required(can_manage_content)
+@capability_required(can_manage_media)
 def api_rename_file(request):
     """Queue a tracked R2 rename so large moves do not hold an HTTP request."""
     if request.method != 'POST':
@@ -5708,7 +6135,7 @@ def api_rename_file(request):
         return JsonResponse({'error': _('Could not start the rename. Please try again.')}, status=503)
 
 
-@capability_required(can_manage_content)
+@capability_required(can_manage_media)
 def api_move_file(request):
     """
     API endpoint to move a file to a different folder
@@ -5761,10 +6188,10 @@ def api_move_file(request):
     except ValidationError as exc:
         return JsonResponse({'error': "; ".join(exc.messages)}, status=409)
     except Exception as e:
-        logger.error(f"Error moving file: {str(e)}")
-        return JsonResponse({'error': str(e)}, status=500)
+        logger.error("Storage request failed (move): %s", type(e).__name__)
+        return JsonResponse({'error': _('An error occurred while processing the request.')}, status=500)
 
-@capability_required(can_manage_content)
+@capability_required(can_manage_media)
 def api_create_folder(request):
     """
     API endpoint to create a new folder
@@ -5779,7 +6206,12 @@ def api_create_folder(request):
         
         if not folder_path:
             return JsonResponse({'error': _('Folder path required')}, status=400)
-        if not isinstance(folder_path, str) or not user_may_manage_storage_key(request.user, folder_path):
+        if not isinstance(folder_path, str):
+            return JsonResponse({'error': _('Invalid folder path')}, status=400)
+        folder_path = folder_path.rstrip("/")
+        if not R2_MANAGER._is_safe_object_key(folder_path):
+            return JsonResponse({'error': _('Invalid folder path')}, status=400)
+        if not user_may_manage_storage_key(request.user, folder_path):
             return JsonResponse(
                 {'error': _('You do not have permission to manage this storage key.')},
                 status=403,
@@ -5797,10 +6229,10 @@ def api_create_folder(request):
     except ValidationError as exc:
         return JsonResponse({'error': "; ".join(exc.messages)}, status=409)
     except Exception as e:
-        logger.error(f"Error creating folder: {str(e)}")
-        return JsonResponse({'error': str(e)}, status=500)
+        logger.error("Storage request failed (create folder): %s", type(e).__name__)
+        return JsonResponse({'error': _('An error occurred while processing the request.')}, status=500)
 
-@capability_required(can_delete_content)
+@capability_required(can_manage_media)
 def api_delete_folder(request):
     """
     API endpoint to delete a folder
@@ -5815,7 +6247,7 @@ def api_delete_folder(request):
             return JsonResponse({'error': _('Invalid folder request')}, status=400)
         folder_path = data.get('folder_path')
         try:
-            recursive = parse_strict_bool(data.get('recursive'))
+            recursive = parse_bool(data.get('recursive'))
         except ValueError:
             return JsonResponse({'error': _('Invalid folder request')}, status=400)
         
@@ -5891,10 +6323,10 @@ def api_delete_folder(request):
     except ValidationError as exc:
         return JsonResponse({'error': "; ".join(exc.messages)}, status=409)
     except Exception as e:
-        logger.error(f"Error deleting folder: {str(e)}")
-        return JsonResponse({'error': str(e)}, status=500)
+        logger.error("Storage request failed (delete folder): %s", type(e).__name__)
+        return JsonResponse({'error': _('An error occurred while processing the request.')}, status=500)
 
-@capability_required(can_manage_content)
+@capability_required(can_manage_media)
 def api_get_file_metadata(request):
     """
     API endpoint to get file metadata
@@ -5922,11 +6354,11 @@ def api_get_file_metadata(request):
             return JsonResponse({'error': _('File not found')}, status=404)
     
     except Exception as e:
-        logger.error(f"Error getting file metadata: {str(e)}")
-        return JsonResponse({'error': str(e)}, status=500)
+        logger.error("Storage request failed (metadata): %s", type(e).__name__)
+        return JsonResponse({'error': _('An error occurred while processing the request.')}, status=500)
 
 @require_http_methods(["GET", "POST"])
-@capability_required(can_manage_content)
+@capability_required(can_manage_media)
 def api_get_storage_stats(request):
     prefix = request.GET.get("prefix", "").strip()
     if len(prefix) > 1024 or (prefix and not R2_MANAGER._is_safe_object_key(prefix.rstrip("/"))):
@@ -5965,7 +6397,7 @@ def api_get_storage_stats(request):
     response["Cache-Control"] = "no-store"
     return response
 
-@capability_required(can_manage_content)
+@capability_required(can_manage_media)
 def api_search_files(request):
     """
     API endpoint to search for files (recursive under the given prefix)
@@ -6014,8 +6446,8 @@ def api_search_files(request):
         })
     
     except Exception as e:
-        logger.error(f"Error searching files: {str(e)}")
-        return JsonResponse({'error': str(e)}, status=500)
+        logger.error("Storage request failed (search): %s", type(e).__name__)
+        return JsonResponse({'error': _('An error occurred while processing the request.')}, status=500)
 
 def api_quiz_status(request, offering_id):
     """
@@ -6054,7 +6486,7 @@ def api_quiz_status(request, offering_id):
         logger.exception("api_quiz_status_failed")
         return JsonResponse({"error": _("Server error.")}, status=500)
 
-@capability_required(can_manage_content)
+@capability_required(can_manage_media)
 def api_list_files(request):
     """
     API endpoint to list files with filtering
@@ -6102,10 +6534,10 @@ def api_list_files(request):
         })
     
     except Exception as e:
-        logger.error(f"Error listing files: {str(e)}")
-        return JsonResponse({'error': str(e)}, status=500)
+        logger.error("Storage request failed (list): %s", type(e).__name__)
+        return JsonResponse({'error': _('An error occurred while processing the request.')}, status=500)
 
-@capability_required(can_manage_content)
+@capability_required(can_manage_media)
 def api_download_file(request):
     """
     API endpoint to generate download URL for a file
@@ -6125,14 +6557,14 @@ def api_download_file(request):
         return redirect(download_url)
     
     except Exception as e:
-        logger.error(f"Error generating download URL: {str(e)}")
-        return JsonResponse({'error': str(e)}, status=500)
+        logger.error("Storage request failed (download URL): %s", type(e).__name__)
+        return JsonResponse({'error': _('An error occurred while processing the request.')}, status=500)
 
 # ============================================================================
 # R2 MANAGEMENT DASHBOARD VIEW
 # ============================================================================
 
-@capability_required(can_manage_content)
+@capability_required(can_manage_media)
 def r2_management_dashboard(request):
     """
     Main R2 management dashboard view
@@ -6194,6 +6626,23 @@ def r2_management_dashboard(request):
 # PHASE 3 - Student Applications
 # ============================================================================
 
+def _signup_rate_limited(request) -> bool:
+    """Bound anonymous applications per client address.
+
+    Signup must stay available when Redis is down, so this limiter fails open;
+    the Nginx request-body cap is the resource guard that always applies.
+    """
+    key = f"signup:ip:{client_ip(request) or 'unknown'}"
+    try:
+        if cache.add(key, 1, timeout=3600):
+            return False
+        count = cache.incr(key)
+        return count is not None and count > 10
+    except Exception:  # noqa: BLE001 - availability beats the soft limit
+        logger.warning("signup throttle unavailable")
+        return False
+
+
 def signup(request):
     if request.user.is_authenticated:
         return redirect("view-profile")
@@ -6226,6 +6675,11 @@ def signup(request):
         page_subtitle = _("Fill in your details to apply")
     copy = get_institute_copy(translation.get_language(), "courses")["copy"]
     if request.method == "POST":
+        if _signup_rate_limited(request):
+            return HttpResponse(
+                _("Too many applications from this connection. Try again later."),
+                status=429,
+            )
         form = SignupForm(request.POST, request.FILES)
         if form.is_valid():
             user = None
@@ -6344,20 +6798,25 @@ def _applications_dashboard_context(request):
     ]
     if status_filter == "all":
         users = User.objects.filter(
-            Q(application_status__in=["pending", "active", "declined"])
+            Q(application_status__in=["pending", "active", "declined"]),
+            role__role="student",
         ).only(
             "id", "username", "first_name", "last_name", "phone", "city",
             "application_status", "study_mode", "date_joined",
         ).order_by(*application_order)
     elif status_filter in ("pending", "active", "declined"):
-        users = User.objects.filter(application_status=status_filter).only(
+        users = User.objects.filter(
+            application_status=status_filter,
+            role__role="student",
+        ).only(
             "id", "username", "first_name", "last_name", "phone", "city",
             "application_status", "study_mode", "date_joined",
         ).order_by(*application_order)
     else:
         status_filter = "all"
         users = User.objects.filter(
-            Q(application_status__in=["pending", "active", "declined"])
+            Q(application_status__in=["pending", "active", "declined"]),
+            role__role="student",
         ).only(
             "id", "username", "first_name", "last_name", "phone", "city",
             "application_status", "study_mode", "date_joined",
@@ -6374,7 +6833,8 @@ def _applications_dashboard_context(request):
     # population with the status filter removed, so every tab count equals the
     # destination list count.
     counts_base = User.objects.filter(
-        application_status__in=["pending", "active", "declined"]
+        application_status__in=["pending", "active", "declined"],
+        role__role="student",
     )
     if application_search:
         counts_base = counts_base.filter(_application_search_query(application_search))
@@ -6411,12 +6871,12 @@ def _applications_dashboard_context(request):
         "page_description": _(
             "Review applications, record decisions and open the student record."
         ),
-        "page_actions": [{
+        "page_actions": ([{
             "label": _("Signup Settings"),
             "url": reverse("signup-settings"),
             "icon": "i-settings",
             "variant": "ghost",
-        }],
+        }] if can_manage_releases(request.user) else []),
         "breadcrumb_items": generate_breadcrumb([
             (_("Admin"), reverse("admin-panel")),
             (_("Applications"), None),
@@ -6442,7 +6902,7 @@ def applications_dashboard(request):
         _applications_dashboard_context(request),
     )
 
-@capability_required(can_manage_applications)
+@capability_required(can_manage_releases)
 def signup_settings(request):
     """Admin control over the public signup form and the acceptance intake scope."""
     settings_row = SignupSettings.load()
@@ -6497,6 +6957,18 @@ def quiz_settings(request):
     )
 
 
+def _restrict_application_form(form, actor):
+    """Staff decide applications but do not read or change contact PII or account settings."""
+    if is_admin(actor):
+        return form
+    for field_name in (
+        "phone", "priest_name", "priest_phone", "church", "identity_number",
+        "role", "is_active", "time_zone", "study_mode_override",
+    ):
+        form.fields.pop(field_name, None)
+    return form
+
+
 @capability_required(can_manage_applications)
 def application_review(request, user_id):
     user = get_object_or_404(User, pk=user_id)
@@ -6505,7 +6977,7 @@ def application_review(request, user_id):
         original_status = user.application_status
         original_role_id = user.role_id
         original_is_active = user.is_active
-        form = ApplicationAdminForm(request.POST, None, instance=user)
+        form = _restrict_application_form(ApplicationAdminForm(request.POST, None, instance=user), request.user)
         document_rejection = body_upload_rejection(request, tuple(APPLICATION_DOCUMENT_FIELDS))
         if document_rejection:
             form.add_error(None, document_rejection)
@@ -6580,7 +7052,7 @@ def application_review(request, user_id):
                     rollback_staged_application_documents(staged, CLOUD_CLIENT, bucket_name)
                 raise
     else:
-        form = ApplicationAdminForm(instance=user)
+        form = _restrict_application_form(ApplicationAdminForm(instance=user), request.user)
 
     if request.method == "POST":
         user.refresh_from_db()
@@ -6621,6 +7093,7 @@ def application_review(request, user_id):
             "variant": "ghost",
         }],
         "COURSE_LEVELS": Level.objects.order_by("ordering"),
+        "show_contact_pii": is_admin(request.user),
     }
     return render_page(
         request,
@@ -6648,6 +7121,36 @@ def _delete_user_storage(document_keys: list[str], telegram_keys: list[str]) -> 
             logger.exception("Could not delete Telegram attachments after user deletion")
 
 
+def _user_storage_keys(user) -> tuple[list[str], list[str]]:
+    """Collect the private keys owned by one account (documents + Telegram)."""
+    document_keys = [
+        key for key in (
+            user.identity_front_key,
+            user.identity_back_key,
+            user.payment_key,
+            user.profile_image_key,
+            user.identity_front_preview_key,
+            user.identity_back_preview_key,
+            user.payment_preview_key,
+            user.profile_image_preview_key,
+        ) if key
+    ]
+    document_keys.extend(
+        key
+        for receipt_key, preview_key in AcademicPayment.objects.filter(
+            student_id=user.pk
+        ).values_list("receipt_key", "receipt_preview_key")
+        for key in (receipt_key, preview_key)
+        if key
+    )
+    telegram_keys = list(
+        TelegramAttachment.objects.filter(
+            message__conversation__user_id=user.pk,
+        ).exclude(r2_key="").values_list("r2_key", flat=True)
+    )
+    return document_keys, telegram_keys
+
+
 @capability_required(can_manage_applications)
 @require_POST
 def application_delete(request, user_id):
@@ -6657,38 +7160,22 @@ def application_delete(request, user_id):
         return redirect("applications-dashboard")
     document_keys = []
     telegram_keys = []
+    has_history = False
     try:
         with transaction.atomic():
             user = User.objects.select_for_update().get(pk=user_id)
-            document_keys = [
-                key for key in (
-                    user.identity_front_key,
-                    user.identity_back_key,
-                    user.payment_key,
-                    user.profile_image_key,
-                    user.identity_front_preview_key,
-                    user.identity_back_preview_key,
-                    user.payment_preview_key,
-                    user.profile_image_preview_key,
-                ) if key
-            ]
-            document_keys.extend(
-                key
-                for receipt_key, preview_key in AcademicPayment.objects.filter(student_id=user.pk).values_list(
-                    "receipt_key", "receipt_preview_key"
+            # Academic history is never destroyed by an application action.
+            # Accounts that own records are deactivated; the records stay
+            # readable and the superuser erase path is the only way out.
+            has_history = account_has_history(user.pk)
+            if has_history:
+                deactivate_account(user)
+            else:
+                document_keys, telegram_keys = _user_storage_keys(user)
+                user.delete()
+                transaction.on_commit(
+                    lambda: _delete_user_storage(document_keys, telegram_keys)
                 )
-                for key in (receipt_key, preview_key)
-                if key
-            )
-            telegram_keys = list(
-                TelegramAttachment.objects.filter(
-                    message__conversation__user_id=user.pk,
-                ).exclude(r2_key="").values_list("r2_key", flat=True)
-            )
-            user.delete()
-            transaction.on_commit(
-                lambda: _delete_user_storage(document_keys, telegram_keys)
-            )
     except User.DoesNotExist:
         messages.error(request, _("The application no longer exists."))
         return redirect("applications-dashboard")
@@ -6696,6 +7183,12 @@ def application_delete(request, user_id):
         messages.error(
             request,
             _("This user cannot be permanently deleted because other records depend on the account."),
+        )
+        return redirect("applications-dashboard")
+    if has_history:
+        messages.warning(
+            request,
+            _("This account owns academic history, so it was deactivated instead of deleted. All records remain available."),
         )
         return redirect("applications-dashboard")
     messages.success(request, _("The application and student account were permanently deleted."))
@@ -6973,12 +7466,13 @@ def bulk_application_decision(request):
     application_search = str(selection.get("search", "")).strip()[:100]
 
     try:
-        select_all = parse_strict_bool(data.get("select_all"))
+        select_all = parse_bool(data.get("select_all"))
     except ValueError:
         return JsonResponse({"error": _("Invalid selection flags.")}, status=400)
     if select_all:
         selection_queryset = User.objects.filter(
             application_status__in=status_filter,
+            role__role="student",
         ).exclude(pk__in=excluded_ids).order_by("pk")
         if application_search:
             selection_queryset = selection_queryset.filter(_application_search_query(application_search))
@@ -7003,6 +7497,7 @@ def bulk_application_decision(request):
         expected_queryset = User.objects.filter(
             pk__in=chunk,
             application_status__in=status_filter,
+            role__role="student",
         )
         if application_search:
             expected_queryset = expected_queryset.filter(
@@ -7080,7 +7575,7 @@ def duplicate_quiz(request, quiz_id):
     offering_id = request.POST.get("course_offering_id")
     target_offering = get_object_or_404(CourseOffering, pk=offering_id) if offering_id else quiz.course_offering
     with transaction.atomic():
-        questions = list(quiz.questions.all())
+        questions = list(quiz.questions.filter(removed_at__isnull=True))
         quiz.pk = None
         quiz.course_offering = target_offering
         quiz.status = PublicationStatus.DRAFT
@@ -7148,15 +7643,57 @@ def copy_course_offerings(request):
             for error in field_errors:
                 messages.error(request, error)
     target = request.POST.get("target_year_level")
-    return redirect(f"{reverse('academic-setup')}?scope={target}" if target else "academic-setup")
+    if target and target.isascii() and target.isdigit():
+        return redirect(f"{reverse('academic-setup')}?scope={target}")
+    return redirect("academic-setup")
 
-@capability_required(can_manage_content)
+@capability_required(can_view_academic_setup)
 def levels_dashboard(request):
     levels = Level.objects.order_by("ordering").annotate(
-        year_count=Count("year_links__academic_year", distinct=True),
-        offering_count=Count("year_links__course_offerings", distinct=True),
-        course_count=Count("courses", distinct=True),
-        enrollment_count=Count("year_links__enrollments", distinct=True),
+        year_count=Coalesce(
+            Subquery(
+                AcademicYearLevel.objects.filter(level_id=OuterRef("pk"))
+                .values("level_id")
+                .annotate(total=Count("academic_year_id", distinct=True))
+                .values("total")[:1],
+                output_field=IntegerField(),
+            ),
+            Value(0),
+        ),
+        offering_count=Coalesce(
+            Subquery(
+                CourseOffering.objects.filter(
+                    academic_year_level__level_id=OuterRef("pk")
+                )
+                .values("academic_year_level__level_id")
+                .annotate(total=Count("pk"))
+                .values("total")[:1],
+                output_field=IntegerField(),
+            ),
+            Value(0),
+        ),
+        course_count=Coalesce(
+            Subquery(
+                Course.objects.filter(level_id=OuterRef("pk"))
+                .values("level_id")
+                .annotate(total=Count("pk"))
+                .values("total")[:1],
+                output_field=IntegerField(),
+            ),
+            Value(0),
+        ),
+        enrollment_count=Coalesce(
+            Subquery(
+                Enrollment.objects.filter(
+                    academic_year_level__level_id=OuterRef("pk")
+                )
+                .values("academic_year_level__level_id")
+                .annotate(total=Count("pk"))
+                .values("total")[:1],
+                output_field=IntegerField(),
+            ),
+            Value(0),
+        ),
     )
     level_list = []
     for entry in levels:
@@ -7236,7 +7773,17 @@ def level_delete(request, level):
         messages.success(request, _("Level %(level)d deleted.") % {"level": level})
     return redirect("levels-dashboard")
 
-@capability_required(can_manage_academic_setup)
+def _academic_year_draft_form_data(draft):
+    """Rebuild a QueryDict so multi-select draft values survive a round trip."""
+    if not draft:
+        return None
+    data = QueryDict("", mutable=True)
+    for key, values in draft.items():
+        data.setlist(key, values if isinstance(values, list) else [values])
+    return data
+
+
+@capability_required(can_view_academic_setup)
 def academic_setup(request):
     search = request.GET.get("q", "").strip()
     active_filter = request.GET.get("active", "all")
@@ -7249,10 +7796,31 @@ def academic_setup(request):
         years = years.filter(is_active=False)
     else:
         active_filter = "all"
-    year_page_obj = Paginator(years, 10).get_page(request.GET.get("page", 1))
+    year_paginator = Paginator(years, 10)
+    # A failed create/edit re-renders the submitted values exactly once, on the
+    # page that holds the edited year; never leave a stale draft in the session.
+    edit_draft = request.session.pop("academic_year_edit_draft", None)
+    requested_page = request.GET.get("page", 1)
+    if edit_draft is not None:
+        draft_year = AcademicYear.objects.filter(pk=edit_draft["year_id"]).first()
+        if draft_year is None or not years.filter(pk=draft_year.pk).exists():
+            edit_draft = None
+        else:
+            preceding_years = years.filter(
+                Q(ordering__lt=draft_year.ordering)
+                | (Q(ordering=draft_year.ordering) & Q(pk__lt=draft_year.pk))
+            ).count()
+            requested_page = preceding_years // 10 + 1
+    year_page_obj = year_paginator.get_page(requested_page)
     course_levels = list(Level.objects.order_by("ordering"))
     for year in year_page_obj.object_list:
+        edit_data = (
+            _academic_year_draft_form_data(edit_draft["data"])
+            if edit_draft and edit_draft.get("year_id") == year.pk
+            else None
+        )
         year.edit_form = AcademicYearForm(
+            edit_data,
             instance=year,
             auto_id=f"edit-year-{year.pk}-%s",
             level_choices=course_levels,
@@ -7261,15 +7829,20 @@ def academic_setup(request):
     selected_scope_id = request.GET.get("scope")
     selected_year_id = request.GET.get("academic_year")
     selected_scope = None
-    if selected_scope_id:
+    year_filter = {}
+    if selected_year_id and selected_year_id.isascii() and selected_year_id.isdigit() and len(selected_year_id) <= 18:
+        year_filter = {"academic_year_id": int(selected_year_id)}
+    if selected_scope_id and selected_scope_id.isascii() and selected_scope_id.isdigit() and len(selected_scope_id) <= 18:
         selected_scope = get_object_or_404(
             AcademicYearLevel.objects.select_related("academic_year", "level"),
-            pk=selected_scope_id,
-            **({"academic_year_id": selected_year_id} if selected_year_id else {}),
+            pk=int(selected_scope_id),
+            **year_filter,
         )
-    selected_year = selected_year_id
-    if selected_scope is None and selected_year:
-        selected_year = get_object_or_404(AcademicYear, pk=selected_year)
+    selected_year = None
+    if selected_scope is None and year_filter:
+        selected_year = get_object_or_404(
+            AcademicYear, pk=year_filter["academic_year_id"]
+        )
     elif selected_scope is not None:
         selected_year = selected_scope.academic_year
 
@@ -7292,7 +7865,12 @@ def academic_setup(request):
             offering_status = "all"
     offering_page_obj = Paginator(offerings.order_by("course__name", "pk"), 15).get_page(request.GET.get("offering_page", 1))
     scope_courses = Course.objects.filter(level=selected_scope.level).order_by("name") if selected_scope else Course.objects.none()
-    year_form = AcademicYearForm(level_choices=course_levels)
+    year_form = AcademicYearForm(
+        _academic_year_draft_form_data(
+            request.session.pop("academic_year_create_draft", None)
+        ),
+        level_choices=course_levels,
+    )
     offering_form = CourseOfferingForm()
     copy_form = OfferingCopyForm(initial={
         "target_year_level": selected_scope.pk
@@ -7375,7 +7953,7 @@ def academic_year_level_delete(request, scope_id):
     return redirect(f"{reverse('academic-setup')}?academic_year={year_id}")
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_view_academic_setup)
 def academic_offerings_by_scope(request, scope_id):
     scope = get_object_or_404(AcademicYearLevel, pk=scope_id)
     offerings = CourseOffering.objects.filter(academic_year_level=scope).select_related("course").order_by("course__name")
@@ -7393,6 +7971,9 @@ def academic_year_create(request):
                 form.save()
             messages.success(request, _("Academic year created."))
         else:
+            request.session["academic_year_create_draft"] = {
+                key: request.POST.getlist(key) for key in form.fields
+            }
             for err in form.errors.get("__all__", []):
                 messages.error(request, err)
             for field in form.errors:
@@ -7418,6 +7999,10 @@ def academic_year_edit(request, year_id):
             else:
                 messages.success(request, _("Academic year updated."))
         else:
+            request.session["academic_year_edit_draft"] = {
+                "year_id": year.pk,
+                "data": {key: request.POST.getlist(key) for key in form.fields},
+            }
             for err in form.errors.get("__all__", []):
                 messages.error(request, err)
             for field in form.errors:
@@ -7516,23 +8101,6 @@ def course_offering_delete(request, offering_id):
         messages.error(request, _("Cannot delete this course offering: it is referenced by other records (%s).") % str(e))
     return redirect(f"{reverse('academic-setup')}?scope={offering.academic_year_level_id}")
 
-_COPY_FLAG_TRUE = frozenset({"1", "true", "yes", "on"})
-_COPY_FLAG_FALSE = frozenset({"0", "false", "no", "off"})
-
-
-def _post_copy_flag(value, *, default: bool = True) -> bool:
-    """Parse one explicit copy flag; an unknown value is not silently accepted."""
-
-    if value is None:
-        return default
-    normalized = str(value).strip().lower()
-    if normalized in _COPY_FLAG_TRUE:
-        return True
-    if normalized in _COPY_FLAG_FALSE:
-        return False
-    raise ValueError("invalid copy flag")
-
-
 @require_POST
 @capability_required(can_manage_content)
 def duplicate_course(request, course_id):
@@ -7556,8 +8124,8 @@ def duplicate_course(request, course_id):
     if target_scope is None:
         return HttpResponse(_("The selected academic scope is not available."), status=400)
     try:
-        copy_lessons = _post_copy_flag(request.POST.get("copy_lessons"))
-        copy_quizzes = _post_copy_flag(request.POST.get("copy_quizzes"))
+        copy_lessons = parse_bool(request.POST.get("copy_lessons"), default=False, text=True)
+        copy_quizzes = parse_bool(request.POST.get("copy_quizzes"), default=False, text=True)
     except ValueError:
         return HttpResponse(_("Invalid copy option."), status=400)
     if not copy_lessons and not copy_quizzes:
@@ -7606,11 +8174,6 @@ def _calendar_weekday_labels():
         _("Monday"), _("Tuesday"), _("Wednesday"), _("Thursday"),
         _("Friday"), _("Saturday"), _("Sunday"),
     ]
-
-
-def _calendar_weekday_abbreviations():
-    """Locale-aware Mon..Sun labels for the shared month-grid weekday header."""
-    return [formats.date_format(date(2000, 1, day), "D") for day in range(3, 10)]
 
 
 def _calendar_meeting_row(meeting):
@@ -7702,7 +8265,7 @@ def _calendar_today_query(year):
     return None
 
 
-@capability_required(can_manage_content)
+@capability_required(can_view_calendar)
 def calendar_management(request):
     years = AcademicYear.objects.all().order_by("-starts_on")
     selected_year_id = request.GET.get("academic_year")
@@ -7808,7 +8371,7 @@ def calendar_management(request):
             (_("Admin"), reverse("admin-panel")),
             (_("Calendar"), None),
         ]),
-        "weekday_names": _calendar_weekday_abbreviations(),
+        "weekday_names": weekday_header_labels(),
         "month_grid": month_grid,
         "month_agenda": _build_month_agenda(month_grid),
         "month_options": month_options,
@@ -7819,8 +8382,8 @@ def calendar_management(request):
         "month_meeting_count": month_meeting_count,
         "month_course_count": month_course_count,
         "month_holiday_count": month_holiday_count,
-        "can_edit_meetings": can_manage_academic_setup(request.user),
-        "can_manage_holidays": can_manage_content(request.user),
+        "can_edit_meetings": can_manage_calendar(request.user),
+        "can_manage_holidays": can_manage_calendar(request.user),
     })
 
 
@@ -7828,7 +8391,7 @@ MAX_MEETINGS_PER_REQUEST = 20
 
 
 @require_POST
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_calendar)
 def add_meeting(request):
     year_id = request.POST.get("academic_year_id")
     date_value = request.POST.get("date", "")
@@ -7919,7 +8482,7 @@ def add_meeting(request):
 
 
 @require_POST
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_calendar)
 def delete_meeting(request, meeting_id):
     meeting = get_object_or_404(
         AcademicYearLevelMeeting.objects.select_related("academic_year_level__academic_year"),
@@ -7932,7 +8495,7 @@ def delete_meeting(request, meeting_id):
     return redirect(f"{reverse('calendar-management')}?academic_year={year_id}&month={meeting_date.year}-{meeting_date.month}")
 
 @require_POST
-@capability_required(can_manage_content)
+@capability_required(can_manage_calendar)
 def add_holiday(request):
     year_id = request.POST.get("academic_year_id")
     date_val = request.POST.get("date")
@@ -7971,7 +8534,7 @@ def add_holiday(request):
     return redirect(f"{reverse('calendar-management')}?academic_year={year_id}&month={holiday_date.year}-{holiday_date.month}")
 
 @require_POST
-@capability_required(can_manage_content)
+@capability_required(can_manage_calendar)
 def delete_holiday(request, holiday_id):
     holiday = get_object_or_404(AcademicHoliday, pk=holiday_id)
     year_id = holiday.academic_year_id
@@ -8003,7 +8566,7 @@ def student_calendar(request):
         )
     )
     selected_enrollment = None
-    scope_param = request.GET.get("scope")
+    scope_param = request.GET.get("enrollment_scope")
     if scope_param and scope_param.isdigit():
         selected_enrollment = next(
             (enrollment for enrollment in enrollments if enrollment.pk == int(scope_param)),
@@ -8106,13 +8669,14 @@ def student_calendar(request):
         "scopes": scopes,
         "scope_id": selected_enrollment.pk if selected_enrollment else None,
         "scope_options": scope_options,
-        "weekday_names": _calendar_weekday_abbreviations(),
+        "weekday_names": weekday_header_labels(),
         "month_grid": month_grid,
         "month_agenda": _build_month_agenda(month_grid),
         "month_options": month_options,
         "prev_month": prev_month,
         "next_month": next_month,
         "today_query": today_query,
+        "cur_year": cur_year,
         "cur_month": cur_month,
         "month_meeting_count": month_meeting_count,
         "month_course_count": month_course_count,
@@ -8307,7 +8871,7 @@ def record_attendance(request, token, action):
         "course": course_name,
     })
 
-@capability_required(can_view_reports)
+@capability_required(can_scan_attendance)
 def attendance_management(request):
     academic_year_id = int(request.GET["academic_year"]) if request.GET.get("academic_year", "").isdigit() else None
     level_id = int(request.GET["level"]) if request.GET.get("level", "").isdigit() else None
@@ -8326,11 +8890,23 @@ def attendance_management(request):
     offering_id = selected_offering_obj.pk if selected_offering_obj else None
 
     date_error = False
+    today = timezone.localdate()
+    if today < selected_year.starts_on:
+        default_from = selected_year.starts_on
+        anchor = min(
+            selected_year.starts_on + timedelta(days=DEFAULT_WINDOW_DAYS - 1),
+            selected_year.ends_on,
+        )
+    else:
+        anchor = max(selected_year.starts_on, min(today, selected_year.ends_on))
+        default_from = max(
+            selected_year.starts_on, anchor - timedelta(days=DEFAULT_WINDOW_DAYS)
+        )
     try:
-        parsed_date_from = datetime.strptime(request.GET.get("date_from", ""), "%Y-%m-%d").date() if request.GET.get("date_from") else selected_year.starts_on
-        parsed_date_to = datetime.strptime(request.GET.get("date_to", ""), "%Y-%m-%d").date() if request.GET.get("date_to") else selected_year.ends_on
+        parsed_date_from = datetime.strptime(request.GET.get("date_from", ""), "%Y-%m-%d").date() if request.GET.get("date_from") else default_from
+        parsed_date_to = datetime.strptime(request.GET.get("date_to", ""), "%Y-%m-%d").date() if request.GET.get("date_to") else anchor
     except (TypeError, ValueError):
-        parsed_date_from, parsed_date_to = selected_year.starts_on, selected_year.ends_on
+        parsed_date_from, parsed_date_to = default_from, anchor
         date_error = True
     if parsed_date_from > parsed_date_to:
         parsed_date_from, parsed_date_to = parsed_date_to, parsed_date_from
@@ -8356,6 +8932,9 @@ def attendance_management(request):
         starts_on=parsed_date_from,
         ends_on=parsed_date_to,
     )
+    meetings_total = len(meetings)
+    meetings = meetings[-MAX_MATRIX_COLUMNS:] if meetings_total > MAX_MATRIX_COLUMNS else meetings
+    meetings_capped = meetings_total > len(meetings)
     students = attendance_matrix_student_queryset(
         selected_scope,
         meetings,
@@ -8375,17 +8954,17 @@ def attendance_management(request):
 
     # KPI strip: two bounded aggregates over the filtered scope, not the page.
     # `attendance_matrix_meetings` returns column dicts, so read the key.
-    meeting_dates = [meeting["date"] for meeting in meetings]
     scanned_student_count = 0
-    if meeting_dates:
+    if meetings:
+        scanned_records = _meeting_record_queryset(meetings).filter(
+            student_id__in=students.values("pk"),
+        )
+        if source:
+            scanned_records = scanned_records.filter(source=source)
+        if action:
+            scanned_records = scanned_records.filter(action=action)
         scanned_student_count = (
-            AttendanceRecord.objects.filter(
-                attendance_date__in=meeting_dates,
-                student_id__in=students.values("pk"),
-            )
-            .values("student_id")
-            .distinct()
-            .count()
+            scanned_records.values("student_id").distinct().count()
         )
     total_students = page_obj.paginator.count
     attendance_kpis = [
@@ -8424,18 +9003,24 @@ def attendance_management(request):
     ]
 
     selected_date = date_from if date_from == date_to else ""
-    level_counts = {
-        scope.pk: attendance_matrix_student_queryset(
-            scope,
-            attendance_matrix_meetings(scope, starts_on=scope.academic_year.starts_on, ends_on=scope.academic_year.ends_on),
-        ).count()
-        for scope in levels
-    }
+    level_counts = dict(
+        User.objects.filter(
+            role__role="student",
+            study_mode="offline",
+            application_status="active",
+            enrollments__academic_year_level__in=levels,
+            enrollments__status__in=READABLE_ENROLLMENT_STATUSES,
+            enrollments__enrollment_type=Enrollment.Type.NORMAL,
+            enrollments__course_offering__isnull=True,
+        )
+        .values("enrollments__academic_year_level_id")
+        .annotate(count=Count("pk", distinct=True))
+    )
     level_tabs = [
         {
             "level_id": scope.level_id,
             "name": scope.level.display_name,
-            "student_count": level_counts[scope.pk],
+            "student_count": level_counts.get(scope.pk, 0),
             "selected": scope.pk == selected_scope.pk,
         }
         for scope in levels
@@ -8472,10 +9057,15 @@ def attendance_management(request):
         "matrix_rows": matrix_rows,
         "meetings": meetings,
         "meeting_count": len(meetings),
+        "meetings_total": meetings_total,
+        "meetings_capped": meetings_capped,
         "student_count": page_obj.paginator.count,
         "attendance_kpis": attendance_kpis,
         "policy": policy,
-        "policy_form": AttendancePolicyForm(instance=policy),
+        "policy_form": AttendancePolicyForm(
+            request.session.pop("attendance_policy_draft", None),
+            instance=policy,
+        ),
         "today": timezone.localdate(),
         "can_manage_policy": can_correct_attendance(request.user),
         "reconcile_job": reconcile_job,
@@ -8495,6 +9085,9 @@ def attendance_policy_save(request):
         policy.save()
         messages.success(request, _("Attendance settings updated."))
     else:
+        request.session["attendance_policy_draft"] = {
+            key: request.POST.get(key) for key in form.fields
+        }
         for error in form.errors.values():
             for message in error:
                 messages.error(request, message)
@@ -8538,33 +9131,66 @@ def attendance_correction(request, record_id):
         messages.error(request, _("Assign a calendar course before correcting this record."))
         return redirect("attendance-management")
     if request.method == "POST":
-        new_date = request.POST.get("attendance_date")
+        raw_date = request.POST.get("attendance_date")
         new_action = request.POST.get("action")
+        errors = []
         if new_action and new_action not in ("entrance", "exit"):
-            messages.error(request, _("Invalid action."))
-        academic_year_level = record.course_offering.academic_year_level
-        academic_year = academic_year_level.academic_year
-        if new_date:
+            errors.append(_("Invalid action."))
+        new_date = None
+        if raw_date:
             try:
-                new_date = datetime.strptime(new_date, "%Y-%m-%d").date()
+                new_date = datetime.strptime(raw_date, "%Y-%m-%d").date()
             except (ValueError, TypeError):
-                messages.error(request, _("Invalid date format."))
-            if new_date < academic_year.starts_on or new_date > academic_year.ends_on:
-                messages.error(request, _("Date outside academic year bounds."))
-        final_date = new_date or record.attendance_date
-        final_action = new_action or record.action
-        if not is_expected_date(academic_year_level, final_date):
-            messages.error(request, _("Date is not a scheduled day or is a holiday."))
-        if AttendanceRecord.objects.filter(
-            student=record.student, course_offering=record.course_offering,
-            attendance_date=final_date, action=final_action,
-        ).exclude(pk=record.pk).exists():
+                errors.append(_("Invalid date format."))
+
+        if errors:
+            for message in errors:
+                messages.error(request, message)
+            return redirect("attendance-management")
+
+        try:
+            with transaction.atomic():
+                # Lock only this record: the duplicate check and write must see
+                # the same row, and a concurrent correction must serialize.
+                record = AttendanceRecord.objects.select_for_update(of=("self",)).select_related(
+                    "course_offering__academic_year_level__academic_year"
+                ).get(pk=record_id)
+                if not record.course_offering_id:
+                    messages.error(request, _("Assign a calendar course before correcting this record."))
+                    return redirect("attendance-management")
+                academic_year_level = record.course_offering.academic_year_level
+                academic_year = academic_year_level.academic_year
+                final_date = new_date or record.attendance_date
+                final_action = new_action or record.action
+                if new_date and (
+                    new_date < academic_year.starts_on or new_date > academic_year.ends_on
+                ):
+                    errors.append(_("Date outside academic year bounds."))
+                if not is_expected_date(academic_year_level, final_date):
+                    errors.append(_("Date is not a scheduled day or is a holiday."))
+                if AttendanceRecord.objects.filter(
+                    student=record.student,
+                    course_offering=record.course_offering,
+                    attendance_date=final_date,
+                    action=final_action,
+                ).exclude(pk=record.pk).exists():
+                    errors.append(_("A record already exists for this student, date, and action."))
+                if not errors:
+                    record.attendance_date = final_date
+                    record.action = final_action
+                    record.corrected_by = request.user
+                    record.corrected_at = now()
+                    record.save()
+        except AttendanceRecord.DoesNotExist as exc:
+            raise Http404 from exc
+        except IntegrityError:
             messages.error(request, _("A record already exists for this student, date, and action."))
-        record.attendance_date = final_date
-        record.action = final_action
-        record.corrected_by = request.user
-        record.corrected_at = now()
-        record.save()
+            return redirect("attendance-management")
+
+        if errors:
+            for message in errors:
+                messages.error(request, message)
+            return redirect("attendance-management")
         messages.success(request, _("Attendance record corrected."))
         return redirect("attendance-management")
     return render_page(request, "attendance_correction.html", "partials/attendance_correction_content.html", {
@@ -8587,7 +9213,8 @@ def delete_attendance(request, record_id):
 # PHASE 6 - Online Lecture Progress Tracking
 # ============================================================================
 
-@login_required
+@api_login_required
+@require_POST
 def start_viewing_session(request, offering_id, lesson_id, file_index):
     try:
         media = resolve_media_link(
@@ -8701,7 +9328,7 @@ def lesson_manifest(request, offering_id, lesson_id, file_index):
     return response
 
 
-@login_required
+@api_login_required
 @require_GET
 def media_gate_refresh(request, offering_id, lesson_id, file_index):
     """Return the current edge path token for one authorized viewing session."""
@@ -8753,6 +9380,10 @@ def media_gate_refresh(request, offering_id, lesson_id, file_index):
         response = JsonResponse({"error": _("Media delivery is temporarily unavailable.")}, status=503)
         response["Cache-Control"] = "private, no-store"
         return response
+    if not isinstance(request_count, int):
+        response = JsonResponse({"error": _("Media delivery is temporarily unavailable.")}, status=503)
+        response["Cache-Control"] = "private, no-store"
+        return response
     if request_count > 60:
         response = JsonResponse({"error": _("Too many media token refresh requests.")}, status=429)
         response["Retry-After"] = str(max(1, 60 - int(timezone.now().timestamp()) % 60))
@@ -8796,11 +9427,19 @@ def progress_heartbeat(request, *, allow_management=False):
     return JsonResponse(result.as_payload())
 
 
-@capability_required(can_manage_content)
+@capability_required(can_view_reports)
 def progress_dashboard(request):
     academic_year_level_id = request.GET.get("academic_year_level") or request.GET.get("academic_year")
     offering_id = request.GET.get("course_offering")
     lesson_id = request.GET.get("lesson")
+    if offering_id and not (
+        str(offering_id).isdigit() and len(str(offering_id)) <= 18
+    ):
+        offering_id = None
+    if lesson_id and not (
+        str(lesson_id).isdigit() and len(str(lesson_id)) <= 18
+    ):
+        lesson_id = None
     student_search = normalize_search_text(request.GET.get("student", "").strip()[:100])
 
     scopes = AcademicYearLevel.objects.filter(academic_year__is_active=True).select_related("academic_year", "level").order_by(
@@ -8824,7 +9463,6 @@ def progress_dashboard(request):
         progress = LectureProgress.objects.filter(
             lesson__course_offering__academic_year_level=selected_scope
         )
-
     if offering_id:
         progress = progress.filter(lesson__course_offering_id=offering_id)
         lessons = Lesson.objects.filter(course_offering_id=offering_id).order_by("name")
@@ -8843,9 +9481,11 @@ def progress_dashboard(request):
             student_filter |= Q(student_id=int(student_search))
         progress = progress.filter(student_filter)
 
+    # Order on the fact keys so the sort never touches joined text columns;
+    # the filtered set is bounded by the narrowing rule below.
     progress = progress.select_related(
         "student", "lesson", "lesson__course_offering__course",
-    ).order_by("student__last_name", "student__first_name", "student__username", "lesson__name", "pk")
+    ).order_by("student_id", "lesson_id", "part_id")
 
     detail_id = request.GET.get("activity_detail")
     detail_day = request.GET.get("activity_day")
@@ -8868,16 +9508,40 @@ def progress_dashboard(request):
             "session_list_selector": f"#progress-session-list-{row.pk}-{study_date:%Y%m%d}",
         })
 
-    page_obj = Paginator(progress, 25).get_page(request.GET.get("page", 1))
-    page_rows = list(page_obj.object_list)
-    progress_activity_for_rows(page_rows)
-    for row in page_rows:
-        row.part_display_name = part_display_name(row.lesson, row.part_id)
-    page_obj.object_list = page_rows
+    # Raw rows are listed only after the operator narrows to a lesson or a
+    # student. A whole level or offering holds hundreds of thousands of
+    # part rows, so that view reports SQL totals instead of paginating them.
+    list_rows = bool(lesson_id or student_search)
+    progress_summary = None
+    if list_rows:
+        page_obj = Paginator(progress, 25).get_page(request.GET.get("page", 1))
+        page_rows = list(page_obj.object_list)
+        progress_activity_for_rows(page_rows)
+        for row in page_rows:
+            row.part_display_name = part_display_name(row.lesson, row.part_id)
+        page_obj.object_list = page_rows
+    else:
+        # The exact totals need one indexed count. Cache them briefly so
+        # repeated level/offering visits do not rescan the whole set; a cache
+        # outage simply recomputes.
+        summary_key = (
+            f"progress-summary:{selected_scope.pk if selected_scope else 0}:"
+            f"{int(offering_id) if str(offering_id).isdigit() else 0}"
+        )
+        progress_summary = cache.get(summary_key)
+        if progress_summary is None:
+            progress_summary = progress.aggregate(
+                records=Count("pk"),
+                students=Count("student_id", distinct=True),
+                completed=Count("pk", filter=Q(completed_at__isnull=False)),
+            )
+            cache.set(summary_key, progress_summary, 300)
+        page_obj = Paginator(progress.none(), 25).get_page(1)
 
     return render_page(request, "progress_dashboard.html", "partials/progress_dashboard_content.html", {
         "progress": page_obj,
         "page_obj": page_obj,
+        "progress_summary": progress_summary,
         "pagination_query": pagination_query_string(request),
         "activity_query": pagination_query_string(request, exclude=("page", "activity_detail", "activity_day")),
         "breadcrumb_items": generate_breadcrumb([
@@ -8916,6 +9580,11 @@ def report_dashboard(request):
     report_export_job = None
 
     if academic_year_level_id:
+        if not (
+            str(academic_year_level_id).isdigit()
+            and len(str(academic_year_level_id)) <= 18
+        ):
+            return HttpResponseBadRequest(_("Invalid academic scope."))
         selected_year = get_object_or_404(
             AcademicYearLevel,
             pk=academic_year_level_id,
@@ -8924,11 +9593,14 @@ def report_dashboard(request):
         course_offerings = CourseOffering.objects.filter(
             academic_year_level=selected_year
         ).select_related("academic_year_level__level", "course")
+        if offering_pk is not None and not course_offerings.filter(pk=offering_pk).exists():
+            return HttpResponseBadRequest(
+                _("The selected course offering does not belong to this academic scope.")
+            )
         report_query = report_enrollments(
             selected_year,
             student_search=student_search,
             study_mode=study_mode,
-            course_offering_id=offering_pk,
         )
         page_obj = Paginator(report_query, 25).get_page(request.GET.get("page", 1))
         rows = build_report_page_rows(
@@ -8984,13 +9656,36 @@ def export_report_csv(request):
     academic_year_level_id = request.GET.get("academic_year_level") or request.GET.get("academic_year")
     if not academic_year_level_id:
         return HttpResponse(_("Academic year is required."), status=400)
-    scope = get_object_or_404(AcademicYearLevel, pk=academic_year_level_id)
+    if not (
+        str(academic_year_level_id).isdigit()
+        and len(str(academic_year_level_id)) <= 18
+    ):
+        return HttpResponse(_("Invalid academic scope."), status=400)
+    scope = get_object_or_404(
+        AcademicYearLevel,
+        pk=academic_year_level_id,
+        academic_year__is_active=True,
+    )
+    offering_id = request.GET.get("course_offering") or None
+    if offering_id is not None and not (
+        str(offering_id).isdigit() and len(str(offering_id)) <= 18
+    ):
+        return HttpResponse(_("Invalid course offering."), status=400)
+    offering_pk = int(offering_id) if offering_id else None
+    if offering_pk is not None and not CourseOffering.objects.filter(
+        pk=offering_pk,
+        academic_year_level=scope,
+    ).exists():
+        return HttpResponse(
+            _("The selected course offering does not belong to this academic scope."),
+            status=400,
+        )
 
     row_iterator = iter_report_data(
         scope,
         student_id=request.GET.get("student") or None,
         study_mode=request.GET.get("study_mode") or None,
-        course_offering_id=request.GET.get("course_offering") or None,
+        course_offering_id=offering_pk,
     )
 
     def csv_rows():
@@ -9017,7 +9712,7 @@ def export_report_csv(request):
             ])
             yield output.getvalue()
 
-    safe_name = _safe_filename(scope.academic_year.name)
+    safe_name = safe_download_filename(scope.academic_year.name, "report")
     response = StreamingHttpResponse(csv_rows(), content_type="text/csv")
     response["Content-Disposition"] = f'attachment; filename="report_{safe_name}_{timezone.now().strftime("%Y%m%d_%H%M%S")}.csv"'
     return response
@@ -9153,8 +9848,9 @@ def export_evaluation_xlsx(request):
         return redirect(f"{reverse('promotion-formula')}?scope={formula.academic_year_level_id}")
 
     workbook = build_evaluation_workbook(formula)
-    safe_name = _safe_filename(
-        f"{formula.academic_year_level.academic_year.name}-{formula.academic_year_level.level.display_name}"
+    safe_name = safe_download_filename(
+        f"{formula.academic_year_level.academic_year.name}-{formula.academic_year_level.level.display_name}",
+        "evaluation",
     )
     return FileResponse(
         workbook,
@@ -9216,7 +9912,7 @@ def sitemap_xml(request):
 @require_GET
 def command_palette_search(request):
     """Management-only JSON jump search for the Ctrl+K palette (GET only)."""
-    if not user_has_management_role(request.user):
+    if not can_view_content(request.user):
         raise PermissionDenied
     raw_type = str(request.GET.get("type", "") or "").strip().lower()
     type_filter = raw_type if raw_type in PALETTE_TYPES else None
@@ -9224,6 +9920,7 @@ def command_palette_search(request):
         request.GET.get("q", ""),
         type_filter=type_filter,
         show_phone=can_manage_academic_setup(request.user),
+        actor=request.user,
     )})
 
 
@@ -9241,13 +9938,6 @@ def student_overview(request, user_id):
     if payload is None:
         raise Http404
     student = payload["student"]
-    logger.info(
-        "event=student_360_view actor=%s actor_id=%s student=%s student_id=%s",
-        getattr(request.user, "username", "?"),
-        getattr(request.user, "pk", "?"),
-        getattr(student, "username", "?"),
-        student.pk,
-    )
     show_phone = can_manage_academic_setup(request.user)
     payload["show_phone"] = show_phone
     account = payload.get("telegram_account")

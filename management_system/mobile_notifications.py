@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from django.db.models import Q
 from django.utils.translation import gettext as _
 from django.views.decorators.http import require_GET
 
@@ -48,8 +49,9 @@ def notification_withdrawals(request):
 
     withdrawn_ids = list(StudentNotification.objects.filter(
         student_id=request.user.pk,
-        withdrawn_at__isnull=False,
         pk__in=notification_ids,
+    ).filter(
+        Q(withdrawn_at__isnull=False) | Q(mobile_push_withdrawn_at__isnull=False),
     ).order_by("pk").values_list("pk", flat=True)) if notification_ids else []
     return json_api_response(
         request,

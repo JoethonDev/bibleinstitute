@@ -147,7 +147,7 @@ def _rollback_fixtures(checks: list[str]) -> None:
                 [{"file_type": "video", "part_id": "part-1"}, {"file_type": "audio", "part_id": "part-2"}],
                 opening_date=now - timedelta(days=20),
             )
-            no_media = lesson("no-media", [], opening_date=now - timedelta(days=20))
+            lesson("no-media", [], opening_date=now - timedelta(days=20))
             fallback = lesson("fallback", [{"file_type": "video", "part_id": "part-1"}], opening_date=None)
 
             def completed(user, target_lesson, part_id, completed_at, percent=80):
@@ -295,7 +295,7 @@ def main() -> int:
 
         from django.db import connection
         from management_system.models import AttendancePolicy
-        from management_system.progress_activity import online_attendance_score_for_lesson
+        from management_system.progress_activity import _online_attendance_outcome
         from management_system.session_cleanup import (
             MAX_CHILD_BATCH_SIZE,
             MAX_SESSION_BATCH_SIZE,
@@ -322,7 +322,7 @@ def main() -> int:
             (published + timedelta(days=14, seconds=1), Decimal("0.00")),
             (None, Decimal("0.00")),
         )
-        if any(online_attendance_score_for_lesson(published, completed, policy) != expected for completed, expected in cases):
+        if any(_online_attendance_outcome(published, completed, policy)[1] != expected for completed, expected in cases):
             failures.append("online attendance did not score the exact 7/14-day boundaries")
         else:
             checks.append("online attendance 7/14-day score boundaries")

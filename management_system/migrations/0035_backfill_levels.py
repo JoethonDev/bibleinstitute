@@ -1,5 +1,5 @@
 from django.db import migrations
-from django.db.models import F, Max
+from django.db.models import F
 
 
 def backfill_levels(apps, schema_editor):
@@ -82,12 +82,13 @@ def backfill_levels(apps, schema_editor):
 
 
 def reverse_backfill(apps, schema_editor):
-    Level = apps.get_model("management_system", "Level")
     Course = apps.get_model("management_system", "Course")
     AcademicYear = apps.get_model("management_system", "AcademicYear")
     Course.objects.all().update(level_ref=None)
     AcademicYear.objects.all().update(level_ref=None)
-    Level.objects.all().delete()
+    # Keep Level rows. Names typed after the forward migration are not in
+    # LevelName, so deleting the rows would silently lose admin-entered names.
+    # Reversing 0034 removes the schema that references them.
 
 
 class Migration(migrations.Migration):

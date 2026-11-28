@@ -33,7 +33,9 @@ from .models import (
     User,
 )
 from .utils.search import normalized_contains_q, normalize_search_text
-from .utils.validators import parse_strict_bool
+from .utils.validators import parse_bool
+from .utils.decorators import is_admin
+from .mobile_auth import revoke_users_mobile_access
 
 BULK_SELECTION_SALT = "bulk-table-selection"
 SELECTION_MAX_AGE_SECONDS = 3600
@@ -100,6 +102,7 @@ def user_scope(request) -> dict[str, Any]:
         "application_status": application_status,
         "study_mode": study_mode,
         "account": account,
+        "include_contact": is_admin(request.user),
     }
 
 
@@ -107,10 +110,10 @@ def user_queryset(scope: dict[str, Any]) -> QuerySet:
     query = Q()
     search = str(scope.get("search") or "")
     if search:
-        query &= normalized_contains_q(
-            ("username", "email", "first_name", "last_name", "phone", "identity_number"),
-            search,
-        )
+        fields = ["username", "email", "first_name", "last_name"]
+        if scope.get("include_contact"):
+            fields.extend(["phone", "identity_number"])
+        query &= normalized_contains_q(tuple(fields), search)
     role_code = str(scope.get("role") or "")
     if role_code:
         query &= Q(role__role=role_code)
@@ -376,7 +379,7 @@ def bulk_delete_records(request, view: str) -> JsonResponse:
 
     stale: list[int] = []
     try:
-        select_all = parse_strict_bool(payload.get("select_all"))
+        select_all = parse_bool(payload.get("select_all"))
     except ValueError:
         return JsonResponse({"error": _("The selection has invalid types.")}, status=400)
     if select_all:
@@ -393,6 +396,28 @@ def bulk_delete_records(request, view: str) -> JsonResponse:
 
     if allowed_count == 0:
         return JsonResponse({"deleted": 0, "related_deleted": 0, "requested": requested, "stale": stale})
+    if view == "user":
+        # Students own academic history that must stay readable. The table's
+        # delete action therefore deactivates, and the operator's own account
+        # is never touched by a bulk selection.
+        deactivated_ids = list(
+            target.exclude(pk=request.user.pk)
+            .filter(is_active=True)
+            .values_list("pk", flat=True)
+        )
+        with transaction.atomic():
+            deactivated = User.objects.filter(
+                pk__in=deactivated_ids, is_active=True
+            ).update(is_active=False)
+        if deactivated_ids:
+            revoke_users_mobile_access(deactivated_ids)
+        return JsonResponse({
+            "deleted": 0,
+            "deactivated": deactivated,
+            "related_deleted": 0,
+            "requested": requested,
+            "stale": stale,
+        })
     try:
         with transaction.atomic():
             deleted_total, _per_model = target.delete()

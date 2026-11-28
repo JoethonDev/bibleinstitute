@@ -56,10 +56,7 @@ x-app-base: &app-base
     context: .
     dockerfile: Dockerfile
   restart: unless-stopped
-  env_file:
-    - path: .env
-      required: false
-      format: raw
+  user: "10001:10001"
   environment: *app-environment
   volumes:
     - lms_static_data:/app/collectstatic
@@ -70,8 +67,14 @@ services:
   # -- Blue web slot ----------------------------------------------
   lms-app-blue:
     <<: *app-base
+    env_file:
+      - path: .env
+        required: false
+        format: raw
     environment: *app-push-environment
     command:
+      - sh
+      - /app/deploy/entrypoint.sh
       - gunicorn
       - learning_platform.wsgi:application
       - --bind
@@ -97,19 +100,26 @@ services:
     expose:
       - 8000
     healthcheck:
-      test: ["CMD", "python", "-c", "import os, urllib.parse, urllib.request; configured=os.environ.get('DJANGO_SITE_DOMAIN', ''); host=urllib.parse.urlparse(configured).netloc or os.environ.get('DJANGO_ALLOWED_HOSTS', '').split(',')[0].strip() or 'localhost'; request=urllib.request.Request('http://127.0.0.1:8000/', headers={'Host': host}); urllib.request.urlopen(request, timeout=5)"]
+      test: ["CMD", "python", "-c", "import os, urllib.parse, urllib.request; configured=os.environ.get('DJANGO_SITE_DOMAIN', ''); host=urllib.parse.urlparse(configured).netloc or os.environ.get('DJANGO_ALLOWED_HOSTS', '').split(',')[0].strip() or 'localhost'; request=urllib.request.Request('http://127.0.0.1:8000/healthz/', headers={'Host': host}); urllib.request.urlopen(request, timeout=5)"]
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 15s
+      start_interval: 5s
     cpus: 1.0
     mem_limit: 1G
 
   # -- Green web slot ---------------------------------------------
   lms-app-green:
     <<: *app-base
+    env_file:
+      - path: .env
+        required: false
+        format: raw
     environment: *app-push-environment
     command:
+      - sh
+      - /app/deploy/entrypoint.sh
       - gunicorn
       - learning_platform.wsgi:application
       - --bind
@@ -135,17 +145,22 @@ services:
     expose:
       - 8000
     healthcheck:
-      test: ["CMD", "python", "-c", "import os, urllib.parse, urllib.request; configured=os.environ.get('DJANGO_SITE_DOMAIN', ''); host=urllib.parse.urlparse(configured).netloc or os.environ.get('DJANGO_ALLOWED_HOSTS', '').split(',')[0].strip() or 'localhost'; request=urllib.request.Request('http://127.0.0.1:8000/', headers={'Host': host}); urllib.request.urlopen(request, timeout=5)"]
+      test: ["CMD", "python", "-c", "import os, urllib.parse, urllib.request; configured=os.environ.get('DJANGO_SITE_DOMAIN', ''); host=urllib.parse.urlparse(configured).netloc or os.environ.get('DJANGO_ALLOWED_HOSTS', '').split(',')[0].strip() or 'localhost'; request=urllib.request.Request('http://127.0.0.1:8000/healthz/', headers={'Host': host}); urllib.request.urlopen(request, timeout=5)"]
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 15s
+      start_interval: 5s
     cpus: 1.0
     mem_limit: 1G
 
   # -- Celery worker ----------------------------------------------
   celery:
     <<: *app-base
+    env_file:
+      - path: .env.celery
+        required: true
+        format: raw
     environment: *app-push-environment
     command:
       - celery
@@ -177,6 +192,10 @@ services:
   # segments; 2 GiB memory stays above two bounded job footprints.
   media-worker:
     <<: *app-base
+    env_file:
+      - path: .env.media
+        required: true
+        format: raw
     build:
       context: .
       dockerfile: Dockerfile
@@ -200,6 +219,7 @@ services:
       SQLITE_SOURCE_PATH: /app/db.sqlite3
       DJANGO_CONN_MAX_AGE: ${DJANGO_CONN_MAX_AGE:-60}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      REDIS_CACHE_URL: ${REDIS_CACHE_URL:-redis://redis:6379/1}
       CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/0}
       CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://redis:6379/0}
       NOTIFICATION_REDELIVERY_INTERVAL_SECONDS: ${NOTIFICATION_REDELIVERY_INTERVAL_SECONDS:-45}
@@ -224,7 +244,6 @@ services:
       MEDIA_SEGMENT_SECONDS: ${MEDIA_SEGMENT_SECONDS:-6}
       MEDIA_SOURCE_RETENTION_HOURS: ${MEDIA_SOURCE_RETENTION_HOURS:-24}
       MEDIA_FAILED_SOURCE_RETENTION_HOURS: ${MEDIA_FAILED_SOURCE_RETENTION_HOURS:-72}
-      MEDIA_SUCCESSFUL_JOB_RETENTION_DAYS: ${MEDIA_SUCCESSFUL_JOB_RETENTION_DAYS:-90}
       MEDIA_WORKER_CONCURRENCY: ${MEDIA_WORKER_CONCURRENCY:-2}
       MEDIA_ENCODE_THREADS: ${MEDIA_ENCODE_THREADS:-0}
       MEDIA_WORKER_ID: ${MEDIA_WORKER_ID:-}
@@ -247,6 +266,10 @@ services:
   # pool separate preserves web, default-worker, OTP and media latency.
   admin-worker:
     <<: *app-base
+    env_file:
+      - path: .env.admin
+        required: true
+        format: raw
     command:
       - celery
       - -A
@@ -262,6 +285,10 @@ services:
   # -- Celery beat (bounded media recovery schedule) --------------
   celery-beat:
     <<: *app-base
+    env_file:
+      - path: .env.beat
+        required: true
+        format: raw
     command:
       - celery
       - -A

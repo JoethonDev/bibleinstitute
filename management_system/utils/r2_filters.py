@@ -264,24 +264,3 @@ def get_filter_preset(preset_name: str) -> FileFilterConfig:
         FileFilterConfig object
     """
     return FILTER_PRESETS.get(preset_name, FILTER_PRESETS['media'])
-
-
-def create_custom_filter(allowed: List[str] = None, 
-                        excluded: List[str] = None,
-                        **kwargs) -> FileFilterConfig:
-    """
-    Create a custom filter configuration
-    
-    Args:
-        allowed: List of allowed extensions
-        excluded: List of excluded extensions
-        **kwargs: Additional configuration options
-    
-    Returns:
-        FileFilterConfig object
-    """
-    return FileFilterConfig(
-        allowed_extensions=set(allowed) if allowed else set(),
-        exclude_extensions=set(excluded) if excluded else set(),
-        **kwargs
-    )

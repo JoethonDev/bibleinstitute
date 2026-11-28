@@ -1,8 +1,10 @@
 {% load i18n aw_ui %}
 {# Desktop domain rail. #admin-sidebar is a preserved shell contract hook. #}
 <aside id="admin-sidebar" class="aw-rail" aria-label="{% translate 'Workspace domains' %}">
-    <a class="aw-rail-logo" href="{% url 'admin-panel' %}"
-       hx-get="{% url 'admin-panel' %}"
+    {% aw_admin_workspace as aw %}
+    {% firstof aw.active_domain.sections.0.url_name 'admin-panel' as rail_home %}
+    <a class="aw-rail-logo" href="{% url rail_home %}"
+       hx-get="{% url rail_home %}"
        hx-target="#display-page"
        hx-select="#page-region"
        hx-swap="innerHTML"

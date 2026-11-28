@@ -167,6 +167,68 @@
     <!-- Form Container -->
     <form id="quiz-editor-form" action="" method="post" class="admin-form" @submit="handleSubmit($event)" @htmx:finally:request.window="submitting = false" novalidate hx-post="" hx-target="#display-page" hx-select="#page-region" hx-select-oob="#toast-stack" hx-push-url="true">
         {% csrf_token %}
+        {% if removal_confirmation %}
+        <section class="aw-card aw-mb-3" aria-labelledby="quiz-removal-heading">
+            <div class="aw-card-head">
+                <div class="aw-card-title">
+                    <svg class="aw-ico" aria-hidden="true"><use href="#i-alert"></use></svg>
+                    <h3 id="quiz-removal-heading">{% translate "Questions with submitted answers" %}</h3>
+                </div>
+            </div>
+            <div class="aw-card-body">
+                <p class="aw-small aw-muted">{% translate "These questions are no longer in the form. Their saved student answers are still stored." %}</p>
+                <div class="aw-table-wrap">
+                    <table class="aw-table">
+                        <thead>
+                            <tr>
+                                <th>{% translate "Question" %}</th>
+                                <th>{% translate "Type" %}</th>
+                                <th>{% translate "Points" %}</th>
+                                <th>{% translate "Correct answer" %}</th>
+                                <th>{% translate "Submitted answers" %}</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for row in removal_confirmation %}
+                            <tr>
+                                <td class="aw-break">{{ row.title }}</td>
+                                <td>{{ row.type }}</td>
+                                <td><bdi dir="ltr">{{ row.grade }}</bdi></td>
+                                <td class="aw-break">{{ row.answer|default:"-" }}</td>
+                                <td><bdi dir="ltr">{{ row.submitted }}</bdi></td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+                <p class="aw-small aw-muted aw-mt-2">
+                    {% blocktranslate with total=removal_confirmation_total %}The saved quiz total will be {{ total }} points. Removed questions are not counted.{% endblocktranslate %}
+                </p>
+                <fieldset class="aw-stack aw-mt-2">
+                    <legend class="aw-field-label">{% translate "What should happen to the removed questions?" %}</legend>
+                    <label class="aw-check">
+                        <input type="radio" name="removal_choice" value="preserve" checked>
+                        <span>{% translate "Preserve them for the old answers (recommended)" %}</span>
+                    </label>
+                    <p class="aw-field-hint">{% translate "They are hidden from future attempts. Old submitted answers stay visible in the student result and management submission pages, and their marks are not counted in totals." %}</p>
+                    {% if can_delete_removed_questions %}
+                    <label class="aw-check">
+                        <input type="radio" name="removal_choice" value="delete">
+                        <span>{% translate "Delete them permanently" %}</span>
+                    </label>
+                    <p class="aw-field-hint aw-text-danger">{% translate "Their saved student answers will also be deleted. This cannot be undone." %}</p>
+                    {% endif %}
+                </fieldset>
+                <div class="aw-form-actions aw-mt-3">
+                    <button type="submit" class="aw-btn aw-btn--primary">
+                        <svg class="aw-ico" aria-hidden="true"><use href="#i-check"></use></svg>
+                        {% translate "Save changes" %}
+                    </button>
+                    <a class="aw-btn aw-btn--ghost" href="{{ request.path }}">{% translate "Cancel" %}</a>
+                </div>
+            </div>
+        </section>
+        {% endif %}
         <div class="aw-editor-grid">
             <div class="aw-stack aw-stack--lg">
                 <section class="aw-card" aria-labelledby="quiz-details-heading">
@@ -299,6 +361,20 @@
                                     {% translate "Please enter a duration" %}
                                 </div>
                             </div>
+
+                            <div class="aw-field aw-field--check aw-span-2">
+                                <label class="aw-check" for="reminders_enabled">
+                                    <input type="checkbox"
+                                           class="aw-check-input"
+                                           id="reminders_enabled"
+                                           name="reminders_enabled"
+                                           value="on"
+                                           {% if reminders_enabled %}checked{% endif %}
+                                           {% if not quiz_editable %}disabled{% endif %}>
+                                    <span>{% translate "Send exam reminders before this exam closes" %}</span>
+                                </label>
+                                <span class="aw-field-hint">{% translate "Reminder times are configured in Quiz Settings. Students who submitted, started an attempt, or turned reminders off are skipped." %}</span>
+                            </div>
                         </div>
 
                         <p class="aw-field-hint aw-mt-3">{% blocktranslate with timezone=application_timezone %}All exam schedule times use {{ timezone }}.{% endblocktranslate %}</p>
@@ -330,6 +406,47 @@
                         </fieldset>
                     </div>
                 </section>
+
+                {% if removed_questions %}
+                <section class="aw-card" aria-labelledby="quiz-removed-heading">
+                    <div class="aw-card-head">
+                        <div class="aw-card-title">
+                            <svg class="aw-ico" aria-hidden="true"><use href="#i-layers"></use></svg>
+                            <h3 id="quiz-removed-heading">{% translate "Removed questions" %}</h3>
+                        </div>
+                        <span class="aw-pill aw-pill--muted aw-pill--plain">{{ removed_questions|length }} {% translate "Questions" %}</span>
+                    </div>
+                    <div class="aw-card-body">
+                        <p class="aw-small aw-muted">{% translate "Kept only so old submitted answers remain visible. They are hidden from students taking the quiz and are not counted in totals." %}</p>
+                        <div class="aw-table-wrap">
+                            <table class="aw-table">
+                                <thead>
+                                    <tr>
+                                        <th>{% translate "Question" %}</th>
+                                        <th>{% translate "Type" %}</th>
+                                        <th>{% translate "Points" %}</th>
+                                        <th>{% translate "Correct answer" %}</th>
+                                        <th>{% translate "Submitted answers" %}</th>
+                                        <th>{% translate "Removed" %}</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {% for row in removed_questions %}
+                                    <tr>
+                                        <td class="aw-break">{{ row.title }}</td>
+                                        <td>{{ row.type }}</td>
+                                        <td><bdi dir="ltr">{{ row.grade }}</bdi></td>
+                                        <td class="aw-break">{{ row.answer|default:"-" }}</td>
+                                        <td><bdi dir="ltr">{{ row.submitted }}</bdi></td>
+                                        <td>{{ row.removed_at|date:"Y-m-d H:i" }}</td>
+                                    </tr>
+                                    {% endfor %}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </section>
+                {% endif %}
             </div>
 
             <aside class="aw-editor-rail">

@@ -3,9 +3,21 @@
 from __future__ import annotations
 
 from calendar import Calendar
-from datetime import date
+from datetime import date, timedelta
 
 from django.utils import formats
+
+MONDAY_ANCHOR = date(2000, 1, 3)
+
+
+def weekday_header_labels(firstweekday: int = 0) -> list[str]:
+    """Locale-aware short weekday labels matching build_month_grid order."""
+    return [
+        formats.date_format(
+            MONDAY_ANCHOR + timedelta(days=(firstweekday + offset) % 7), "D"
+        )
+        for offset in range(7)
+    ]
 
 
 def build_month_grid(

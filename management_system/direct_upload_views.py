@@ -27,26 +27,32 @@ from .direct_uploads import (
     upload_limits_by_purpose,
 )
 from .models import DirectUploadAuthorization, User
+from .cache import cache_available
 from .utils.application_uploads import APPLICATION_DOCUMENT_FIELDS
-from .utils.decorators import can_manage_academic_setup, can_manage_content
+from .utils.client_identity import client_ip
+from .utils.decorators import (
+    can_manage_academic_setup,
+    can_manage_announcements,
+    can_manage_content,
+)
 
 logger = logging.getLogger(__name__)
 
-SESSION_APPLICANT_METADATA_KEY = "applicant_session_key"
-
 # A signup visitor is not signed in yet, so the document authorization cannot be
 # bound to an account. It is bound to the browser session instead and bounded by
-# a per-session counter, because that route has no login gate.
+# a per-session and a per-IP counter, because that route has no login gate.
 APPLICANT_CAPABILITY_LIMIT = 8
+APPLICANT_IP_LIMIT = 30
+APPLICANT_IP_WINDOW_SECONDS = 60 * 60
 APPLICANT_CAPABILITY_TTL_SECONDS = 3600
 APPLICANT_SESSION_PREFIX = "direct-upload-applicant:"
 
 ADMIN_PURPOSES = {
     DirectUploadAuthorization.Purpose.APK,
-    DirectUploadAuthorization.Purpose.TELEGRAM_ATTACHMENT,
     DirectUploadAuthorization.Purpose.HISTORICAL_INTAKE,
     DirectUploadAuthorization.Purpose.LEGACY_USER_CSV,
 }
+ANNOUNCEMENT_PURPOSES = {DirectUploadAuthorization.Purpose.TELEGRAM_ATTACHMENT}
 CONTENT_PURPOSES = {DirectUploadAuthorization.Purpose.QUIZ_JSON}
 
 
@@ -99,17 +105,37 @@ def applicant_session_digest(request) -> str:
     ).hexdigest()[:32]
 
 
-def _applicant_capability_allowed(digest: str) -> bool:
-    """Count capabilities per session; a cache outage must not block signup."""
+def _bump_counter(key: str, timeout: int) -> int:
+    """Increment a cache counter; the caller has already checked availability."""
+    if cache.add(key, 1, timeout=timeout):
+        return 1
+    count = cache.incr(key)
+    if count is None:
+        # A race or a backend hiccup: fall back to an explicit read/write.
+        count = int(cache.get(key) or 0) + 1
+        cache.set(key, count, timeout=timeout)
+    return int(count)
 
-    cache_key = f"direct_upload:applicant:{digest}"
+
+def _applicant_capability_allowed(digest: str, request) -> bool:
+    """Count capabilities per session and per IP; fail closed on a cache outage."""
+
+    if not cache_available():
+        return False
+    session_key = f"direct_upload:applicant:{digest}"
+    ip_key = f"direct_upload:applicant:ip:{client_ip(request) or 'unknown'}"
     try:
-        used = int(cache.get(cache_key) or 0)
-        if used >= APPLICANT_CAPABILITY_LIMIT:
+        if int(cache.get(session_key) or 0) >= APPLICANT_CAPABILITY_LIMIT:
             return False
-        cache.set(cache_key, used + 1, APPLICANT_CAPABILITY_TTL_SECONDS)
-    except Exception:  # noqa: BLE001 - cache outage is not an authorization signal
+        if int(cache.get(ip_key) or 0) >= APPLICANT_IP_LIMIT:
+            return False
+        if _bump_counter(session_key, APPLICANT_CAPABILITY_TTL_SECONDS) > APPLICANT_CAPABILITY_LIMIT:
+            return False
+        if _bump_counter(ip_key, APPLICANT_IP_WINDOW_SECONDS) > APPLICANT_IP_LIMIT:
+            return False
+    except Exception:  # noqa: BLE001 - the anonymous path fails closed
         logger.warning("applicant upload counter unavailable")
+        return False
     return True
 
 
@@ -135,7 +161,13 @@ def _authorize_applicant_document(request):
     digest = applicant_session_digest(request)
     if not digest:
         return _error("unauthenticated", _("Authentication required."), status=401)
-    if not _applicant_capability_allowed(digest):
+    if not cache_available():
+        return _error(
+            "unavailable",
+            _("Uploads are temporarily unavailable. Submit the form with the file instead."),
+            status=503,
+        )
+    if not _applicant_capability_allowed(digest, request):
         return _error(
             "rate_limited",
             _("Too many uploads from this browser. Try again later."),
@@ -205,6 +237,8 @@ def direct_upload_authorize(request):
             ) from exc
         if purpose in ADMIN_PURPOSES and not can_manage_academic_setup(user):
             return _error("forbidden", _("You cannot upload this file here."), status=403)
+        if purpose in ANNOUNCEMENT_PURPOSES and not can_manage_announcements(user):
+            return _error("forbidden", _("You cannot upload this file here."), status=403)
         if purpose in CONTENT_PURPOSES and not can_manage_content(user):
             return _error("forbidden", _("You cannot upload this file here."), status=403)
 
@@ -219,7 +253,7 @@ def direct_upload_authorize(request):
             target = _document_target(user, payload.get("target"))
         elif purpose == DirectUploadAuthorization.Purpose.SUPPORT_ATTACHMENT:
             target = f"user:{user.pk}"
-        elif purpose in ADMIN_PURPOSES or purpose in CONTENT_PURPOSES:
+        elif purpose in ADMIN_PURPOSES or purpose in CONTENT_PURPOSES or purpose in ANNOUNCEMENT_PURPOSES:
             target = f"manager:{user.pk}"
         else:
             raise DirectUploadError(
@@ -292,6 +326,8 @@ def direct_upload_limits(request):
     for purpose in DirectUploadAuthorization.Purpose.values:
         if purpose in ADMIN_PURPOSES and not can_manage_academic_setup(request.user):
             continue
+        if purpose in ANNOUNCEMENT_PURPOSES and not can_manage_announcements(request.user):
+            continue
         if purpose in CONTENT_PURPOSES and not can_manage_content(request.user):
             continue
         for entry in upload_limits_by_purpose(purpose):
@@ -301,15 +337,9 @@ def direct_upload_limits(request):
     return response
 
 
-def purpose_limits_for_template(purpose: str) -> list[dict]:
-    """Describe one purpose for a rendered picker hint."""
-
-    return upload_limits_by_purpose(purpose)
-
 
 __all__ = [
     "PURPOSE_LIMITS",
     "direct_upload_authorize",
     "direct_upload_limits",
-    "purpose_limits_for_template",
 ]

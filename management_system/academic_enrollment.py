@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Iterable, Mapping
 
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db import transaction
+from django.db import IntegrityError, connection, transaction
 from django.db.models import Max
 from django.utils.timezone import now
 from django.utils.translation import gettext as _
@@ -50,7 +50,6 @@ class PromotionFacts:
 
     results: Mapping[int, EvaluationResult]
     formulas: Mapping[int, PromotionFormula]
-    course_results: Mapping[tuple[int, int], list]
     max_level_ordering: int
     destination_scopes: Mapping[tuple[int, int], AcademicYearLevel]
     offerings: Mapping[tuple[int, int], CourseOffering]
@@ -80,15 +79,6 @@ def load_promotion_facts(result_ids) -> PromotionFacts:
             "academic_year_level__academic_year", "academic_year_level__level"
         ).prefetch_related("rules")
     }
-    course_results: dict[tuple[int, int], list] = defaultdict(list)
-    if result_map:
-        rows = EvaluationResult.objects.filter(
-            formula_id__in=formula_ids,
-            enrollment_id__in={result.enrollment_id for result in results},
-            course_offering__isnull=False,
-        ).select_related("course_offering__course")
-        for row in rows:
-            course_results[(row.formula_id, row.enrollment_id)].append(row)
     max_level_ordering = (
         Level.objects.aggregate(max_ordering=Max("ordering"))["max_ordering"] or 0
     )
@@ -126,7 +116,6 @@ def load_promotion_facts(result_ids) -> PromotionFacts:
     return PromotionFacts(
         results=result_map,
         formulas=formulas,
-        course_results=course_results,
         max_level_ordering=max_level_ordering,
         destination_scopes=destination_scopes,
         offerings=offerings,
@@ -155,8 +144,11 @@ def lock_application_status_for_edit(user_id: int, expected_status: str) -> User
     return user
 
 
+from .utils.decorators import is_admin
+
+
 def _require_admin(actor: User) -> None:
-    if not actor.is_authenticated or not actor.role or actor.role.role != "admin":
+    if not is_admin(actor):
         raise PermissionDenied(_("Only administrators can change academic enrollment state."))
 
 
@@ -224,7 +216,7 @@ def _course_results_for(result: EvaluationResult, lock=False):
         enrollment_id=result.enrollment_id,
         course_offering__isnull=False,
     ).select_related("course_offering__course")
-    return list(queryset.select_for_update() if lock else queryset)
+    return list(queryset.select_for_update(of=("self",)) if lock else queryset)
 
 
 def _promotion_failure_state(result: EvaluationResult, course_results):
@@ -243,6 +235,29 @@ def _promotion_failure_state(result: EvaluationResult, course_results):
     return failed
 
 
+def _promotion_decision(result: EvaluationResult, course_results):
+    """Return (passed, partial_failure, failed_courses) from one aggregate result.
+
+    An explicit aggregate override controls the decision: PASS promotes even
+    when course results failed, FAIL repeats even when no course failed.
+    Without an override, course FAIL results decide the outcome.
+    """
+
+    threshold = result.formula.failed_courses_repeat_threshold
+    if result.final_status == EvaluationResult.Status.UNEVALUABLE:
+        raise ValidationError(_("Override the aggregate result before promotion."))
+    if result.overridden_at is not None:
+        if result.final_status == EvaluationResult.Status.PASS:
+            return True, False, []
+        failed = [
+            course_result for course_result in course_results
+            if course_result.final_status == EvaluationResult.Status.FAIL
+        ]
+        return False, bool(failed) and len(failed) < threshold, failed
+    failed = _promotion_failure_state(result, course_results)
+    return not failed, bool(failed) and len(failed) < threshold, failed
+
+
 def _destination_scope(source_scope, destination_year, level_ordering):
     return AcademicYearLevel.objects.select_related("level").filter(
         academic_year=destination_year,
@@ -252,20 +267,37 @@ def _destination_scope(source_scope, destination_year, level_ordering):
 
 def _failed_destination_offerings(source_scope, destination_scope, failed_results, preloaded=None):
     course_ids = [result.course_offering.course_id for result in failed_results]
+    # A course belongs to one level, so the failed course cannot be offered in
+    # the next level. Repeat it at the source level in the destination year.
+    failed_scope = AcademicYearLevel.objects.filter(
+        academic_year_id=destination_scope.academic_year_id,
+        level_id=source_scope.level_id,
+    ).first()
+    if failed_scope is None:
+        raise ValidationError(
+            _("The level of the failed courses is not open in the active year.")
+        )
     if preloaded is not None:
         by_course = {
-            course_id: preloaded[(destination_scope.pk, course_id)]
+            course_id: preloaded[(failed_scope.pk, course_id)]
             for course_id in course_ids
-            if (destination_scope.pk, course_id) in preloaded
+            if (failed_scope.pk, course_id) in preloaded
         }
     else:
-        offerings = list(CourseOffering.objects.select_for_update().select_related("course").filter(
-            academic_year_level=destination_scope,
-            course_id__in=course_ids,
-            status=PublicationStatus.PUBLISHED,
-        ))
-        by_course = {offering.course_id: offering for offering in offerings}
+        by_course = {}
     missing = sorted(set(course_ids) - set(by_course))
+    if missing:
+        offerings = list(
+            CourseOffering.objects.select_for_update(of=("self",))
+            .select_related("course")
+            .filter(
+                academic_year_level=failed_scope,
+                course_id__in=missing,
+                status=PublicationStatus.PUBLISHED,
+            )
+        )
+        by_course.update({offering.course_id: offering for offering in offerings})
+        missing = sorted(set(course_ids) - set(by_course))
     if missing:
         raise ValidationError(
             _("Destination offerings are missing for failed course IDs: %(ids)s.")
@@ -274,10 +306,27 @@ def _failed_destination_offerings(source_scope, destination_scope, failed_result
     return [by_course[course_id] for course_id in course_ids]
 
 
+ACADEMIC_TRANSITION_LOCK = 0x4C4D5341434144
+
+
+def lock_academic_transition() -> None:
+    """Serialize year activation and promotion before any row locks.
+
+    Both operations take this transaction-level advisory lock first, so their
+    later AcademicYear/EvaluationResult row locks cannot deadlock each other.
+    """
+
+    if connection.vendor != "postgresql":
+        return
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT pg_advisory_xact_lock(%s)", [ACADEMIC_TRANSITION_LOCK])
+
+
 @transaction.atomic
 def activate_academic_year(year: AcademicYear, actor: User) -> AcademicYear:
     """Activate one academic year and materialize archived last-level access."""
     _require_admin(actor)
+    lock_academic_transition()
     locked_years = list(AcademicYear.objects.select_for_update().order_by("pk"))
     target = next((locked for locked in locked_years if locked.pk == year.pk), None)
     if target is None:
@@ -304,6 +353,8 @@ def set_application_status(
     """Set an application status with admin-only locking and enrollment rules."""
     _require_admin(actor)
     locked_user = User.objects.select_for_update().get(pk=application.pk)
+    if getattr(getattr(locked_user, "role", None), "role", None) != "student":
+        raise ValidationError(_("Only student applications can change status."))
     if status not in APPLICATION_STATUS_VALUES:
         raise ValidationError(_("Invalid application status."))
     if expected_status is not None:
@@ -350,18 +401,9 @@ def set_application_status(
     locked_user.decided_at = now()
     locked_user.save(update_fields=["application_status", "is_active", "role", "decided_by", "decided_at"])
 
-    enrollment, _created = Enrollment.objects.get_or_create(
-        student=locked_user,
-        academic_year_level=scope,
-        course_offering=None,
-        defaults={"enrollment_type": Enrollment.Type.NORMAL, "status": Enrollment.Status.ACTIVE, "enrolled_by": actor},
-    )
-    if enrollment.enrollment_type != Enrollment.Type.NORMAL or enrollment.course_offering_id:
-        raise ValidationError(_("The application already has an incompatible enrollment."))
-    if enrollment.status != Enrollment.Status.ACTIVE or enrollment.enrolled_by_id is None:
-        enrollment.status = Enrollment.Status.ACTIVE
-        enrollment.enrolled_by = enrollment.enrolled_by or actor
-        enrollment.save(update_fields=["status", "enrolled_by"])
+    # One canonical scope assignment: it deactivates any sibling active normal
+    # enrollment in the active year, so acceptance cannot create a second one.
+    enrollment = set_user_normal_enrollment_scope(locked_user, actor, scope)
     logger.info(
         "application status changed",
         extra={
@@ -396,7 +438,7 @@ def bulk_set_application_status(
         raise ValidationError(_("Invalid application status."))
 
     locked_users = list(
-        User.objects.select_for_update().filter(pk__in=user_ids).order_by("pk")
+        User.objects.select_for_update().select_related("role").filter(pk__in=user_ids).order_by("pk")
     )
     users_by_id = {user.pk: user for user in locked_users}
     results = {"success": [], "stale": [], "errors": [], "changed_users": []}
@@ -405,6 +447,12 @@ def bulk_set_application_status(
         user = users_by_id.get(user_id)
         if user is None:
             results["errors"].append({"id": user_id, "error": str(_("User not found."))})
+            continue
+        if getattr(getattr(user, "role", None), "role", None) != "student":
+            results["errors"].append({
+                "id": user_id,
+                "error": str(_("Only student applications can change status.")),
+            })
             continue
         expected_status = expected_statuses.get(user_id)
         if expected_status not in APPLICATION_STATUS_VALUES:
@@ -443,64 +491,20 @@ def bulk_set_application_status(
                 eligible = []
             else:
                 student_role = Role.objects.get(role="student")
-                eligible_ids = [user.pk for user in eligible]
-                enrollments = list(
-                    Enrollment.objects.select_for_update().filter(
-                        student_id__in=eligible_ids,
-                        academic_year_level_id=scope.pk,
-                        course_offering__isnull=True,
-                    )
-                )
-                enrollment_by_student = {enrollment.student_id: enrollment for enrollment in enrollments}
                 valid_users = []
                 for user in eligible:
-                    enrollment = enrollment_by_student.get(user.pk)
-                    if enrollment and (enrollment.enrollment_type != Enrollment.Type.NORMAL or enrollment.course_offering_id):
+                    try:
+                        # Canonical scope assignment: deactivates any sibling
+                        # active normal enrollment and refuses a completed one.
+                        set_user_normal_enrollment_scope(user, actor, scope)
+                    except ValidationError as exc:
                         results["errors"].append({
                             "id": user.pk,
-                            "error": str(_("The application already has an incompatible enrollment.")),
+                            "error": "; ".join(exc.messages),
                         })
                         continue
                     valid_users.append(user)
                 eligible = valid_users
-                eligible_ids = [user.pk for user in eligible]
-                missing_enrollments = [
-                    Enrollment(
-                        student_id=user.pk,
-                        academic_year_level_id=scope.pk,
-                        course_offering_id=None,
-                        enrollment_type=Enrollment.Type.NORMAL,
-                        status=Enrollment.Status.ACTIVE,
-                        enrolled_by_id=actor.pk,
-                    )
-                    for user in eligible
-                    if user.pk not in enrollment_by_student
-                ]
-                if missing_enrollments:
-                    Enrollment.objects.bulk_create(missing_enrollments, ignore_conflicts=True)
-                    enrollments = list(
-                        Enrollment.objects.select_for_update().filter(
-                            student_id__in=eligible_ids,
-                            academic_year_level_id=scope.pk,
-                            course_offering__isnull=True,
-                        )
-                    )
-                    enrollment_by_student = {enrollment.student_id: enrollment for enrollment in enrollments}
-                enrollment_updates = []
-                for user in eligible:
-                    enrollment = enrollment_by_student.get(user.pk)
-                    if enrollment is None:
-                        results["errors"].append({
-                            "id": user.pk,
-                            "error": str(_("The normal enrollment could not be created.")),
-                        })
-                        continue
-                    enrollment.status = Enrollment.Status.ACTIVE
-                    enrollment.enrolled_by_id = enrollment.enrolled_by_id or actor.pk
-                    enrollment_updates.append(enrollment)
-                if enrollment_updates:
-                    Enrollment.objects.bulk_update(enrollment_updates, ["status", "enrolled_by"])
-                eligible = [user for user in eligible if user.pk in {enrollment.student_id for enrollment in enrollment_updates}]
                 decision_time = now()
                 if eligible:
                     User.objects.filter(pk__in=[user.pk for user in eligible]).update(
@@ -622,6 +626,8 @@ def set_user_normal_enrollment_scope(
     )
     if enrollment.enrollment_type != Enrollment.Type.NORMAL or enrollment.course_offering_id:
         raise ValidationError(_("The selected enrollment is not a normal full-year enrollment."))
+    if enrollment.status == Enrollment.Status.COMPLETED:
+        raise ValidationError(_("A completed enrollment cannot be reactivated."))
     if enrollment.status != Enrollment.Status.ACTIVE or enrollment.enrolled_by_id is None:
         enrollment.status = Enrollment.Status.ACTIVE
         enrollment.enrolled_by = enrollment.enrolled_by or actor
@@ -646,7 +652,8 @@ def promote_evaluation_result(
 ) -> PromotionHistory:
     """Consume an aggregate result and apply course-aware promotion rules."""
     _require_admin(actor)
-    result = EvaluationResult.objects.select_for_update().select_related(
+    lock_academic_transition()
+    result = EvaluationResult.objects.select_for_update(of=("self",)).select_related(
         "formula__academic_year_level__academic_year",
         "formula__academic_year_level__level",
         "enrollment__student",
@@ -656,13 +663,13 @@ def promote_evaluation_result(
     formula = (facts.formulas.get(result.formula_id) if facts is not None else None) or result.formula
     if result.course_offering_id:
         raise ValidationError(_("Only the aggregate evaluation result can be promoted."))
-    if facts is not None:
-        if formula.academic_year_level_id in facts.incomplete_scopes:
-            raise ValidationError(
-                _("The formula calculation for this academic scope is incomplete. Finish it before promotion.")
-            )
-    else:
-        assert_formula_calculation_complete(formula.academic_year_level)
+    # Recheck after taking the transition lock: a formula save may have queued a
+    # recalculation after the caller preloaded its chunk facts.
+    if facts is not None and formula.academic_year_level_id in facts.incomplete_scopes:
+        raise ValidationError(
+            _("The formula calculation for this academic scope is incomplete. Finish it before promotion.")
+        )
+    assert_formula_calculation_complete(formula.academic_year_level)
     existing_history_id = PromotionHistory.objects.filter(
         evaluation_result_id=result_id
     ).values_list("pk", flat=True).first()
@@ -671,7 +678,7 @@ def promote_evaluation_result(
 
     source = Enrollment.objects.select_related(
         "student", "academic_year_level__academic_year", "academic_year_level__level"
-    ).select_for_update().get(pk=result.enrollment_id)
+    ).select_for_update(of=("self",)).get(pk=result.enrollment_id)
     if formula.academic_year_level_id != source.academic_year_level_id:
         raise ValidationError(_("The evaluation formula and enrollment scopes do not match."))
     if formula.course_offering_id:
@@ -681,23 +688,28 @@ def promote_evaluation_result(
     if source.status not in (Enrollment.Status.ACTIVE, Enrollment.Status.COMPLETED):
         raise ValidationError(_("Only active or completed enrollments can be promoted."))
 
-    if facts is not None:
-        course_results = list(
-            facts.course_results.get((result.formula_id, result.enrollment_id), [])
-        )
-    else:
-        course_results = _course_results_for(result, lock=True)
-    failed_results = _promotion_failure_state(result, course_results)
+    # Chunk facts are a read optimization, not a decision snapshot: reload the
+    # locked course results so a formula save or a course override that landed
+    # mid-chunk cannot promote stale statuses.
+    course_results = _course_results_for(result, lock=True)
+    failed_results = _promotion_decision(result, course_results)
+    passed, partial_failure, failed_results = failed_results
     source_scope = source.academic_year_level
     source_year = source_scope.academic_year
-    if facts is not None and facts.active_years:
-        active_years = list(
-            AcademicYear.objects.select_for_update()
-            .filter(pk__in=[year.pk for year in facts.active_years])
-            .order_by("ordering", "pk")
-        )
-    else:
-        active_years = list(AcademicYear.objects.select_for_update().filter(is_active=True).order_by("ordering", "pk"))
+    active_years = list(
+        AcademicYear.objects.select_for_update()
+        .filter(is_active=True)
+        .order_by("ordering", "pk")
+    )
+    if (
+        facts is not None
+        and facts.active_years
+        and {year.pk for year in facts.active_years}
+        != {year.pk for year in active_years}
+    ):
+        # The year changed after the chunk facts were loaded; resolve the
+        # destination scopes and payments against the fresh active year.
+        facts = load_promotion_facts([result.pk])
     if len(active_years) != 1 or active_years[0].ordering <= source_year.ordering:
         raise ValidationError(_("Activate a higher academic year before promotion."))
     destination_year = active_years[0]
@@ -712,10 +724,6 @@ def promote_evaluation_result(
             if scope is not None:
                 return scope
         return _destination_scope(source_scope, destination_year, ordering)
-
-    passed = not failed_results
-    threshold = formula.failed_courses_repeat_threshold
-    partial_failure = bool(failed_results) and len(failed_results) < threshold
 
     destination_scope = None
     create_normal_destination = False
@@ -772,13 +780,19 @@ def promote_evaluation_result(
             ).exists()
         if destination_exists:
             raise ValidationError(_("A destination normal enrollment already exists for this student."))
-        destination = Enrollment.objects.create(
-            student=source.student,
-            academic_year_level=destination_scope,
-            enrollment_type=Enrollment.Type.NORMAL,
-            status=Enrollment.Status.ACTIVE,
-            enrolled_by=actor,
-        )
+        try:
+            with transaction.atomic():
+                destination = Enrollment.objects.create(
+                    student=source.student,
+                    academic_year_level=destination_scope,
+                    enrollment_type=Enrollment.Type.NORMAL,
+                    status=Enrollment.Status.ACTIVE,
+                    enrolled_by=actor,
+                )
+        except IntegrityError as exc:
+            raise ValidationError(
+                _("A destination normal enrollment already exists for this student.")
+            ) from exc
 
     created_exceptional = []
     for offering in exceptional_offerings:
@@ -982,9 +996,14 @@ def promote_historical_summary(
     promotion_reason = reason.strip()
     if not promotion_reason:
         raise ValidationError(_("A manual historical promotion requires a reason."))
-    summary = HistoricalAcademicSummary.objects.select_for_update().select_related(
+    summary = HistoricalAcademicSummary.objects.select_for_update(of=("self",)).select_related(
         "student", "academic_year_level__academic_year", "academic_year_level__level"
     ).get(pk=summary_id)
+    active_year_id = AcademicYear.objects.filter(is_active=True).values_list("pk", flat=True).first()
+    if active_year_id and summary.academic_year_level.academic_year_id == active_year_id:
+        raise ValidationError(
+            _("A historical summary for the active academic year cannot be promoted.")
+        )
     if summary.promoted_at:
         raise ValidationError(_("This historical summary has already been promoted."))
     if summary.outcome not in PROMOTABLE_HISTORICAL_OUTCOMES:
@@ -994,7 +1013,7 @@ def promote_historical_summary(
     is_last_level = is_last_academic_level(summary.academic_year_level.level)
     destination = None
     if destination_scope_id:
-        destination = AcademicYearLevel.objects.select_for_update().select_related(
+        destination = AcademicYearLevel.objects.select_for_update(of=("self",)).select_related(
             "academic_year", "level"
         ).get(pk=destination_scope_id)
         if not destination.academic_year.is_active:
@@ -1222,11 +1241,13 @@ def _materialize_last_level_exceptional_access(destination_year: AcademicYear, a
             )
         }
         to_create = []
+        created_keys = set()
         for result, _rows, failed_rows in eligible:
             for failed_row in failed_rows:
                 offering = destination_offerings[failed_row.course_offering.course_id]
                 key = (result.enrollment.student_id, offering.pk)
-                if key not in existing:
+                if key not in existing and key not in created_keys:
+                    created_keys.add(key)
                     to_create.append(Enrollment(
                         student_id=result.enrollment.student_id,
                         academic_year_level=target_scope,

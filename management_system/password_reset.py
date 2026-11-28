@@ -14,6 +14,7 @@ from django.conf import settings
 from django.contrib.auth import views as auth_views
 from django.contrib.auth.forms import PasswordResetForm
 from django.core.cache import cache
+from django.core.exceptions import ImproperlyConfigured
 from django.shortcuts import redirect
 from django.urls import reverse, reverse_lazy
 
@@ -57,17 +58,29 @@ def password_reset_request_allowed(email: str) -> bool:
 def _reset_url(context: dict) -> str:
     """Build the absolute reset link from the canonical site domain.
 
-    Falls back to the request host only when no canonical domain is configured,
-    so a forged Host header cannot point the emailed link at another site.
+    Only DJANGO_SITE_DOMAIN or a concrete configured ALLOWED_HOSTS entry is
+    used; the request Host is never trusted, so a forged Host header cannot
+    point the emailed link at another site.
     """
     path = reverse(
         "password_reset_confirm",
         kwargs={"uidb64": context["uid"], "token": context["token"]},
     )
     site_domain = (getattr(settings, "DJANGO_SITE_DOMAIN", "") or "").rstrip("/")
-    if site_domain:
-        return f"{site_domain}{path}"
-    return f"{context['protocol']}://{context['domain']}{path}"
+    if not site_domain:
+        configured_hosts = [
+            host for host in getattr(settings, "ALLOWED_HOSTS", [])
+            if host and host != "*" and not host.startswith(".")
+        ]
+        if configured_hosts:
+            site_domain = f"https://{configured_hosts[0]}"
+    if not site_domain:
+        raise ImproperlyConfigured(
+            "DJANGO_SITE_DOMAIN must be configured for password reset links."
+        )
+    if not site_domain.startswith(("http://", "https://")):
+        site_domain = f"https://{site_domain}"
+    return f"{site_domain}{path}"
 
 
 class QueuedPasswordResetForm(PasswordResetForm):

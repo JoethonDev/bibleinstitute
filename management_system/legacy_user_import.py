@@ -34,27 +34,12 @@ from .admin_operations import (
 )
 
 
-LEGACY_IMPORT_MAX_BYTES = 2 * 1024 * 1024
 LEGACY_IMPORT_MAX_ROWS = 1000
 LEGACY_IMPORT_COLUMNS = 5
 MAX_IMPORT_ERRORS = 100
 # Placeholder used by the pre-enqueue check: the real field validators run
 # again in the worker where the supplied password is hashed before apply.
 _PENDING_PASSWORD = "!"
-
-
-def read_legacy_import_upload(upload) -> bytes:
-    """Read at most the endpoint byte budget after rejecting early."""
-
-    declared = getattr(upload, "size", None)
-    if isinstance(declared, int) and declared > LEGACY_IMPORT_MAX_BYTES:
-        raise ValidationError(_("The user CSV file is too large."))
-    content = upload.read(LEGACY_IMPORT_MAX_BYTES + 1)
-    if len(content) > LEGACY_IMPORT_MAX_BYTES:
-        raise ValidationError(_("The user CSV file is too large."))
-    if not content.strip():
-        raise ValidationError(_("The user CSV file is empty."))
-    return content
 
 
 def validate_legacy_import_rows(content: bytes, *, hash_passwords: bool) -> dict:

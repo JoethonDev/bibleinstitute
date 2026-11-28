@@ -58,7 +58,7 @@
             </div>
             <div class="aw-kv">
                 <dt>{% translate "Duration (minutes)" %}</dt>
-                <dd>{{ import_summary.duration_minutes|default_if_none:60 }}</dd>
+                <dd>{% if import_summary.duration_minutes %}{{ import_summary.duration_minutes }}{% else %}{% translate "No limit" %}{% endif %}</dd>
             </div>
             <div class="aw-kv">
                 <dt>{% translate "Total Grade" %}</dt>
@@ -75,7 +75,7 @@
         <div class="quiz-import-preview-wrap aw-mt-3" role="region" tabindex="0" aria-label="{% translate "Quiz preview" %}">
             <div class="quiz-import-preview" id="quiz-import-preview" inert>
                 <h6 class="quiz-import-preview-title">{% translate "Quiz preview" %}</h6>
-                {% include 'questions_rendering.html' with is_student=False mode="edit" questions=import_questions question_types=question_types %}
+                {% include 'questions_rendering.html' with is_student=False mode="edit" preview=True questions=import_questions question_types=question_types %}
             </div>
         </div>
 

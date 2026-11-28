@@ -30,6 +30,22 @@
   </nav>
   {% endif %}
 
+  {% if not is_management_view %}
+  <section class="sn-card sn-reminder-card" aria-labelledby="sn-reminder-title">
+    <div class="sn-reminder-copy">
+      <span class="sn-eyebrow">{% translate "Exam reminders" %}</span>
+      <h2 id="sn-reminder-title">{% if request.user.quiz_reminders_enabled %}{% translate "Reminders are on" %}{% else %}{% translate "Reminders are off" %}{% endif %}</h2>
+      <p>{% translate "We remind you on the browser and Telegram before a quiz closes if you have not taken it." %}</p>
+    </div>
+    <form method="post" action="{% url 'student-quiz-reminder-preference' %}">
+      {% csrf_token %}
+      <input type="hidden" name="next" value="{{ request.path }}">
+      <input type="hidden" name="enabled" value="{% if request.user.quiz_reminders_enabled %}0{% else %}1{% endif %}">
+      <button type="submit" class="sn-btn sn-btn--ghost sn-btn--sm">{% if request.user.quiz_reminders_enabled %}{% translate "Turn off exam reminders" %}{% else %}{% translate "Turn on exam reminders" %}{% endif %}</button>
+    </form>
+  </section>
+  {% endif %}
+
   {% if active_scope and not is_management_view %}
   <div class="sn-context-strip">
     <span class="sn-ctx-item"><svg class="sn-ico" aria-hidden="true"><use href="#i-calendar"></use></svg><span><b>{{ active_scope.academic_year.name }}</b> {% translate "active year" %}</span></span>

@@ -11,11 +11,11 @@ the field ids are never duplicated in one document.
         <div class="aw-form-grid">
             <div class="aw-field">
                 <label for="id_version_name">{% translate "Version name" %}</label>
-                <input id="id_version_name" class="aw-input" type="text" name="version_name" maxlength="50" required placeholder="1.2.0">
+                <input id="id_version_name" class="aw-input" type="text" name="version_name" maxlength="50" required placeholder="1.2.0" value="{{ release_draft.version_name|default:'' }}">
             </div>
             <div class="aw-field">
                 <label for="id_version_code">{% translate "Version code" %}</label>
-                <input id="id_version_code" class="aw-input" type="number" name="version_code" min="1" required placeholder="12">
+                <input id="id_version_code" class="aw-input" type="number" name="version_code" min="1" required placeholder="12" value="{{ release_draft.version_code|default:'' }}">
             </div>
             <div class="aw-field">
                 <label for="id_apk">{% translate "APK file" %}</label>
@@ -26,7 +26,7 @@ the field ids are never duplicated in one document.
             </div>
             <div class="aw-field">
                 <label for="id_release_notes">{% translate "Release notes" %}</label>
-                <input id="id_release_notes" class="aw-input" type="text" name="release_notes" maxlength="2000">
+                <input id="id_release_notes" class="aw-input" type="text" name="release_notes" maxlength="2000" value="{{ release_draft.release_notes|default:'' }}">
             </div>
         </div>
         <div class="aw-form-actions">

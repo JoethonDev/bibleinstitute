@@ -341,39 +341,38 @@ class R2Manager:
             return None
         return text
 
-    def rename_m3u8_with_segments(
+    def copy_m3u8_with_segments(
         self, old_key: str, new_key: str, *, progress_callback=None, resume=False
-    ) -> Tuple[bool, str, List[str]]:
-        """Rename a manifest and rewrite/rename its exact `.ts` children.
+    ) -> Tuple[bool, str, List[str], List[str]]:
+        """Copy a manifest and its exact `.ts` children to the new base.
 
         The playlist contents are the source of truth: every referenced
-        segment is copied to the new base name, the playlist lines are
-        rewritten to the new references, the new manifest is uploaded, and
-        only then are the old children deleted before the old parent. The
-        paired audio manifest/MP3 sibling is intentionally untouched; only
-        the selected manifest and its direct children move.
+        segment is copied and the playlist lines are rewritten. Originals
+        are not deleted here; the caller rewrites record references first
+        and then calls ``delete_m3u8_originals``. The paired audio
+        manifest/MP3 sibling is intentionally untouched.
         """
         if not isinstance(old_key, str) or not isinstance(new_key, str):
-            return False, "Invalid file key.", []
+            return False, "Invalid file key.", [], []
         if not old_key.lower().endswith(".m3u8") or not new_key.lower().endswith(".m3u8"):
-            return False, "Both files must be m3u8 manifests.", []
+            return False, "Both files must be m3u8 manifests.", [], []
         if old_key == new_key:
-            return False, "The new name must differ.", []
+            return False, "The new name must differ.", [], []
         if not self._is_safe_object_key(old_key) or not self._is_safe_object_key(new_key):
-            return False, "Invalid file key.", []
+            return False, "Invalid file key.", [], []
 
         old_folder = "/".join(old_key.split("/")[:-1])
         new_folder = "/".join(new_key.split("/")[:-1])
         old_base = old_key.split("/")[-1][:-len(".m3u8")]
         new_base = new_key.split("/")[-1][:-len(".m3u8")]
         if not old_base or not new_base:
-            return False, "Invalid file name.", []
+            return False, "Invalid file name.", [], []
 
         text = self._read_manifest_text(old_key)
         if text is None:
             if resume and self._object_exists(new_key):
-                return True, "", [new_key]
-            return False, "The manifest could not be read.", []
+                return True, "", [new_key], []
+            return False, "The manifest could not be read.", [], []
 
         pairs: List[Tuple[str, str, str, str]] = []
         seen_old: set = set()
@@ -382,20 +381,20 @@ class R2Manager:
             if not line or line.startswith("#") or not line.lower().endswith(".ts"):
                 continue
             if line.startswith("/") or "\\" in line or "://" in line:
-                return False, f"Unsupported segment reference: {line}.", []
+                return False, f"Unsupported segment reference: {line}.", [], []
             if "?" in line or "#" in line:
-                return False, f"Unsupported segment reference: {line}.", []
+                return False, f"Unsupported segment reference: {line}.", [], []
             ref_parts = line.split("/")
             if any(not part or part in (".", "..") for part in ref_parts):
-                return False, f"Unsupported segment reference: {line}.", []
+                return False, f"Unsupported segment reference: {line}.", [], []
             resolved = posixpath.normpath(posixpath.join(old_folder, line)) if old_folder else posixpath.normpath(line)
             if resolved.startswith("../") or resolved in (".", ".."):
-                return False, f"Unsupported segment reference: {line}.", []
+                return False, f"Unsupported segment reference: {line}.", [], []
             if old_folder and not resolved.startswith(old_folder + "/"):
-                return False, f"Unsupported segment reference: {line}.", []
+                return False, f"Unsupported segment reference: {line}.", [], []
             resolved_parts = resolved.split("/")
             if len(resolved_parts) < 2:
-                return False, f"Unsupported segment reference: {line}.", []
+                return False, f"Unsupported segment reference: {line}.", [], []
             parent = resolved_parts[-2]
             filename = resolved_parts[-1]
             if parent in ("Video Segments", "Audio Segments"):
@@ -403,11 +402,11 @@ class R2Manager:
             elif resolved_parts[:-1] == old_folder.split("/") if old_folder else "/" not in resolved:
                 sub = ""
                 if not (filename.endswith(".ts") and filename.startswith(old_base + "_")):
-                    return False, f"Unsupported segment reference: {line}.", []
+                    return False, f"Unsupported segment reference: {line}.", [], []
             else:
-                return False, f"Unsupported segment reference: {line}.", []
+                return False, f"Unsupported segment reference: {line}.", [], []
             if not filename.startswith(old_base + "_"):
-                return False, f"Segment {filename} does not match {old_base}.", []
+                return False, f"Segment {filename} does not match {old_base}.", [], []
             if resolved in seen_old:
                 continue
             seen_old.add(resolved)
@@ -428,10 +427,10 @@ class R2Manager:
             pairs.append((line, resolved, new_ref, new_resolved))
 
         if self._object_exists(new_key) and not resume:
-            return False, "A file with the new name already exists.", []
+            return False, "A file with the new name already exists.", [], []
         for _, _, _, new_child in pairs:
             if self._object_exists(new_child) and not resume:
-                return False, f"Segment {new_child.split('/')[-1]} already exists.", []
+                return False, f"Segment {new_child.split('/')[-1]} already exists.", [], []
 
         created: List[str] = []
         total = len(pairs) + 1
@@ -471,10 +470,16 @@ class R2Manager:
                     self.client.delete_object(Bucket=self.bucket_name, Key=key)
                 except Exception:
                     pass
-            return False, "The rename failed before any old file was removed.", []
+            return False, "The rename failed before any old file was removed.", [], []
 
-        # Old children go first so the old parent is removed last.
         old_children = [old_child for _, old_child, _, _ in pairs]
+        return True, "", created, old_children
+
+    def delete_m3u8_originals(
+        self, old_key: str, old_children: List[str], *, progress_callback=None
+    ) -> Tuple[bool, str]:
+        """Delete a renamed manifest's old segments, then the old manifest."""
+        total = len(old_children) + 1
         self._report_rename_progress(progress_callback, "deleting", 0, total)
         for start in range(0, len(old_children), 1000):
             batch = old_children[start:start + 1000]
@@ -485,22 +490,23 @@ class R2Manager:
                 )
             except Exception as e:
                 print(f"Old segments not fully removed for {old_key}: {e}")
-                return False, "Renamed, but some old segment files remain.", created
+                return False, "Renamed, but some old segment files remain."
             errors = response.get("Errors", [])
-            deleted = len(batch) - len(errors)
-            self._report_rename_progress(progress_callback, "deleting", start + deleted, total)
             if errors:
                 print(f"Old segments not fully removed for {old_key}: {errors}")
-                return False, "Renamed, but some old segment files remain.", created
+                return False, "Renamed, but some old segment files remain."
+            self._report_rename_progress(
+                progress_callback, "deleting", start + len(batch), total
+            )
         try:
             self.client.delete_object(Bucket=self.bucket_name, Key=old_key)
         except Exception as e:
             print(f"Error removing old manifest {old_key}: {e}")
-            return False, "Renamed, but the old manifest remains.", created
+            return False, "Renamed, but the old manifest remains."
         self._report_rename_progress(progress_callback, "deleting", total, total)
-        return True, "", created
+        return True, ""
 
-    def rename_file(self, old_key: str, new_key: str, *, progress_callback=None, resume=False) -> bool:
+    def rename_file(self, old_key: str, new_key: str, *, progress_callback=None, resume=False, delete_source=True) -> bool:
         """
         Rename a file (implemented as copy + delete)
         
@@ -528,6 +534,8 @@ class R2Manager:
         except Exception as e:
             print(f"Error copying file from {old_key} to {new_key}: {e}")
             return False
+        if not delete_source:
+            return True
 
         try:
             self._report_rename_progress(progress_callback, "deleting", 0, 1)

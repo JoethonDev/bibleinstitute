@@ -256,8 +256,8 @@ panels through data-aw-tabs / data-aw-tab / data-aw-tabpanel.
 
                         {# Read-only scope display so the administrator sees the targeted scope. #}
                         <div class="aw-field">
-                            <label class="aw-field-label">{% translate "Academic Scope" %}</label>
-                            <input type="text" class="aw-input" value="{{ selected_scope.academic_year.name }} - {{ selected_scope.level.display_name }}" readonly>
+                            <label class="aw-field-label" for="promotion-scope-display">{% translate "Academic Scope" %}</label>
+                            <input id="promotion-scope-display" type="text" class="aw-input" value="{{ selected_scope.academic_year.name }} - {{ selected_scope.level.display_name }}" readonly>
                         </div>
 
                         {# Course offering: hidden value for the aggregate formula, selectable for a course override. #}
@@ -756,11 +756,11 @@ panels through data-aw-tabs / data-aw-tab / data-aw-tabpanel.
                                             {% for course in snapshot.courses %}
                                             <li>
                                                 <span>{% if course.course_name %}{{ course.course_name }}{% else %}{% translate "Course" %}{% endif %}</span>
-                                                {% if course.computed_status == "pass" %}
+                                                {% if course.final_status == "pass" %}
                                                 <span class="aw-pill aw-pill--green">{% translate "Pass" %}</span>
-                                                {% elif course.computed_status == "fail" %}
+                                                {% elif course.final_status == "fail" %}
                                                 <span class="aw-pill aw-pill--red">{% translate "Fail" %}</span>
-                                                {% elif course.computed_status == "unevaluable" %}
+                                                {% elif course.final_status == "unevaluable" %}
                                                 <span class="aw-pill aw-pill--amber">{% translate "Unevaluable" %}</span>
                                                 {% endif %}
                                                 {% if course.score is not None %}

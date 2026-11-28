@@ -17,6 +17,7 @@ from datetime import datetime, timedelta
 from urllib.parse import quote, urlsplit
 
 import requests
+from celery.exceptions import SoftTimeLimitExceeded
 from django.conf import settings
 from django.core.cache import cache
 from django.core.exceptions import ImproperlyConfigured
@@ -25,6 +26,7 @@ from django.utils import timezone
 
 from .models import MediaGateToken
 from .media_segment_keys import normalize_segment_key
+from .storage_ownership import PRIVATE_STORAGE_PREFIXES
 
 logger = logging.getLogger(__name__)
 
@@ -34,25 +36,14 @@ GATE_CACHE_KEY = "media_gate:published_pair:v1"
 GATE_LOCK_KEY = 0x4D45444941474154
 PROVIDER_TIMEOUT_SECONDS = 10
 LOAD_DATABASE_MARKER = "lms-load-disposable:v1"
-PRIVATE_MEDIA_PREFIXES = (
-    "applications",
-    "admin-operations",
-    "galleries",
-    "Raw Files",
-    "gallery-staging",
-    "direct-upload-staging",
-    "Telegram Support",
-    "Telegram Broadcast",
-    "app-releases",
+PRIVATE_MEDIA_PREFIXES = tuple(
+    prefix.strip("/") for prefix in PRIVATE_STORAGE_PREFIXES
 )
 GATE_PHASE = "http_request_transform"
 WAF_PHASE = "http_request_firewall_custom"
 GATE_RULE_REF = "lms_media_gate_rewrite"
 SENTINEL_REF = "lms_media_gate_sentinel"
 DENY_RULE_REF = "lms_media_gate"
-SENTINEL_KEY = "__lms_media_denied__/missing.ts"
-# A rewrite target must be a function call on this plan; the API parser rejects
-# a bare string literal. Keep this in step with SENTINEL_KEY.
 SENTINEL_TARGET = 'concat("/__lms_media_denied__", "/missing.ts")'
 GATE_PREFIX_LENGTH = len(GATE_PREFIX) + 16
 SEGMENT_PATH_PATTERN = (
@@ -126,16 +117,6 @@ def _require_disposable_load_database() -> None:
         raise MediaGateUnavailable("phase6_database_marker_mismatch")
 
 
-def rotation_schedule_seconds() -> int:
-    """Return the Beat cadence; the task separately checks the DB marker."""
-    return (
-        30
-        if os_value("MEDIA_GATE_PERIOD_SECONDS") == "120"
-        and os_value("MEDIA_GATE_ALLOW_SHORT_PERIOD") == "1"
-        else 300
-    )
-
-
 def cache_ttl_seconds(period: int | None = None) -> int:
     return max(1, min(300, (period if period is not None else period_seconds()) // 4))
 
@@ -145,10 +126,6 @@ def new_gate_token() -> str:
     if not TOKEN_RE.fullmatch(token):
         raise MediaGateError("generated_token_invalid")
     return token
-
-
-def rotation_due(row: MediaGateToken | None, moment: datetime) -> bool:
-    return row is None or moment >= row.current_started_at + timedelta(seconds=period_seconds())
 
 
 def _valid_token(token: object) -> bool:
@@ -549,7 +526,7 @@ def _reconcile_committed_pair() -> None:
             publication = _publication(row)
             period = period_seconds()
             transaction.on_commit(lambda: _cache_publication(publication, period))
-    except (DatabaseError, MediaGateError, MediaGateUnavailable):
+    except (DatabaseError, MediaGateError, MediaGateUnavailable, SoftTimeLimitExceeded):
         logger.exception("media_gate_committed_pair_reconcile_failed")
 
 
@@ -606,10 +583,16 @@ def rotate_token(now: datetime | None = None) -> RotationResult:
             publication = _publication(row)
             transaction.on_commit(lambda: _cache_publication(publication, period))
             return RotationResult("rotated", current, previous)
-    except (DatabaseError, MediaGateError, MediaGateUnavailable) as exc:
+    except (DatabaseError, MediaGateError, MediaGateUnavailable, SoftTimeLimitExceeded) as exc:
         if provider_pushed:
+            # The soft limit rolled the pair back after the edge may already
+            # hold it; republish the committed pair so clients are not refused.
             _reconcile_committed_pair()
-        reason = getattr(exc, "code", "database_error")
+        reason = (
+            "rotation_timeout"
+            if isinstance(exc, SoftTimeLimitExceeded)
+            else getattr(exc, "code", "database_error")
+        )
         logger.error("media_gate_rotation_publication_failed code=%s", reason)
         return RotationResult("failed", reason=reason)
 
@@ -627,7 +610,7 @@ def repair_gate_from_committed_pair() -> bool:
             period = period_seconds()
             transaction.on_commit(lambda: _cache_publication(publication, period))
         return True
-    except (DatabaseError, MediaGateError, MediaGateUnavailable) as exc:
+    except (DatabaseError, MediaGateError, MediaGateUnavailable, SoftTimeLimitExceeded) as exc:
         logger.error(
             "media_gate_waf_repair_failed code=%s",
             getattr(exc, "code", "database_error"),

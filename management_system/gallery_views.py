@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import timedelta
 
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
@@ -10,14 +11,15 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.paginator import Paginator
 from django.db import transaction
 from django.db.models import Count, F, Q
-from django.http import JsonResponse
+from django.http import Http404, JsonResponse
 from django.shortcuts import get_object_or_404, redirect
 from django.urls import reverse
 from django.utils.translation import gettext as _
+from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
 from . import graduation_gallery as gg
-from .gallery_tasks import enqueue_gallery_job
+from .gallery_tasks import LEASE_SECONDS, enqueue_gallery_job, requeue_gallery_job
 from .models import AcademicYearLevel, GraduationGalleryItem, GraduationGalleryJob
 from .models import StudentMode
 from .student_experience.mode import resolve_student_mode
@@ -241,10 +243,27 @@ def gallery_upload_authorize(request):
     })
 
 
+def _gallery_job_for_actor(user, job_id: str) -> GraduationGalleryJob:
+    """Resolve a job only inside the actor's gallery scopes or own uploads."""
+    job = get_object_or_404(
+        GraduationGalleryJob.objects.select_related("academic_year_level"),
+        public_id=job_id,
+    )
+    if gg.is_management_user(user):
+        visible = gg.graduation_scopes_for_user(user).filter(
+            pk=job.academic_year_level_id
+        )
+        if not visible.exists():
+            raise Http404
+    elif job.created_by_id != user.pk:
+        raise Http404
+    return job
+
+
 @capability_required(gg.can_upload_gallery)
 @require_GET
 def gallery_job_status(request, job_id: str):
-    job = get_object_or_404(GraduationGalleryJob, public_id=job_id)
+    job = _gallery_job_for_actor(request.user, job_id)
     return JsonResponse({
         "job_id": str(job.public_id),
         "status": job.status,
@@ -253,6 +272,34 @@ def gallery_job_status(request, job_id: str):
         "failed_files": job.failed_files,
         "last_error": job.last_error,
     })
+
+
+@capability_required(gg.can_upload_gallery)
+@require_POST
+def gallery_job_retry(request, job_id: str):
+    """Requeue one failed gallery job; the worker owns all progress."""
+    job = _gallery_job_for_actor(request.user, job_id)
+    stale_before = timezone.now() - timedelta(seconds=LEASE_SECONDS)
+    with transaction.atomic():
+        locked = (
+            GraduationGalleryJob.objects.select_for_update()
+            .filter(
+                Q(status=GraduationGalleryJob.Status.FAILED)
+                | Q(
+                    status=GraduationGalleryJob.Status.PROCESSING,
+                    updated_at__lt=stale_before,
+                ),
+                pk=job.pk,
+            )
+            .first()
+        )
+        if locked is None:
+            messages.error(request, _("Only a failed or abandoned gallery job can be retried."))
+            return redirect("graduation-gallery-manage")
+        requeue_gallery_job(locked)
+        transaction.on_commit(lambda: enqueue_gallery_job(str(locked.public_id)))
+    messages.success(request, _("The upload was queued again."))
+    return redirect("graduation-gallery-manage")
 
 
 @capability_required(gg.can_delete_gallery)

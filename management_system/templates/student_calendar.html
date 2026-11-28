@@ -11,9 +11,9 @@
   <h1 class="sd-calendar-title">{% translate "My Academic Calendar" %}</h1>
   {% if scope_options|length > 1 %}
   <form class="sd-cal-scope" method="get" action="{% url 'student-calendar' %}">
-    <input type="hidden" name="month" value="{{ cur_month }}">
+    <input type="hidden" name="month" value="{{ cur_year }}-{{ cur_month }}">
     <label for="scope-select" class="form-label">{% translate "Academic Scope" %}</label>
-    <select id="scope-select" name="scope" class="form-select" onchange="this.form.submit()">
+    <select id="scope-select" name="enrollment_scope" class="form-select" onchange="this.form.submit()">
       {% for option in scope_options %}
       <option value="{{ option.value }}"{% if option.is_current %} selected{% endif %}>{{ option.label }}</option>
       {% endfor %}
@@ -32,7 +32,7 @@
         <div class="sd-cal-top">
           <div class="sd-cal-nav" role="group" aria-label="{% translate 'Month navigation' %}">
             {% if prev_month %}
-            <a class="sd-cal-arrow" href="?{{ prev_month }}&scope={{ scope_id }}" aria-label="{% translate 'Previous month' %}">
+            <a class="sd-cal-arrow" href="?{{ prev_month }}&enrollment_scope={{ scope_id }}" aria-label="{% translate 'Previous month' %}">
               <i class="fas fa-chevron-{% if request.LANGUAGE_CODE == 'ar' %}right{% else %}left{% endif %}"></i>
             </a>
             {% else %}
@@ -41,7 +41,7 @@
             </span>
             {% endif %}
             <form class="sd-cal-month-form" method="get" action="{% url 'student-calendar' %}">
-              <input type="hidden" name="scope" value="{{ scope_id }}">
+              <input type="hidden" name="enrollment_scope" value="{{ scope_id }}">
               <label for="student-month-select" class="visually-hidden">{% translate "Choose a month" %}</label>
               <select id="student-month-select" name="month" class="sd-cal-month-select" aria-label="{% translate 'Choose a month' %}" onchange="this.form.submit()">
                 {% for option in month_options %}
@@ -50,7 +50,7 @@
               </select>
             </form>
             {% if next_month %}
-            <a class="sd-cal-arrow" href="?{{ next_month }}&scope={{ scope_id }}" aria-label="{% translate 'Next month' %}">
+            <a class="sd-cal-arrow" href="?{{ next_month }}&enrollment_scope={{ scope_id }}" aria-label="{% translate 'Next month' %}">
               <i class="fas fa-chevron-{% if request.LANGUAGE_CODE == 'ar' %}left{% else %}right{% endif %}"></i>
             </a>
             {% else %}
@@ -60,7 +60,7 @@
             {% endif %}
           </div>
           {% if today_query %}
-          <a class="sd-cal-today" href="?{{ today_query }}&scope={{ scope_id }}">
+          <a class="sd-cal-today" href="?{{ today_query }}&enrollment_scope={{ scope_id }}">
             <i class="fas fa-calendar-day" aria-hidden="true"></i>{% translate "Today" %}
           </a>
           {% endif %}

@@ -41,6 +41,13 @@ assert.equal(
     context.queueChecks.key('12', '34', '56', 'session-a'),
     'lms:progress:v1:12:34:56:session-a',
 );
+// The first session is preceded by the init() reconcile for stored entries, so
+// startSession must not repeat it (that re-posted a deferred entry on every load).
+assert.match(
+    source,
+    /if \(hadSession\) this\.reconcilePendingProgressQueues\(\);/,
+    'the first session must not repeat the page-load queue reconcile',
+);
 
 const pending = {
     payload: {
@@ -88,6 +95,32 @@ const replayActivity = context.queueChecks.reconcile(pending, {
 });
 assert.equal(replayActivity.remainingActiveSeconds, 0);
 assert.equal(replayActivity.unreconciledActiveSeconds, 7.5);
+
+// A live session's budget-deferred suffix is kept for the next normal
+// heartbeat; it must not be scheduled as immediate work.
+const exhausted = context.queueChecks.reconcile(pending, {
+    status: 'ok',
+    reason: 'credit_budget_exhausted',
+    session_id: 'session-a',
+    sequence: 3,
+    accepted_ranges: [],
+    already_saved_ranges: [],
+    credited_active_seconds: 0,
+});
+assert.equal(exhausted.deferRetry, true);
+assert.equal(JSON.stringify(exhausted.remainingRanges), JSON.stringify([[0, 4], [6, 8]]));
+
+const outside = context.queueChecks.reconcile(pending, {
+    status: 'ok',
+    reason: 'outside_media_timeline',
+    session_id: 'session-a',
+    sequence: 3,
+    accepted_ranges: [],
+    already_saved_ranges: [],
+    credited_active_seconds: 0,
+});
+assert.equal(outside.deferRetry, false);
+assert.equal(JSON.stringify(outside.remainingRanges), JSON.stringify([]));
 
 const previousKey = context.queueChecks.key('12', 'old-lesson', 'old-part', 'session-a');
 storedEntries.set(previousKey, JSON.stringify({
@@ -189,6 +222,156 @@ const queueDispatchCheck = tracker.reconcilePendingProgressQueues().then(async (
     assert.equal(moreWork, false, 'an acknowledged end must not report more work');
     assert.equal(endedPosts, 1, 'the ended heartbeat must be sent once, not replayed');
     assert.equal(storedEntries.has(endedKey), false, 'the closed queue entry must be removed');
+
+    // Budget-exhausted live ranges are retained but not retried at 1 Hz.
+    const deferredKey = context.queueChecks.key('12', 'budget-lesson', 'budget-part', 'session-b');
+    const deferredPayload = {
+        session_id: 'session-b', sequence: 1, ranges: [[0, 30]],
+        active_seconds: 0, ended: false,
+    };
+    storedEntries.set(deferredKey, JSON.stringify({
+        version: 1, key: deferredKey, studentId: '12',
+        lessonId: 'budget-lesson', partId: 'budget-part', sessionId: 'session-b',
+        nextSequence: 1, pending: null,
+        bufferedRanges: [[0, 30]], bufferedActiveSeconds: 0,
+        bufferedEnded: false, terminal: false, closed: false,
+    }));
+    let deferredPosts = 0;
+    context.fetch = async () => {
+        deferredPosts += 1;
+        return {
+            ok: true,
+            json: async () => ({
+                status: 'ok', reason: 'credit_budget_exhausted',
+                session_id: 'session-b', sequence: 1,
+                accepted_ranges: [], already_saved_ranges: [],
+                remaining_ranges: [[0, 30]],
+                credited_active_seconds: 0, percent: 10, terminal: false,
+            }),
+        };
+    };
+    const deferredMoreWork = await tracker.dispatchProgressQueueLocked(deferredKey);
+    assert.equal(deferredMoreWork, false, 'budget-exhausted ranges must not reschedule at 1s');
+    assert.equal(deferredPosts, 1);
+    const deferredEntry = JSON.parse(storedEntries.get(deferredKey));
+    assert.equal(deferredEntry.pending, null);
+    assert.equal(JSON.stringify(deferredEntry.bufferedRanges), JSON.stringify([[0, 30]]));
+    assert.equal(tracker.progressQueueHasWork(deferredEntry), true);
+
+    // Any terminal acknowledgement removes the stale queue entry.
+    const terminalKey = context.queueChecks.key('12', 'dead-lesson', 'dead-part', 'session-c');
+    const terminalPayload = {
+        session_id: 'session-c', sequence: 1, ranges: [[0, 30]],
+        active_seconds: 0, ended: false,
+    };
+    storedEntries.set(terminalKey, JSON.stringify({
+        version: 1, key: terminalKey, studentId: '12',
+        lessonId: 'dead-lesson', partId: 'dead-part', sessionId: 'session-c',
+        nextSequence: 1,
+        pending: {payload: terminalPayload, fingerprint: JSON.stringify(terminalPayload)},
+        bufferedRanges: [], bufferedActiveSeconds: 0,
+        bufferedEnded: false, terminal: false, closed: false,
+    }));
+    context.fetch = async () => ({
+        ok: true,
+        json: async () => ({
+            status: 'rejected', reason: 'credit_budget_exhausted',
+            session_id: 'session-c', sequence: 1, terminal: true,
+            accepted_ranges: [], already_saved_ranges: [],
+            remaining_ranges: [[0, 30]],
+            credited_active_seconds: 0, percent: 10,
+        }),
+    });
+    const terminalMoreWork = await tracker.dispatchProgressQueueLocked(terminalKey);
+    assert.equal(terminalMoreWork, false);
+    assert.equal(storedEntries.has(terminalKey), false, 'terminal ack removes the stale queue');
+
+    // The client keys on terminal, not on the status string.
+    const okTerminalKey = context.queueChecks.key('12', 'ok-dead-lesson', 'ok-part', 'session-d');
+    storedEntries.set(okTerminalKey, JSON.stringify({
+        version: 1, key: okTerminalKey, studentId: '12',
+        lessonId: 'ok-dead-lesson', partId: 'ok-part', sessionId: 'session-d',
+        nextSequence: 1,
+        pending: {payload: terminalPayload, fingerprint: JSON.stringify(terminalPayload)},
+        bufferedRanges: [], bufferedActiveSeconds: 0,
+        bufferedEnded: false, terminal: false, closed: false,
+    }));
+    context.fetch = async () => ({
+        ok: true,
+        json: async () => ({
+            status: 'ok', reason: 'partial_progress', terminal: true,
+            session_id: 'session-c', sequence: 1,
+            accepted_ranges: [], already_saved_ranges: [],
+            remaining_ranges: [[0, 30]],
+            credited_active_seconds: 0, percent: 10,
+        }),
+    });
+    assert.equal(await tracker.dispatchProgressQueueLocked(okTerminalKey), false);
+    assert.equal(storedEntries.has(okTerminalKey), false, 'a terminal ok ack also clears the queue');
+
+    // An HTTP refusal is permanent for these ranges: remove the entry instead
+    // of leaving a tombstone that counts against the storage cap forever.
+    const httpKey = context.queueChecks.key('12', 'gone-lesson', 'gone-part', 'session-f');
+    const httpPayload = {
+        session_id: 'session-f', sequence: 1, ranges: [[0, 10]],
+        active_seconds: 0, ended: false,
+    };
+    storedEntries.set(httpKey, JSON.stringify({
+        version: 1, key: httpKey, studentId: '12',
+        lessonId: 'gone-lesson', partId: 'gone-part', sessionId: 'session-f',
+        nextSequence: 1,
+        pending: {payload: httpPayload, fingerprint: JSON.stringify(httpPayload)},
+        bufferedRanges: [], bufferedActiveSeconds: 0,
+        bufferedEnded: false, terminal: false, closed: false,
+    }));
+    context.fetch = async () => ({ok: false, status: 403, json: async () => ({})});
+    assert.equal(await tracker.dispatchProgressQueueLocked(httpKey), false);
+    assert.equal(storedEntries.has(httpKey), false, 'a refused entry is removed');
+
+    // Legacy tombstones are cleared on sight, and overlapping reconcile passes
+    // (page init plus session start) post a queued entry only once.
+    storedEntries.clear();
+    tracker.queueMemory = Object.create(null);
+    const tombstoneKey = context.queueChecks.key('12', 'dead-lesson', 'dead-part', 'session-old');
+    storedEntries.set(tombstoneKey, JSON.stringify({
+        version: 1, key: tombstoneKey, studentId: '12',
+        lessonId: 'dead-lesson', partId: 'dead-part', sessionId: 'session-old',
+        nextSequence: 1,
+        pending: {payload: terminalPayload, fingerprint: JSON.stringify(terminalPayload)},
+        bufferedRanges: [], bufferedActiveSeconds: 0,
+        bufferedEnded: false, terminal: true, closed: false,
+    }));
+    const onceKey = context.queueChecks.key('12', 'once-lesson', 'once-part', 'session-e');
+    storedEntries.set(onceKey, JSON.stringify({
+        version: 1, key: onceKey, studentId: '12',
+        lessonId: 'once-lesson', partId: 'once-part', sessionId: 'session-e',
+        nextSequence: 1, pending: null,
+        bufferedRanges: [[5, 10]], bufferedActiveSeconds: 0,
+        bufferedEnded: false, terminal: false, closed: false,
+    }));
+    let oncePosts = 0;
+    context.fetch = async () => {
+        oncePosts += 1;
+        return {
+            ok: true,
+            json: async () => ({
+                status: 'ok', reason: 'credit_budget_exhausted',
+                session_id: 'session-e', sequence: 1,
+                accepted_ranges: [], already_saved_ranges: [],
+                remaining_ranges: [[5, 10]],
+                credited_active_seconds: 0, percent: 5,
+            }),
+        };
+    };
+    await Promise.all([
+        tracker.reconcilePendingProgressQueues(),
+        tracker.reconcilePendingProgressQueues(),
+    ]);
+    assert.equal(oncePosts, 1, 'overlapping reconcile passes must post once');
+    assert.equal(storedEntries.has(tombstoneKey), false, 'a legacy tombstone is removed');
+    assert.equal(storedEntries.has(onceKey), true);
+    assert.equal(JSON.parse(storedEntries.get(onceKey)).pending, null);
+
     console.log('Phase 8 browser queue contract checks passed.');
 }).catch(error => {
     console.error(error);

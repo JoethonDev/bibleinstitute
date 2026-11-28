@@ -9,11 +9,12 @@ from django.contrib.auth.decorators import login_required
 from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
 from django.db.models import Count, Max, Q
-from django.http import HttpResponse, Http404, JsonResponse
+from django.http import HttpResponse, Http404, HttpResponseBadRequest, JsonResponse
 from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.utils import timezone, translation
 from django.utils.dateparse import parse_datetime
+from django.utils.http import url_has_allowed_host_and_scheme
 from django.utils.translation import gettext as _
 from django.views.decorators.http import require_GET, require_POST, require_http_methods
 
@@ -27,16 +28,18 @@ from .announcements import (
 )
 from .admin_operations import create_admin_operation, enqueue_admin_operation
 from .forms import AnnouncementForm
-from .models import AdminOperationJob, Announcement, StudentNotification
+from .models import AdminOperationJob, Announcement, StudentNotification, User
 from .models import StudentMode
 from .student_experience.mode import resolve_student_mode
 from .student_experience.render import render_student_page
 from .notification_history import notification_message_recipients
 from .notification_withdrawal import (
+    WITHDRAWAL_CHANNEL_FIELDS,
     NotificationWithdrawalError,
+    normalize_withdrawal_channels,
     withdraw_student_notification,
 )
-from .utils.decorators import can_manage_academic_setup, capability_required
+from .utils.decorators import can_manage_announcements, capability_required
 from .utils.helpers import (
     generate_breadcrumb,
     is_htmx,
@@ -219,7 +222,10 @@ def _student_inbox_counts(request) -> dict[str, int]:
         quizzes=Count(
             "pk",
             filter=Q(
-                notification_type=StudentNotification.NotificationType.QUIZ_OPENING
+                notification_type__in=(
+                    StudentNotification.NotificationType.QUIZ_OPENING,
+                    StudentNotification.NotificationType.QUIZ_REMINDER,
+                )
             ),
         ),
         announcements=Count(
@@ -381,6 +387,30 @@ def student_notifications(request):
 
 
 @login_required
+@require_POST
+def student_quiz_reminder_preference(request):
+    """Stop or resume exam reminders without changing any other alert."""
+    value = request.POST.get("enabled")
+    if value not in {"0", "1"}:
+        return HttpResponseBadRequest(_("Invalid reminder setting."))
+    User.objects.filter(pk=request.user.pk).update(
+        quiz_reminders_enabled=value == "1"
+    )
+    if value == "1":
+        messages.success(request, _("Exam reminders are on."))
+    else:
+        messages.success(request, _("Exam reminders are off."))
+    next_url = request.POST.get("next") or ""
+    if not url_has_allowed_host_and_scheme(
+        next_url,
+        allowed_hosts={request.get_host()},
+        require_https=request.is_secure(),
+    ):
+        next_url = reverse("courses")
+    return redirect(next_url)
+
+
+@login_required
 @require_GET
 def student_notification_panel(request):
     """Recent notifications for the header bell panel (HTMX fragment)."""
@@ -484,7 +514,16 @@ def _announcement_level_choices() -> list[tuple[str, str]]:
     ]
 
 
-@capability_required(can_manage_academic_setup)
+def _result_redirect(request, family, job_id):
+    """Send the actor to a status page their capability can open."""
+    from .utils.decorators import can_view_jobs
+
+    if can_view_jobs(request.user):
+        return redirect("background-job-detail", family=family, job_id=job_id)
+    return redirect("notifications-management")
+
+
+@capability_required(can_manage_announcements)
 @require_http_methods(["GET", "POST"])
 def notifications_management(request):
     """Admin announcement composer and sent-history list."""
@@ -547,7 +586,7 @@ def notifications_management(request):
     )
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_POST
 def announcement_retry(request, announcement_id):
     """Requeue one failed announcement fan-out."""
@@ -560,7 +599,7 @@ def announcement_retry(request, announcement_id):
     return redirect("notifications-management")
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_POST
 def announcement_cancel(request, announcement_id):
     """Cancel one queued announcement before fan-out begins."""
@@ -573,7 +612,7 @@ def announcement_cancel(request, announcement_id):
     return redirect("notifications-management")
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_POST
 def notification_withdraw(request, notification_id):
     """Withdraw one recipient's inbox event and remove its bot message if possible."""
@@ -584,7 +623,7 @@ def notification_withdraw(request, notification_id):
         )
     except NotificationWithdrawalError as exc:
         messages.error(request, str(exc))
-        return redirect("notification-history")
+        return redirect("notifications-management")
 
     if result.already_withdrawn:
         messages.info(request, _("This notification was already withdrawn. Telegram removal was retried where possible."))
@@ -616,10 +655,10 @@ def notification_withdraw(request, notification_id):
             _("The mobile app will remove this push notification when it next syncs (%(count)s device(s)).")
             % {"count": result.push_pending_recall},
         )
-    return redirect("background-job-detail", family="notification", job_id=notification_id)
+    return _result_redirect(request, "notification", notification_id)
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_POST
 def notification_group_withdraw(request, group_id: int):
     """Queue one message withdrawn for every pending recipient.
@@ -628,35 +667,61 @@ def notification_group_withdraw(request, group_id: int):
     Telegram API, so this is the durable `NOTIFICATION_WITHDRAWAL` job over the
     canonical per-recipient operation. The page then follows the job status.
     """
+    # Always read the checkbox list: no ticked box must reject the action, not
+    # silently mean "every channel".
+    raw_channels = request.POST.getlist("channels")
+    try:
+        channels = normalize_withdrawal_channels(raw_channels)
+    except NotificationWithdrawalError as exc:
+        messages.error(request, str(exc))
+        return redirect("notifications-management")
     notification, recipients = notification_message_recipients(group_id)
     if notification is None:
         raise Http404
-    pending = recipients.filter(withdrawn_at__isnull=True).count()
+    missing_channel = Q()
+    for channel in channels:
+        missing_channel |= Q(**{f"{WITHDRAWAL_CHANNEL_FIELDS[channel]}__isnull": True})
+    # Freeze the recipient set at confirmation time: a publication or
+    # redelivery that lands while the job runs must not be withdrawn later.
+    upper_pk = recipients.aggregate(upper=Max("pk"))["upper"] or 0
+    pending = (
+        recipients.filter(pk__lte=upper_pk).filter(missing_channel).count()
+        if upper_pk else 0
+    )
     if not pending:
-        messages.info(request, _("Every recipient of this notification is already withdrawn."))
-        return redirect("notification-history")
+        messages.info(
+            request,
+            _("Every selected channel is already withdrawn for this notification."),
+        )
+        return redirect("notifications-management")
     try:
         job = create_admin_operation(
             actor=request.user,
             kind=AdminOperationJob.Kind.NOTIFICATION_WITHDRAWAL,
-            input={"message_id": notification.pk},
-            conflict_key=f"notification_withdrawal:{notification.pk}",
+            input={
+                "message_id": notification.pk,
+                "channels": list(channels),
+                "upper_pk": upper_pk,
+            },
+            conflict_key=(
+                f"notification_withdrawal:{notification.pk}:{','.join(channels)}"
+            ),
             language=_web_language(request),
             total=pending,
         )
     except ValidationError as exc:
         messages.error(request, exc.messages[0] if exc.messages else str(exc))
-        return redirect("notification-history")
+        return redirect("notifications-management")
     enqueue_admin_operation(str(job.pk))
     messages.success(
         request,
         _("Withdrawing this notification for %(count)s recipient(s). Track it below.")
         % {"count": pending},
     )
-    return redirect("background-job-detail", family="management", job_id=job.pk)
+    return _result_redirect(request, "management", job.pk)
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_POST
 def notifications_recipient_count(request):
     """Live recipient count for the composer target selection.

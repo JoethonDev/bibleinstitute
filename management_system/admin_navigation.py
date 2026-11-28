@@ -21,10 +21,20 @@ from django.utils.translation import gettext_lazy as _
 
 from .utils.decorators import (
     can_manage_academic_setup,
+    can_manage_announcements,
     can_manage_applications,
     can_manage_content,
+    can_manage_media,
+    can_manage_releases,
+    can_manage_users,
     can_scan_attendance,
+    can_view_academic_setup,
+    can_view_calendar,
+    can_view_content,
+    can_view_jobs,
     can_view_reports,
+    can_view_students,
+    can_view_today,
 )
 
 Capability = Callable[[object], bool]
@@ -90,14 +100,14 @@ ADMIN_DOMAINS: tuple[AdminDomain, ...] = (
                 label=_("Today"),
                 url_name="admin-panel",
                 icon="i-home",
-                capability=can_manage_content,
+                capability=can_view_today,
             ),
             AdminSection(
                 key="background-jobs",
                 label=_("Background jobs"),
                 url_name="background-jobs",
                 icon="i-server",
-                capability=can_manage_academic_setup,
+                capability=can_view_jobs,
                 aliases=("background-job-detail", "background-job-status-batch"),
             ),
             AdminSection(
@@ -105,7 +115,7 @@ ADMIN_DOMAINS: tuple[AdminDomain, ...] = (
                 label=_("Notification history"),
                 url_name="notification-history",
                 icon="i-bell",
-                capability=can_manage_academic_setup,
+                capability=can_manage_announcements,
                 aliases=("notification-redelivery", "notification-withdraw"),
             ),
         ),
@@ -133,7 +143,7 @@ ADMIN_DOMAINS: tuple[AdminDomain, ...] = (
                 label=_("Students"),
                 url_name="user-dashboard",
                 icon="i-user",
-                capability=can_manage_content,
+                capability=can_view_students,
                 aliases=(
                     "user-create",
                     "user-update",
@@ -158,7 +168,7 @@ ADMIN_DOMAINS: tuple[AdminDomain, ...] = (
                 label=_("Signup Settings"),
                 url_name="signup-settings",
                 icon="i-user-plus",
-                capability=can_manage_applications,
+                capability=can_manage_releases,
             ),
         ),
     ),
@@ -172,7 +182,7 @@ ADMIN_DOMAINS: tuple[AdminDomain, ...] = (
                 label=_("Courses"),
                 url_name="course-dashboard",
                 icon="i-book",
-                capability=can_manage_content,
+                capability=can_view_content,
                 aliases=(
                     "course-create",
                     "course-update",
@@ -186,7 +196,7 @@ ADMIN_DOMAINS: tuple[AdminDomain, ...] = (
                 label=_("Lessons"),
                 url_name="lesson-dashboard",
                 icon="i-video",
-                capability=can_manage_content,
+                capability=can_view_content,
                 aliases=(
                     "lesson-create",
                     "lesson-update",
@@ -243,7 +253,7 @@ ADMIN_DOMAINS: tuple[AdminDomain, ...] = (
                 label=_("Academic Setup"),
                 url_name="academic-setup",
                 icon="i-layers",
-                capability=can_manage_academic_setup,
+                capability=can_view_academic_setup,
                 aliases=(
                     "academic-year-create",
                     "academic-year-edit",
@@ -263,7 +273,7 @@ ADMIN_DOMAINS: tuple[AdminDomain, ...] = (
                 label=_("Levels"),
                 url_name="levels-dashboard",
                 icon="i-graduation",
-                capability=can_manage_content,
+                capability=can_view_academic_setup,
                 aliases=("level-create", "level-edit", "level-delete"),
             ),
             AdminSection(
@@ -271,7 +281,7 @@ ADMIN_DOMAINS: tuple[AdminDomain, ...] = (
                 label=_("Calendar"),
                 url_name="calendar-management",
                 icon="i-calendar",
-                capability=can_manage_content,
+                capability=can_view_calendar,
                 aliases=("add-meeting", "delete-meeting", "add-holiday", "delete-holiday"),
             ),
             AdminSection(
@@ -306,7 +316,7 @@ ADMIN_DOMAINS: tuple[AdminDomain, ...] = (
                 label=_("Attendance"),
                 url_name="attendance-management",
                 icon="i-check-square",
-                capability=can_view_reports,
+                capability=can_scan_attendance,
                 aliases=(
                     "attendance-policy-save",
                     "attendance-reconcile",
@@ -334,7 +344,7 @@ ADMIN_DOMAINS: tuple[AdminDomain, ...] = (
                 label=_("Media processing"),
                 url_name="media-processing-status",
                 icon="i-upload",
-                capability=can_manage_content,
+                capability=can_manage_media,
                 aliases=("media-job-create", "media-job-status", "media-job-source-complete"),
             ),
             AdminSection(
@@ -342,14 +352,14 @@ ADMIN_DOMAINS: tuple[AdminDomain, ...] = (
                 label=_("Upload Files"),
                 url_name="upload-files",
                 icon="i-cloud",
-                capability=can_manage_content,
+                capability=can_manage_media,
             ),
             AdminSection(
                 key="r2-storage",
                 label=_("R2 Storage"),
                 url_name="r2-management-dashboard",
                 icon="i-server",
-                capability=can_manage_content,
+                capability=can_manage_media,
             ),
             AdminSection(
                 key="gallery",
@@ -394,7 +404,7 @@ ADMIN_DOMAINS: tuple[AdminDomain, ...] = (
                 label=_("Progress"),
                 url_name="progress-dashboard",
                 icon="i-chart-line",
-                capability=can_manage_content,
+                capability=can_view_reports,
             ),
             AdminSection(
                 key="report-analytics",
@@ -416,7 +426,7 @@ ADMIN_DOMAINS: tuple[AdminDomain, ...] = (
                 label=_("Notifications"),
                 url_name="notifications-management",
                 icon="i-bell",
-                capability=can_manage_academic_setup,
+                capability=can_manage_announcements,
                 aliases=("announcement-cancel", "announcement-retry", "notifications-recipient-count"),
             ),
             AdminSection(
@@ -424,7 +434,7 @@ ADMIN_DOMAINS: tuple[AdminDomain, ...] = (
                 label=_("Telegram Chat"),
                 url_name="telegram-conversations",
                 icon="i-message",
-                capability=can_manage_academic_setup,
+                capability=can_manage_announcements,
                 aliases=(
                     "telegram-conversation-detail",
                     "telegram-conversation-reply",
@@ -441,7 +451,7 @@ ADMIN_DOMAINS: tuple[AdminDomain, ...] = (
                 label=_("Telegram Broadcasts"),
                 url_name="telegram-broadcasts",
                 icon="i-send",
-                capability=can_manage_academic_setup,
+                capability=can_manage_announcements,
                 aliases=(
                     "telegram-broadcast-create",
                     "telegram-broadcast-confirm-page",
@@ -456,7 +466,7 @@ ADMIN_DOMAINS: tuple[AdminDomain, ...] = (
                 label=_("Telegram Accounts"),
                 url_name="telegram-accounts",
                 icon="i-user",
-                capability=can_manage_academic_setup,
+                capability=can_manage_announcements,
                 aliases=("telegram-account-unlink", "telegram-attachment"),
             ),
             AdminSection(
@@ -464,7 +474,7 @@ ADMIN_DOMAINS: tuple[AdminDomain, ...] = (
                 label=_("Telegram Bot"),
                 url_name="telegram-config",
                 icon="i-settings",
-                capability=can_manage_academic_setup,
+                capability=can_manage_releases,
             ),
         ),
     ),
@@ -478,7 +488,7 @@ ADMIN_DOMAINS: tuple[AdminDomain, ...] = (
                 label=_("App Releases"),
                 url_name="app-release-manage",
                 icon="i-mobile",
-                capability=can_manage_academic_setup,
+                capability=can_manage_releases,
                 aliases=("app-release-delete",),
             ),
             AdminSection(
@@ -486,7 +496,7 @@ ADMIN_DOMAINS: tuple[AdminDomain, ...] = (
                 label=_("Banners"),
                 url_name="banner-manage",
                 icon="i-image",
-                capability=can_manage_academic_setup,
+                capability=can_manage_announcements,
                 aliases=("banner-toggle", "banner-delete"),
             ),
             AdminSection(
@@ -494,7 +504,7 @@ ADMIN_DOMAINS: tuple[AdminDomain, ...] = (
                 label=_("Student Experience"),
                 url_name="student-experience-settings",
                 icon="i-settings",
-                capability=can_manage_academic_setup,
+                capability=can_manage_releases,
             ),
         ),
     ),
@@ -515,16 +525,16 @@ QUICK_CREATE_ACTIONS: tuple[QuickCreateAction, ...] = (
     ),
     QuickCreateAction(
         key="media", label=_("Upload media"), url_name="upload-files",
-        icon="i-upload", capability=can_manage_content,
+        icon="i-upload", capability=can_manage_media,
     ),
     QuickCreateAction(
         key="announcement", label=_("New announcement"),
         url_name="notifications-management", icon="i-bell",
-        capability=can_manage_academic_setup,
+        capability=can_manage_announcements,
     ),
     QuickCreateAction(
         key="student", label=_("Add student"), url_name="user-create",
-        icon="i-user-plus", capability=can_manage_applications,
+        icon="i-user-plus", capability=can_manage_users,
     ),
     QuickCreateAction(
         key="offering", label=_("Add offering"), url_name="course-offering-create",
@@ -540,14 +550,14 @@ TOP_ACTIONS: tuple[AdminTopAction, ...] = (
         label=_("Notification history"),
         url_name="notification-history",
         icon="i-bell",
-        capability=can_manage_academic_setup,
+        capability=can_manage_announcements,
     ),
     AdminTopAction(
         key="background-jobs",
         label=_("Background jobs"),
         url_name="background-jobs",
         icon="i-server",
-        capability=can_manage_academic_setup,
+        capability=can_view_jobs,
     ),
 )
 

@@ -24,7 +24,6 @@
       </div>
     </div>
     {% if not management_preview %}
-    {% if not management_preview %}
     <div class="sn-course-hero-progress">
       {% include "student_next/partials/ring.html" with value=progress.completion_percent offset=progress.ring_offset size=82 stroke=7 label=course_progress_label %}
       <span>{% translate "Course progress" %}</span>
@@ -34,7 +33,6 @@
         {% else %}{% translate "Progress appears after you begin." %}{% endif %}
       </small>
     </div>
-    {% endif %}
     {% endif %}
   </section>
 
@@ -85,7 +83,13 @@
             <p class="sn-empty-note">{% translate "No lessons are available yet." %}</p>
             {% endfor %}
           </div>
-          {% if has_more_lessons %}<p class="sn-list-note">{% translate "The course outline shows the first 20 lessons." %}</p>{% endif %}
+          {% if lesson_page_count > 1 %}
+          <nav class="sn-pager" aria-label="{% translate 'Lesson pages' %}">
+            {% if has_previous_lessons %}<a href="?lesson_page={{ lesson_page|add:'-1' }}&amp;quiz_page={{ quiz_page }}">{% translate "Previous" %}</a>{% endif %}
+            <span>{{ lesson_page }} / {{ lesson_page_count }}</span>
+            {% if has_more_lessons %}<a href="?lesson_page={{ lesson_page|add:'1' }}&amp;quiz_page={{ quiz_page }}">{% translate "Next" %}</a>{% endif %}
+          </nav>
+          {% endif %}
         </div>
       </section>
 
@@ -127,7 +131,13 @@
             <p class="sn-empty-note">{% translate "No quizzes are available yet." %}</p>
             {% endfor %}
           </div>
-          {% if has_more_quizzes %}<p class="sn-list-note">{% translate "The course outline shows the first 20 quizzes." %}</p>{% endif %}
+          {% if quiz_page_count > 1 %}
+          <nav class="sn-pager" aria-label="{% translate 'Quiz pages' %}">
+            {% if has_previous_quizzes %}<a href="?quiz_page={{ quiz_page|add:'-1' }}&amp;lesson_page={{ lesson_page }}">{% translate "Previous" %}</a>{% endif %}
+            <span>{{ quiz_page }} / {{ quiz_page_count }}</span>
+            {% if has_more_quizzes %}<a href="?quiz_page={{ quiz_page|add:'1' }}&amp;lesson_page={{ lesson_page }}">{% translate "Next" %}</a>{% endif %}
+          </nav>
+          {% endif %}
         </div>
       </section>
 
@@ -174,6 +184,8 @@
             <div><span class="sn-next-kind">{% if next_action.kind == 'quiz' %}{% translate "Quiz" %}{% else %}{% translate "Lesson" %}{% endif %}</span><b dir="auto">{{ next_action.label }}</b><span>{% translate "Continue where you left off." %}</span></div>
           </div>
           <div class="sn-card-actions"><a class="sn-btn sn-btn--gold sn-btn--sm" href="{{ next_action.url }}">{% translate "Open" %}<svg class="sn-ico" aria-hidden="true"><use href="#i-arrow-right"></use></svg></a></div>
+          {% elif has_more_lessons or has_more_quizzes %}
+          <p class="sn-small-copy">{% translate "More lessons or quizzes are available on another page." %}</p>
           {% else %}
           <p class="sn-small-copy">{% translate "You have completed the available course work." %}</p>
           {% endif %}

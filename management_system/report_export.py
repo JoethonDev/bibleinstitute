@@ -27,7 +27,7 @@ from .utils.attendance import (
     grade_attendance_day,
     local_scan_time,
 )
-from .utils.csv_export import _safe_filename
+from .utils.helpers import safe_download_filename
 from .utils.reports import iter_report_batches, load_report_facts, report_enrollments
 from .utils.search import normalize_search_text
 from .xlsx_export import RolloverSheet
@@ -70,7 +70,7 @@ def report_export_conflict_key(academic_year_level, *, student=None, study_mode=
 
 
 def report_export_filename(academic_year_level) -> str:
-    safe_name = _safe_filename(academic_year_level.academic_year.name)
+    safe_name = safe_download_filename(academic_year_level.academic_year.name, "report")
     return f"report_{safe_name}_{timezone.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
 
 
@@ -96,7 +96,6 @@ def build_report_workbook(
             academic_year_level,
             student_search=student_id,
             study_mode=study_mode,
-            course_offering_id=course_offering_id,
         ).count()
     workbook = openpyxl.Workbook(write_only=True)
     seen_titles: set[str] = set()
@@ -211,7 +210,6 @@ def enqueue_report_export(
         academic_year_level,
         student_search=filters["student"] or None,
         study_mode=filters["study_mode"] or None,
-        course_offering_id=offering_id,
     ).count()
     return create_admin_operation(
         actor=actor,

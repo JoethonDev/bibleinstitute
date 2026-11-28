@@ -1,0 +1,29 @@
+/* Best-effort screen-capture deterrence for student media surfaces.
+   A browser cannot block the operating-system screenshot tool; this shield
+   hides the media while the page is unfocused or in a background tab. */
+.media-privacy-shield {
+    position: fixed;
+    inset: 0;
+    z-index: 2147483000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: #fffdf9;
+    color: #142c34;
+    text-align: center;
+    font: 700 16px/1.6 Tahoma, "Segoe UI", Arial, sans-serif;
+}
+.media-privacy-shield[hidden] { display: none !important; }
+.media-privacy-shield span { max-width: 32rem; }
+body.media-privacy-hidden { overflow: hidden; }
+@media print {
+    video,
+    .pdf-canvas,
+    .pwa-pdf-canvas,
+    .sn-pdf-viewer,
+    .pdf-viewer,
+    .pdfViewer {
+        display: none !important;
+    }
+}

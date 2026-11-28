@@ -233,12 +233,23 @@ def monitored_jobs(*, selection: dict[str, list[str]] | None = None, **filters) 
     return first.union(*rest, all=True).order_by("-monitor_created", "monitor_family", "monitor_id") if rest else first.order_by("-monitor_created", "monitor_id")
 
 
+def progress_percent(processed, total, status) -> int:
+    """One percentage rule shared by every job projection."""
+    return min(100, round(processed * 100 / total)) if total else (100 if status == "completed" else 0)
+
+
+def progress_label(processed, total) -> str:
+    return (_("%(processed)s of %(total)s") % {"processed": processed, "total": total}
+            if total else str(_("No progress reported")))
+
+
 def readable_notification_group(row: dict) -> dict:
     """Project one grouped message row for the notification history page."""
     language = (get_language() or "ar")
     english = language.startswith("en")
     title = row["title_en"] if english and row["title_en"] else row["title_ar"]
-    body = row["body_en"] if english and row["body_en"] else row["body_ar"]
+    body_en = row["display_body_en"]
+    body = body_en if english and body_en else row["display_body_ar"]
     status = row["group_status"]
     total, processed = row["group_total"], row["group_processed"]
     return {
@@ -249,6 +260,10 @@ def readable_notification_group(row: dict) -> dict:
         "recipients": row["recipients"],
         "cancelled": row["cancelled_count"],
         "withdrawn": row["withdrawn_count"],
+        "inbox_withdrawn": row["inbox_withdrawn"],
+        "web_push_withdrawn": row["web_push_withdrawn"],
+        "mobile_push_withdrawn": row["mobile_push_withdrawn"],
+        "telegram_withdrawn": row["telegram_withdrawn"],
         "redelivered": row["redelivered_count"],
         "status": status,
         "status_label": str(dict(STATUSES).get(status, status)),
@@ -257,9 +272,8 @@ def readable_notification_group(row: dict) -> dict:
         "failed": row["group_failed"],
         "skipped": row["group_skipped"],
         "pending": row["group_pending"],
-        "percent": min(100, round(processed * 100 / total)) if total else (100 if status == "completed" else 0),
-        "progress_label": (_("%(processed)s of %(total)s") % {"processed": processed, "total": total}
-                           if total else str(_("No progress reported"))),
+        "percent": progress_percent(processed, total, status),
+        "progress_label": progress_label(processed, total),
         "created_first": row["created_first"],
         "created_last": row["created_last"],
         "recipients_url": reverse("notification-group-recipients", args=[row["group_id"]]),
@@ -280,9 +294,8 @@ def readable_notification_recipient(notification: StudentNotification) -> dict:
         "failed": notification.history_failed,
         "skipped": notification.history_skipped,
         "pending": notification.history_pending,
-        "percent": min(100, round(processed * 100 / total)) if total else (100 if status == "completed" else 0),
-        "progress_label": (_("%(processed)s of %(total)s") % {"processed": processed, "total": total}
-                           if total else str(_("No progress reported"))),
+        "percent": progress_percent(processed, total, status),
+        "progress_label": progress_label(processed, total),
         "created": notification.created_at,
         "detail_url": reverse("background-job-detail", args=["notification", notification.pk]),
     }
@@ -317,10 +330,9 @@ def readable_job(row: dict) -> dict:
     job["target"] = (job["target"] or "").strip(" / ") or str(_("Not specified"))
     job["actor"] = job["actor"] or str(_("System"))
     total, processed = job["total"], job["processed"]
-    job["percent"] = min(100, round(processed * 100 / total)) if total else (100 if job["status"] == "completed" else 0)
-    job["progress_label"] = (f"{processed}%" if family == "media" else
-                             _("%(processed)s of %(total)s") % {"processed": processed, "total": total}
-                             if total else str(_("No progress reported")))
+    job["percent"] = progress_percent(processed, total, job["status"])
+    job["progress_label"] = (f"{processed}%" if family == "media"
+                             else progress_label(processed, total))
     if family == "notification" and job["phase"] == "preparing":
         job["progress_label"] = str(_("Preparing delivery records"))
         job["percent"] = 0

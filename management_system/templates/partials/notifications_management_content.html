@@ -216,6 +216,7 @@ filter bar is the real paginator count.
                 </td>
                 <td>
                   <div class="aw-row-actions">
+                    {% if caps.view_jobs %}
                     <a class="aw-icon-btn"
                        href="{% url 'background-job-detail' 'announcement' announcement.pk %}"
                        hx-get="{% url 'background-job-detail' 'announcement' announcement.pk %}"
@@ -227,6 +228,7 @@ filter bar is the real paginator count.
                        aria-label="{% translate 'Preview' %}">
                       <svg class="aw-ico" aria-hidden="true"><use href="#i-eye"></use></svg>
                     </a>
+                    {% endif %}
                     {% if announcement.status == 'queued' %}
                     <form method="post" action="{% url 'announcement-cancel' announcement.pk %}" hx-post="{% url 'announcement-cancel' announcement.pk %}" hx-target="#display-page" hx-select="#page-region" hx-swap="innerHTML" hx-select-oob="#toast-stack" hx-push-url="true" data-confirm-message="{% translate 'Cancel this scheduled or queued notification?' %}" class="aw-inline-form">
                       {% csrf_token %}

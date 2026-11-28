@@ -197,10 +197,12 @@ The publish checklist is still a server-rendered snapshot.
                                 <p>{% translate "Files sharing a part number are grouped into one part." %}</p>
                             </div>
                         </div>
+                        {% if caps.manage_media %}
                         <a class="aw-btn aw-btn--primary" href="#drive-files">
                             <svg class="aw-ico" aria-hidden="true"><use href="#i-plus"></use></svg>
                             <span>{% translate "Add part" %}</span>
                         </a>
+                        {% endif %}
                     </div>
 
                     <div class="aw-card-body">
@@ -216,6 +218,7 @@ The publish checklist is still a server-rendered snapshot.
                                         <span class="aw-tag">
                                             {% if video.file_type == "audio" %}{% translate "Audio Recording" %}{% elif video.file_type == "book" %}{% translate "Book" %}{% else %}{% translate "Video" %}{% endif %}
                                         </span>
+                                        {% if caps.manage_media %}
                                         <div class="aw-row-actions aw-ms-auto">
                                             <button type="button"
                                                     class="aw-icon-btn"
@@ -239,8 +242,14 @@ The publish checklist is still a server-rendered snapshot.
                                                 <svg class="aw-ico" aria-hidden="true"><use href="#i-x"></use></svg>
                                             </button>
                                         </div>
+                                        {% endif %}
                                     </div>
                                     <div class="aw-part-body">
+                                        {% if not caps.manage_media %}
+                                        <input type="hidden" name="files_type" value="{{ video.file_type|default:'video' }}">
+                                        <input type="hidden" name="part_groups" value="{% if video.part_number %}{{ video.part_number }}{% endif %}">
+                                        <input type="hidden" name="download_ids" value="{% if video.file_type == 'audio' %}{{ video.download_key|default:'' }}{% else %}{{ video.download_id|default:'' }}{% endif %}">
+                                        {% endif %}
                                         <div class="aw-file-row">
                                             <span class="aw-file-ic">
                                                 {% if video.file_type == "audio" %}
@@ -256,9 +265,11 @@ The publish checklist is still a server-rendered snapshot.
                                                 <span class="aw-truncate" title="{{ video.id }}">{{ video.id }}</span>
                                             </span>
                                         </div>
+                                        {% if caps.manage_media %}
                                         <div class="aw-form-grid">
                                             <div class="aw-field aw-span-2">
                                                 <select name="files_type" class="aw-select"
+                                                        aria-label="{% translate 'Media type' %}"
                                                         @change="toggleDownloadInput($event)">
                                                     <option value="video" {% if video.file_type == "video" %}selected{% endif %}>
                                                         {% translate "Video" %}
@@ -288,6 +299,7 @@ The publish checklist is still a server-rendered snapshot.
                                                        aria-label="{% translate 'Download' %}">
                                             </div>
                                         </div>
+                                        {% endif %}
                                     </div>
                                 </div>
                                 {% endfor %}
@@ -305,6 +317,7 @@ The publish checklist is still a server-rendered snapshot.
                             </div>
                         </div>
 
+                        {% if caps.manage_media %}
                         <details class="aw-mt-3" id="aw-media-picker">
                             <summary class="aw-dropzone">
                                 <svg class="aw-ico" aria-hidden="true"><use href="#i-upload"></use></svg>
@@ -328,6 +341,7 @@ The publish checklist is still a server-rendered snapshot.
                                 <span>{% translate "Upload files" %}</span>
                             </a>
                         </div>
+                        {% endif %}
                     </div>
                 </section>
             </div>

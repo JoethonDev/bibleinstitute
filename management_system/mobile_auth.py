@@ -10,6 +10,8 @@ from datetime import timedelta
 from functools import wraps
 
 from django.core.cache import cache
+
+from .cache import cache_available
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone, translation
@@ -17,7 +19,14 @@ from django.utils.translation import gettext as _
 
 from .mobile_http import json_api_response
 from .mobile_versioning import version_block_response
-from .models import MobileBiometricCredential, MobilePushDevice, PushDelivery, StudentMobileSession, User
+from .models import (
+    MobileBiometricCredential,
+    MobileOtpChallenge,
+    MobilePushDevice,
+    PushDelivery,
+    StudentMobileSession,
+    User,
+)
 from .utils.localization import normalize_language
 
 logger = logging.getLogger(__name__)
@@ -43,8 +52,11 @@ def _login_rate_key(kind: str, value: str) -> str:
 
 
 def mobile_login_rate_limited(username: str, remote_addr: str) -> bool:
-    username_count = cache.get(_login_rate_key("username", username), 0)
-    ip_count = cache.get(_login_rate_key("ip", remote_addr or "unknown"), 0)
+    if not cache_available():
+        # A cache outage must not remove the login limit.
+        return True
+    username_count = cache.get(_login_rate_key("username", username), 0) or 0
+    ip_count = cache.get(_login_rate_key("ip", remote_addr or "unknown"), 0) or 0
     return username_count >= LOGIN_USERNAME_LIMIT or ip_count >= LOGIN_IP_LIMIT
 
 
@@ -100,8 +112,10 @@ def _biometric_rate_key(kind: str, value: str) -> str:
 
 
 def mobile_biometric_rate_limited(installation_id: str, remote_addr: str) -> bool:
-    installation_count = cache.get(_biometric_rate_key("installation", installation_id), 0)
-    ip_count = cache.get(_biometric_rate_key("ip", remote_addr or "unknown"), 0)
+    if not cache_available():
+        return True
+    installation_count = cache.get(_biometric_rate_key("installation", installation_id), 0) or 0
+    ip_count = cache.get(_biometric_rate_key("ip", remote_addr or "unknown"), 0) or 0
     return installation_count >= BIOMETRIC_INSTALLATION_LIMIT or ip_count >= BIOMETRIC_IP_LIMIT
 
 
@@ -136,7 +150,18 @@ def enroll_mobile_biometric(user, installation_id: str) -> str:
     raw_credential = secrets.token_urlsafe(32)
     now = timezone.now()
     with transaction.atomic():
-        MobileBiometricCredential.objects.select_for_update().update_or_create(
+        existing = (
+            MobileBiometricCredential.objects.select_for_update()
+            .filter(installation_id=installation_id)
+            .first()
+        )
+        if existing is not None and existing.user_id != user.pk:
+            raise MobileBiometricError(
+                "biometric_conflict",
+                _("This device installation belongs to another account."),
+                status=409,
+            )
+        MobileBiometricCredential.objects.update_or_create(
             installation_id=installation_id,
             defaults={
                 "user": user,
@@ -302,7 +327,16 @@ def revoke_user_mobile_access(user) -> None:
         user=user,
         revoked_at__isnull=True,
     ).update(revoked_at=now, updated_at=now)
-    if session_count or device_count or credential_count:
+    # An outstanding OTP can otherwise mint a fresh 30-day token (API-01).
+    otp_count = MobileOtpChallenge.objects.filter(
+        student=user,
+        status__in=[
+            MobileOtpChallenge.Status.QUEUED,
+            MobileOtpChallenge.Status.SENDING,
+            MobileOtpChallenge.Status.SENT,
+        ],
+    ).update(status=MobileOtpChallenge.Status.EXPIRED)
+    if session_count or device_count or credential_count or otp_count:
         logger.info(
             "mobile access revoked",
             extra={
@@ -311,6 +345,7 @@ def revoke_user_mobile_access(user) -> None:
                 "session_count": session_count,
                 "device_count": device_count,
                 "credential_count": credential_count,
+                "otp_count": otp_count,
             },
         )
 
@@ -334,7 +369,15 @@ def revoke_users_mobile_access(user_ids) -> None:
         user_id__in=user_ids,
         revoked_at__isnull=True,
     ).update(revoked_at=revoked_at, updated_at=revoked_at)
-    if session_count or device_count or credential_count:
+    otp_count = MobileOtpChallenge.objects.filter(
+        student_id__in=user_ids,
+        status__in=[
+            MobileOtpChallenge.Status.QUEUED,
+            MobileOtpChallenge.Status.SENDING,
+            MobileOtpChallenge.Status.SENT,
+        ],
+    ).update(status=MobileOtpChallenge.Status.EXPIRED)
+    if session_count or device_count or credential_count or otp_count:
         logger.info(
             "mobile access revoked in bulk",
             extra={
@@ -343,6 +386,7 @@ def revoke_users_mobile_access(user_ids) -> None:
                 "session_count": session_count,
                 "device_count": device_count,
                 "credential_count": credential_count,
+                "otp_count": otp_count,
             },
         )
 

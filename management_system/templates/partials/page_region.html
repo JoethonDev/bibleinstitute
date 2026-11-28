@@ -12,7 +12,7 @@ which discards the shell (workspace rail, global confirmation modal, drawer,
 loading overlay) and leaves every cached script reference detached, so
 confirm dialogs stop appearing after history navigation.
 {% endcomment %}
-<div id="page-region" hx-history-elt>
+<div id="page-region" hx-history-elt tabindex="-1">
     {% if breadcrumb_items and page_region_breadcrumbs != False %}
     {% include "partials/breadcrumbs.html" %}
     {% endif %}

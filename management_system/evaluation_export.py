@@ -7,7 +7,6 @@ stored as a private, owner-authorized artifact.
 
 from __future__ import annotations
 
-import re
 from tempfile import SpooledTemporaryFile
 
 import openpyxl
@@ -15,6 +14,7 @@ from django.utils import timezone
 from django.utils import translation
 from django.utils.translation import gettext as _
 
+from .utils.helpers import safe_download_filename
 from .models import (
     AdminOperationJob,
     CourseOffering,
@@ -84,7 +84,7 @@ def _metric_label(metric, quiz_types):
     return quiz_types.get(metric.get("quiz_type_id"), str(_("Quiz")))
 
 
-def _metric_schema(formula, offering_id, quiz_types, formula_ids=None):
+def _metric_schema(formula, offering_id, formula_ids=None):
     """Discover metric columns from snapshots only; no joined result rows."""
     schema = {}
     snapshots = _results(formula, offering_id, formula_ids=formula_ids).values_list("metric_snapshot", flat=True)
@@ -204,7 +204,7 @@ def build_evaluation_workbook(formula: PromotionFormula, progress=None) -> Spool
         course = offering.course
         scope = offering.academic_year_level
         sheet = workbook.create_sheet(unique_sheet_title(f"{course.name} - {scope.level.display_name}", seen_titles))
-        schema = _metric_schema(formula, offering_id, quiz_types, formula_ids=formula_ids)
+        schema = _metric_schema(formula, offering_id, formula_ids=formula_ids)
         sheet.append([xlsx_safe_cell(cell) for cell in [
             _("Student ID"), _("Student Name"), _("Username"), _("Academic Year"),
             _("Level"), _("Course"), _("Evaluation Start"), _("Evaluation End"),
@@ -260,8 +260,10 @@ def build_evaluation_workbook(formula: PromotionFormula, progress=None) -> Spool
 
 def _export_filename(formula) -> str:
     scope = formula.academic_year_level
-    raw = f"evaluation_{scope.academic_year.name}-{scope.level.display_name}"
-    safe = re.sub(r"[^0-9A-Za-z_\-\u0600-\u06FF]+", "_", raw).strip("_") or "evaluation"
+    safe = safe_download_filename(
+        f"evaluation_{scope.academic_year.name}-{scope.level.display_name}",
+        "evaluation",
+    )
     return f"{safe}_{timezone.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
 
 

@@ -27,6 +27,7 @@ visited dashboard's element (and its hx-get URL) after a page navigation.
     {% endif %}
 
     <div class="aw-table-tools">
+        {% if filter_tabs and request.GET.status %}<input type="hidden" class="filters-fields" name="status" value="{{ request.GET.status }}">{% endif %}
         <div class="aw-search-wrap">
             <svg class="aw-ico" aria-hidden="true"><use href="#i-search"></use></svg>
             <input class="aw-input aw-input--search filters-fields"

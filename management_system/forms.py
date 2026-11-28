@@ -1,4 +1,5 @@
 from django.contrib.auth.forms import AuthenticationForm, UsernameField
+from django.contrib.auth.password_validation import validate_password
 from django import forms
 from django.forms.models import construct_instance
 import secrets
@@ -178,6 +179,16 @@ class UserLoginForm(AuthenticationForm):
             'id': 'password',
         }
     ), strip=False)
+
+    def confirm_login_allowed(self, user):
+        super().confirm_login_allowed(user)
+        from .login_lockout import is_account_locked
+
+        if is_account_locked(user):
+            raise ValidationError(
+                _("This account is locked after repeated failed logins. Ask an administrator to unlock it."),
+                code="account_locked",
+            )
     
 class UserCreationForm(AwModelForm):
     def __init__(self, *args, **kwargs):
@@ -870,20 +881,6 @@ class OfferingCopyForm(AwForm):
         return cleaned
 
 
-class QuizTypeForm(AwModelForm):
-    class Meta:
-        model = QuizType
-        fields = ["code", "name_en", "name_ar"]
-        labels = {
-            "code": _("Code"),
-            "name_en": _("English name"),
-            "name_ar": _("Arabic name"),
-        }
-        widgets = {
-            "code": forms.TextInput(attrs={"class": "form-control"}),
-            "name_en": forms.TextInput(attrs={"class": "form-control"}),
-            "name_ar": forms.TextInput(attrs={"class": "form-control", "dir": "rtl"}),
-        }
 
 
 class PromotionFormulaForm(AwForm):
@@ -1361,6 +1358,24 @@ class SignupForm(forms.ModelForm):
             self.add_error("identity_back", _("The back of the National ID is required."))
         if cleaned_data.get("identity_type") == "passport" and identity_back:
             self.add_error("identity_back", _("A passport requires only the front document."))
+        # Self-service password: the configured validators apply here. Admin
+        # creation/editing intentionally keeps the "any length" rule, so
+        # _set_password_if_provided is not changed.
+        password = cleaned_data.get("password")
+        if password:
+            full_name = cleaned_data.get("full_name") or ""
+            name_parts = full_name.split(" ")
+            candidate = User(
+                username=cleaned_data.get("username") or "",
+                email=cleaned_data.get("email") or "",
+                first_name=name_parts[0],
+                last_name=" ".join(name_parts[1:]),
+            )
+            try:
+                validate_password(password, user=candidate)
+            except ValidationError as exc:
+                for message in exc.messages:
+                    self.add_error("password", message)
         return cleaned_data
 
     def save(self, commit=True):
@@ -1608,6 +1623,15 @@ class SignupDetailsForm(forms.ModelForm):
             raise forms.ValidationError(_("Enter your full name."))
         return full_name
 
+    def clean_password(self):
+        password = self.cleaned_data.get("password")
+        if password:
+            try:
+                validate_password(password, user=self.instance)
+            except ValidationError as exc:
+                raise forms.ValidationError(exc.messages)
+        return password
+
     def clean_phone(self):
         phone = self.cleaned_data.get("phone")
         if not phone:
@@ -1793,7 +1817,12 @@ class QuizSettingsForm(AwModelForm):
 
     class Meta:
         model = QuizSettings
-        fields = ["release_answers_to_unsolved", "require_all_answers"]
+        fields = [
+            "release_answers_to_unsolved",
+            "require_all_answers",
+            "exam_reminders_enabled",
+            "exam_reminder_offsets",
+        ]
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -1802,6 +1831,12 @@ class QuizSettingsForm(AwModelForm):
         )
         self.fields["require_all_answers"].label = _(
             "Require every question to be answered"
+        )
+        self.fields["exam_reminders_enabled"].label = _(
+            "Send exam reminders"
+        )
+        self.fields["exam_reminder_offsets"].label = _(
+            "Reminder times before closing (hours)"
         )
 
 

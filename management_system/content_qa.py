@@ -6,21 +6,13 @@ stays a manual R2-browser step (linked per row).
 """
 from __future__ import annotations
 
-import json
 
 from django.db.models import Count
 
 from .models import Lesson, PublicationStatus, Quiz
+from .utils.helpers import parse_json_value
 
 SAMPLE = 25
-
-
-def _parse_links(raw) -> list:
-    try:
-        links = json.loads(raw or "[]")
-    except (TypeError, ValueError):
-        return []
-    return links if isinstance(links, list) else []
 
 
 def qa_counts() -> dict:
@@ -56,7 +48,8 @@ def qa_samples() -> dict:
     no_media: list = []
     malformed: list = []
     for lesson in candidates:
-        links = _parse_links(lesson.links)
+        raw_links = parse_json_value(lesson.links, default=[])
+        links = raw_links if isinstance(raw_links, list) else []
         if not links:
             continue  # already covered by empty_lessons when applicable
         has_playable = any(

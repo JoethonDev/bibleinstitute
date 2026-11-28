@@ -494,8 +494,8 @@ audit-logged there.
                         <div class="aw-timeline" data-pager-body>
                             {% for n in notifications %}
                             <div class="aw-tl-item" data-pager-row>
-                                <b>{{ n.title_en|default:n.title_ar }}</b>
-                                <span>{{ n.notification_type }} - {{ n.created_at|date:"Y-m-d H:i" }}</span>
+                                <b>{% if request.LANGUAGE_CODE == 'ar' %}{{ n.title_ar|default:n.title_en }}{% else %}{{ n.title_en|default:n.title_ar }}{% endif %}</b>
+                                <span>{{ n.get_notification_type_display }} - {{ n.created_at|date:"Y-m-d H:i" }}</span>
                             </div>
                             {% endfor %}
                         </div>

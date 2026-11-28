@@ -51,7 +51,8 @@ class UserAdmin(AdminOnlyModelAdmin):
         return _is_admin_user(request) and admin.ModelAdmin.has_change_permission(self, request, obj)
 
     def has_delete_permission(self, request, obj=None):
-        return _is_admin_user(request) and admin.ModelAdmin.has_delete_permission(self, request, obj)
+        # The workspace erase (archive + typed username) is the only door.
+        return False
 
     def save_model(self, request, obj, form, change):
         original = None
@@ -571,6 +572,8 @@ class QuizSettingsAdmin(AdminOnlyModelAdmin):
         "singleton",
         "release_answers_to_unsolved",
         "require_all_answers",
+        "exam_reminders_enabled",
+        "exam_reminder_offsets",
         "updated_at",
     ]
     readonly_fields = ["updated_at"]

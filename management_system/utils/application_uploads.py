@@ -312,6 +312,7 @@ def finalize_application_documents(
                     token=token,
                     validator=validate_application_file,
                     expected_purpose=DirectUploadAuthorization.Purpose.APPLICATION_DOCUMENT,
+                    expected_document_type=document_type,
                     metadata={"document_type": document_type},
                     final_folder=f"applications/{user_id}/{document_type}",
                     applicant_session=applicant_session,

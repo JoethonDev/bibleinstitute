@@ -638,7 +638,7 @@ function r2Manager() {
         showStatsUnavailable(reason) {
             // Never present an unavailable result as exact zero usage.
             this.statsLoaded = false;
-            document.querySelectorAll('[id$="-approx"]').forEach(el => { el.style.display = 'none'; });
+            document.querySelectorAll('[id$="-approx"]').forEach(el => { el.hidden = true; });
             ['stat-total-files', 'stat-total-storage', 'stat-video-files', 'stat-pdf-files'].forEach(id => {
                 const el = document.getElementById(id);
                 if (el) el.textContent = gettext('Unavailable');
@@ -646,7 +646,7 @@ function r2Manager() {
             const status = document.getElementById('stat-unavailable');
             if (status) {
                 status.textContent = reason ? `${gettext('Unavailable')} (${reason})` : gettext('Unavailable');
-                status.style.display = 'block';
+                status.hidden = false;
             }
         },
         
@@ -663,7 +663,7 @@ function r2Manager() {
          */
         updateStatsDisplay(stats) {
             const status = document.getElementById('stat-unavailable');
-            if (status) status.style.display = 'none';
+            if (status) status.hidden = true;
             const refreshed = document.getElementById('stat-refreshed');
             if (refreshed && stats.refreshed_at) refreshed.textContent = gettext('Last updated') + ': ' + new Date(stats.refreshed_at).toLocaleString(document.documentElement.lang || 'ar');
             const totalFilesEl = document.getElementById('stat-total-files');
@@ -677,9 +677,8 @@ function r2Manager() {
             if (pdfFilesEl) pdfFilesEl.textContent = stats.by_kind?.document?.count || stats.by_extension?.pdf?.count || 0;
             
             // Toggle approximate badges
-            const show = stats.approximate ? 'block' : 'none';
             const approxEls = document.querySelectorAll('[id$="-approx"]');
-            approxEls.forEach(el => el.style.display = show);
+            approxEls.forEach(el => { el.hidden = !stats.approximate; });
         },
         
         /**

@@ -15,7 +15,7 @@ from .models import StudentExperienceSettings, StudentMode, User
 from .student_experience.mode import resolve_student_mode
 from .student_experience.quizzes import build_quiz_index_context
 from .student_experience.render import render_student_page
-from .utils.decorators import can_manage_academic_setup, capability_required
+from .utils.decorators import can_manage_academic_setup, can_manage_releases, capability_required
 from .utils.helpers import generate_breadcrumb, render_page
 
 
@@ -38,7 +38,7 @@ def _require_student_account(user: User) -> None:
         raise PermissionDenied
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_releases)
 def student_experience_settings(request):
     """Set the global student presentation mode for inheriting accounts."""
     settings_row = StudentExperienceSettings.load()

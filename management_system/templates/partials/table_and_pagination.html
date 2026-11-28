@@ -41,11 +41,11 @@
             {% endif %}
             <div class="aw-menu-wrap">
                 <button type="button" class="aw-btn aw-btn--ghost aw-btn--sm"
-                        data-aw-menu-trigger aria-expanded="false" aria-haspopup="menu">
+                        data-aw-menu-trigger aria-expanded="false">
                     <svg class="aw-ico" aria-hidden="true"><use href="#i-columns"></use></svg>
                     <span>{% translate "Columns" %}</span>
                 </button>
-                <div class="aw-menu" role="menu" hidden>
+                <div class="aw-menu" role="group" aria-label="{% translate 'Columns' %}" hidden>
                     <template x-for="(col, index) in columns" :key="index">
                         <label class="aw-menu-item">
                             <input type="checkbox" x-model="col.visible" @change="saveColumnPreferences()">
@@ -120,13 +120,14 @@
                     {% if table_columns %}
                     {% for col in table_columns %}
                     <th class="sortable-column"
+                        scope="col"
                         x-show="columns[{{ forloop.counter0 }}].visible"
-                         hx-get="{{ url }}?{% if sort_query %}{{ sort_query }}&{% endif %}sort={{ col.key|urlencode }}&order={% if sort_key == col.key and sort_order == 'asc' %}desc{% else %}asc{% endif %}"
-                        hx-target="#table-container"
-                        hx-push-url="true"
-                        hx-indicator="#table-loading"
-                        role="button"
-                        tabindex="0">
+                        aria-sort="{% if sort_key == col.key %}{% if sort_order == 'asc' %}ascending{% else %}descending{% endif %}{% else %}none{% endif %}">
+                        <button type="button" class="aw-th-sort"
+                                hx-get="{{ url }}?{% if sort_query %}{{ sort_query }}&{% endif %}sort={{ col.key|urlencode }}&order={% if sort_key == col.key and sort_order == 'asc' %}desc{% else %}asc{% endif %}"
+                                hx-target="#table-container"
+                                hx-push-url="true"
+                                hx-indicator="#table-loading">
                         <span>{{ col.label }}</span>
                         {% if view == "course" or view == "lesson" or view == "quiz" %}
                         {% if sort_key == col.key %}
@@ -141,18 +142,20 @@
                             <i class="fas fa-sort aw-muted aw-ms-1 sort-icon"></i>
                         {% endif %}
                         {% endif %}
+                        </button>
                     </th>
                     {% endfor %}
                     {% else %}
                     {% for col in columns %}
                     <th class="sortable-column"
+                        scope="col"
                         x-show="columns[{{ forloop.counter0 }}].visible"
-                         hx-get="{{ url }}?{% if sort_query %}{{ sort_query }}&{% endif %}sort={{ col|urlencode }}&order={% if request.GET.sort == col and request.GET.order == 'asc' %}desc{% else %}asc{% endif %}"
-                        hx-target="#table-container"
-                        hx-push-url="true"
-                        hx-indicator="#table-loading"
-                        role="button"
-                        tabindex="0">
+                        aria-sort="{% if request.GET.sort == col %}{% if request.GET.order == 'asc' %}ascending{% else %}descending{% endif %}{% else %}none{% endif %}">
+                        <button type="button" class="aw-th-sort"
+                                hx-get="{{ url }}?{% if sort_query %}{{ sort_query }}&{% endif %}sort={{ col|urlencode }}&order={% if request.GET.sort == col and request.GET.order == 'asc' %}desc{% else %}asc{% endif %}"
+                                hx-target="#table-container"
+                                hx-push-url="true"
+                                hx-indicator="#table-loading">
                         <span>{{ col }}</span>
                         {% if view == "course" or view == "lesson" or view == "quiz" %}
                         {% if request.GET.sort == col %}
@@ -167,6 +170,7 @@
                             <i class="fas fa-sort aw-muted aw-ms-1 sort-icon"></i>
                         {% endif %}
                         {% endif %}
+                        </button>
                     </th>
                     {% endfor %}
                     {% endif %}
@@ -211,7 +215,7 @@
                                   hx-select-oob="#toast-stack"
                                   hx-push-url="true"
                                   class="ps-inline-form"
-                                  data-confirm-message="{% translate 'Permanently delete this application and student account? This cannot be undone.' %}">
+                                  data-confirm-message="{% translate 'Delete this application? An account with academic history is deactivated and keeps every record.' %}">
                                 {% csrf_token %}
                                 <button type="submit" class="aw-icon-btn" aria-label="{% translate 'Delete' %}" title="{% translate 'Delete' %}">
                                     <svg class="aw-ico" aria-hidden="true"><use href="#i-trash"></use></svg>
@@ -275,6 +279,7 @@
                             <a href="{{ values.url }}" class="aw-icon-btn" title="{% translate 'Quiz Details' %}" aria-label="{% translate 'Quiz Details' %}">
                                 <svg class="aw-ico" aria-hidden="true"><use href="#i-eye"></use></svg>
                             </a>
+                            {% if caps.grade %}
                             <button class="aw-icon-btn" title="{% translate 'View Submissions' %}" aria-label="{% translate 'View Submissions' %}"
                                     hx-get="{{ values.url }}view-submission/"
                                     hx-swap="innerHTML"
@@ -284,6 +289,7 @@
                                     hx-select="#page-region">
                                 <svg class="aw-ico" aria-hidden="true"><use href="#i-users"></use></svg>
                             </button>
+                            {% endif %}
                         {% elif submission_user %}
                             <button class="aw-icon-btn" title="{% translate 'View' %}" aria-label="{% translate 'View' %}"
                                     hx-get="{{ values.url }}"
@@ -329,6 +335,7 @@
                                 <svg class="aw-ico" aria-hidden="true"><use href="#i-check-square"></use></svg>
                             </button>
                             {% endif %}
+                            {% if caps.manage_content %}
                             <button class="aw-icon-btn" title="{% translate 'Edit' %}" aria-label="{% translate 'Edit' %}"
                                     hx-get="{{ values.url }}update/"
                                     hx-swap="innerHTML"
@@ -338,6 +345,7 @@
                                     hx-select="#page-region">
                                 <svg class="aw-ico" aria-hidden="true"><use href="#i-edit"></use></svg>
                             </button>
+                            {% if caps.delete_content %}
                             <button class="aw-icon-btn is-danger" title="{% translate 'Delete' %}" aria-label="{% translate 'Delete' %}"
                                     hx-delete="{{ values.url }}delete/"
                                     hx-swap="delete"
@@ -347,6 +355,8 @@
                                     hx-on::after:request="if (event.detail.ctx && event.detail.ctx.response && event.detail.ctx.response.status < 400 && window.Alpine && window.Alpine.store) { window.Alpine.store('notifications').add('{% translate "Item deleted successfully" %}', 'success'); }">
                                 <svg class="aw-ico" aria-hidden="true"><use href="#i-trash"></use></svg>
                             </button>
+                            {% endif %}
+                            {% endif %}
                         {% endif %}
                         </div>
                     </td>
@@ -374,7 +384,7 @@
     {% include "partials/pagination.html" with page_obj=page_obj pagination_query=pagination_query hx_target="#table-container" hx_indicator="#table-loading" aria_label=pagination_aria_label %}
     {% endif %}
 
-    {% if view != "application" %}
+    {% if view != "application" and caps.delete_content or view == "user" and caps.delete_content %}
     <!-- Bulk actions sit below the table footer, as in the prototype: a sticky
          bar that only exists while rows are selected. -->
     <div class="aw-bulkbar" x-show="selected.length > 0" x-transition x-cloak
@@ -398,11 +408,11 @@
             {% translate "Reconcile selected quizzes" %}
         </button>
         {% endif %}
-        <button type="button" class="aw-btn aw-btn--danger aw-btn--sm"
+        <button type="button" class="{% if view == 'user' %}aw-btn aw-btn--outline aw-btn--sm{% else %}aw-btn aw-btn--danger aw-btn--sm{% endif %}"
                 @click="deleteSelected()"
                 :disabled="selected.length === 0">
-            <svg class="aw-ico aw-ico--sm" aria-hidden="true"><use href="#i-trash"></use></svg>
-            <span>{% translate "Delete Selected" %}</span>
+            <svg class="aw-ico aw-ico--sm" aria-hidden="true"><use href="{% if view == 'user' %}#i-x{% else %}#i-trash{% endif %}"></use></svg>
+            <span>{% if view == 'user' %}{% translate "Deactivate Selected" %}{% else %}{% translate "Delete Selected" %}{% endif %}</span>
         </button>
     </div>
     {% endif %}

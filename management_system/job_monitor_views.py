@@ -1,18 +1,21 @@
 """Admin-only inspection of saved background jobs; no execution or retry actions."""
 
+import hashlib
 import json
 import logging
 from datetime import timedelta
 from urllib.parse import urlencode
 
 from django import forms
+from django.core.cache import cache
 from django.core.paginator import Paginator
 from django.db.models.fields.json import KeyTextTransform, KeyTransform
 from django.http import Http404, HttpResponse, JsonResponse
 from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.contrib import messages
-from django.core.exceptions import ValidationError
+from django.contrib.auth.decorators import login_required
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.utils import timezone, translation
 from django.utils.translation import gettext_lazy as _
 from django.views.decorators.http import require_GET, require_POST
@@ -24,7 +27,9 @@ from .job_monitor import (
 )
 from .models import AdminOperationJob, Announcement, PushDelivery, StudentNotification, TelegramBroadcast, TelegramNotificationDelivery
 from .notification_history import (
+    attach_recipient_delivery,
     notification_channel_history,
+    notification_history_group_count,
     notification_history_groups,
     notification_materializing_ids,
     notification_message_recipients,
@@ -32,7 +37,11 @@ from .notification_history import (
     original_notification,
 )
 from .notification_redelivery import enqueue_notification_redelivery
-from .utils.decorators import can_manage_academic_setup, capability_required
+from .utils.decorators import (
+    can_manage_announcements,
+    can_view_jobs,
+    capability_required,
+)
 from .utils.helpers import generate_breadcrumb, is_htmx, pagination_query_string, render_page
 from .utils.search import normalize_search_text
 
@@ -90,9 +99,18 @@ def _response(request, context, detail=False):
 
 
 @require_GET
-@capability_required(can_manage_academic_setup)
+@login_required
 def background_jobs(request, notifications_only=False):
+    allowed = can_view_jobs(request.user) or (
+        notifications_only and can_manage_announcements(request.user)
+    )
+    if not allowed:
+        raise PermissionDenied
     params = request.GET.copy()
+    if "since" not in params and "until" not in params:
+        # shortcut: a fixed 90-day default bounds the six-family UNION; add a
+        # per-family top-N query if older jobs must be searchable by default.
+        params["since"] = (timezone.localdate() - timedelta(days=90)).isoformat()
     if notifications_only:
         params["family"] = "notification"
     form = JobFilters(params, notifications_only=notifications_only)
@@ -110,11 +128,34 @@ def background_jobs(request, notifications_only=False):
                 if value.startswith("notification:")
                 and search and search in normalize_search_text(str(label))
             )
-            groups_page = Paginator(
-                notification_history_groups(search=search, kinds=kinds, **data),
-                PAGE_SIZE,
-            ).get_page(request.GET.get("page", "1"))
-            groups_page.object_list = [readable_notification_group(row) for row in groups_page.object_list]
+            groups = notification_history_groups(search=search, kinds=kinds, **data)
+            group_count = notification_history_group_count(
+                search=search, kinds=kinds, **data
+            )
+            requested_page = request.GET.get("page", "1")
+            groups_page = Paginator(range(group_count), PAGE_SIZE).get_page(
+                requested_page
+            )
+            cache_key = "notification-history-page:v1:" + hashlib.sha1(
+                repr((
+                    search,
+                    kinds,
+                    sorted(data.items()),
+                    str(groups_page.number),
+                    translation.get_language(),
+                )).encode("utf-8")
+            ).hexdigest()
+            rows = cache.get(cache_key)
+            if rows is None:
+                # The 80-aggregate grouped query is heavy; reuse the evaluated
+                # page for a minute and keep the true paginator count.
+                offset = (groups_page.number - 1) * PAGE_SIZE
+                rows = [
+                    readable_notification_group(row)
+                    for row in groups[offset:offset + PAGE_SIZE]
+                ]
+                cache.set(cache_key, rows, 60)
+            groups_page.object_list = rows
         else:
             data["search"] = search
             page = Paginator(monitored_jobs(**data), PAGE_SIZE).get_page(request.GET.get("page", "1"))
@@ -129,7 +170,7 @@ def background_jobs(request, notifications_only=False):
 
 
 @require_GET
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 def notification_group_recipients(request, group_id: int):
     """Recipients of one message: the drawer body, a search result or a next page.
 
@@ -138,13 +179,14 @@ def notification_group_recipients(request, group_id: int):
     (``fragment=more``). Every shape is one PAGE_SIZE page of recipients.
     """
     if not is_htmx(request):
-        return redirect("notification-history")
+        return redirect("notifications-management")
     fragment = request.GET.get("fragment")
     search = normalize_search_text(request.GET.get("search", "").strip()[:120])
     notification, recipients = notification_message_recipients(group_id, search=search)
     if notification is None:
         raise Http404
     page = Paginator(recipients, PAGE_SIZE).get_page(request.GET.get("page", "1"))
+    attach_recipient_delivery(list(page.object_list))
     recipients_url = reverse("notification-group-recipients", args=[group_id])
     next_url = ""
     if page.has_next():
@@ -173,7 +215,7 @@ def notification_group_recipients(request, group_id: int):
 
 
 @require_GET
-@capability_required(can_manage_academic_setup)
+@capability_required(can_view_jobs)
 def background_job_status_batch(request):
     selection = {}
     raw = request.GET.getlist("job")
@@ -192,7 +234,7 @@ def background_job_status_batch(request):
 
 
 @require_GET
-@capability_required(can_manage_academic_setup)
+@capability_required(can_view_jobs)
 def background_job_detail(request, family, job_id):
     return _job_detail_response(request, family, job_id)
 
@@ -251,7 +293,10 @@ def _notification_detail_context(request, family, job_id):
             return result
         source, source_id = parent["input"]["source"], parent["input"]["source_id"]
         parent_job = job_id
-        result["history_url"] = reverse("notification-history") + f"?redelivery_job={job_id}"
+        result["history_url"] = (
+        reverse("notification-history") + f"?redelivery_job={job_id}"
+        if can_view_jobs(request.user) else reverse("notifications-management")
+    )
         if source == "telegram" and parent["result__broadcast_id"]:
             source_id = parent["result__broadcast_id"]
     if source == "announcement":
@@ -260,7 +305,10 @@ def _notification_detail_context(request, family, job_id):
                                           "title_en": announcement.title, "body_en": announcement.body,
                                           "action_label": announcement.action_label, "action_url": announcement.action_url}
         result["notification_type_label"] = str(_("Announcement"))
-        result["history_url"] = reverse("notification-history") + f"?notification_announcement={source_id}"
+        result["history_url"] = (
+        reverse("notification-history") + f"?notification_announcement={source_id}"
+        if can_view_jobs(request.user) else reverse("notifications-management")
+    )
         result["announcement_retry_id"] = announcement.pk if announcement.status == "failed" else None
         if announcement.status != "completed":
             return result
@@ -291,7 +339,10 @@ def _notification_detail_context(request, family, job_id):
             pass
         # Never expose Expo tokens, ticket IDs, Telegram chat IDs or provider URLs.
         if parent_job:
-            page = Paginator(monitored_jobs(family="notification", redelivery_job=parent_job), 24).get_page(request.GET.get("recipient_page", "1"))
+            # shortcut: the attempt list is capped at 12 rows because each row
+            # still carries the per-recipient delivery annotations; swap in
+            # attach_recipient_delivery counts if this list grows.
+            page = Paginator(monitored_jobs(family="notification", redelivery_job=parent_job), 12).get_page(request.GET.get("recipient_page", "1"))
             page.object_list = [readable_job(row) for row in page.object_list]
             result["notification_attempt_page"] = page
         else:
@@ -327,7 +378,7 @@ def _notification_detail_context(request, family, job_id):
 
 
 @require_POST
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 def notification_redelivery(request, source, source_id):
     form = RedeliveryForm(request.POST)
     if source not in {"notification", "telegram"}:
@@ -346,12 +397,24 @@ def notification_redelivery(request, source, source_id):
     except (ValueError, ValidationError) as exc:
         form.add_error(None, exc if isinstance(exc, ValidationError) else str(exc))
         return _job_detail_response(request, source, str(source_id), form)
+    dispatched = True
     try:
         enqueue_admin_operation(job.pk, queue="admin")
     except Exception:
+        dispatched = False
         logger.warning("notification redelivery awaits job recovery", extra={"job_id": str(job.pk)})
-    messages.success(request, _("Redelivery queued. Final progress includes delivery receipts."))
-    destination = reverse("background-job-detail", args=["management", job.pk])
+    if dispatched:
+        messages.success(request, _("Redelivery queued. Final progress includes delivery receipts."))
+    else:
+        messages.warning(
+            request,
+            _("The redelivery was saved, but the worker queue is unavailable. Recovery will retry it."),
+        )
+    destination = (
+        reverse("background-job-detail", args=["management", job.pk])
+        if can_view_jobs(request.user)
+        else reverse("notifications-management")
+    )
     if request.headers.get("HX-Request") == "true":
         response = HttpResponse()
         response["HX-Location"] = json.dumps({"path": destination, "target": "#content", "select": "#content", "swap": "outerHTML"})

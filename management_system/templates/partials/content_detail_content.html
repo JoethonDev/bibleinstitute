@@ -18,7 +18,7 @@
                 <span>{% translate "Back" %}</span>
             </a>
             {% endif %}
-            {% if edit_url %}
+            {% if edit_url and caps.manage_content %}
             <a href="{{ edit_url }}" class="aw-btn aw-btn--outline">
                 <svg class="aw-ico" aria-hidden="true"><use href="#i-edit"></use></svg>
                 <span>{% translate "Edit" %}</span>

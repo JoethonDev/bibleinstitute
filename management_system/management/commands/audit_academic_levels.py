@@ -200,13 +200,21 @@ class Command(BaseCommand):
             elif quiz.course_offering.course_id is None:
                 error(f"quiz pk={quiz.pk} has an offering without a course")
 
-        for submission in qs(Submission).filter(is_graded=False).select_related("user", "question"):
+        for submission in qs(Submission).filter(
+            is_graded=False,
+            question__removed_at__isnull=True,
+        ).select_related("user", "question"):
             warning(
                 f"unresolved manual grading: submission pk={submission.pk}, "
                 f"student={submission.user_id}, question={submission.question_id}"
             )
 
-        question_totals = qs(Question).values("quiz_id").annotate(question_total=Sum("grade"))
+        question_totals = (
+            qs(Question)
+            .filter(removed_at__isnull=True)
+            .values("quiz_id")
+            .annotate(question_total=Sum("grade"))
+        )
         totals = dict(qs(Quiz).values_list("id", "total_grade"))
         for row in question_totals:
             if totals.get(row["quiz_id"]) != row["question_total"]:

@@ -9,10 +9,11 @@ from django.utils.translation import gettext as _
 from django.utils import timezone
 
 from .models import AcademicYearLevel, PromotionFormula, PromotionRule, User
+from .utils.decorators import is_admin
 
 
 def _require_admin(actor: User) -> None:
-    if not actor.is_authenticated or not actor.role or actor.role.role != "admin":
+    if not is_admin(actor):
         raise PermissionDenied(_("Only administrators can manage promotion formulas."))
 
 

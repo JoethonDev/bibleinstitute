@@ -84,16 +84,21 @@ def _safe_provider_code(value: object, fallback: str = "provider_rejected") -> s
 def _mark_retryable(deliveries: list[PushDelivery], error_code: str, now) -> None:
     delivery_ids = [delivery.pk for delivery in deliveries]
     notification_state = {
-        delivery_id: (cancelled_at, withdrawn_at)
-        for delivery_id, cancelled_at, withdrawn_at in PushDelivery.objects.filter(
+        delivery_id: (cancelled_at, withdrawn_at, mobile_withdrawn_at)
+        for delivery_id, cancelled_at, withdrawn_at, mobile_withdrawn_at in PushDelivery.objects.filter(
             pk__in=delivery_ids,
         ).values_list(
-            "pk", "notification__cancelled_at", "notification__withdrawn_at",
+            "pk",
+            "notification__cancelled_at",
+            "notification__withdrawn_at",
+            "notification__mobile_push_withdrawn_at",
         )
     }
     for delivery in deliveries:
-        cancelled_at, withdrawn_at = notification_state.get(delivery.pk, (None, None))
-        if withdrawn_at is not None:
+        cancelled_at, withdrawn_at, mobile_withdrawn_at = notification_state.get(
+            delivery.pk, (None, None, None),
+        )
+        if withdrawn_at is not None or mobile_withdrawn_at is not None:
             delivery.status = PushDelivery.Status.SKIPPED
             delivery.error_code = "notification_withdrawn"
             delivery.error_message = _("The notification was withdrawn before delivery.")
@@ -124,7 +129,9 @@ def _mark_retryable(deliveries: list[PushDelivery], error_code: str, now) -> Non
     PushDelivery.objects.filter(
         pk__in=delivery_ids,
         status=PushDelivery.Status.QUEUED,
-        notification__withdrawn_at__isnull=False,
+    ).filter(
+        Q(notification__withdrawn_at__isnull=False)
+        | Q(notification__mobile_push_withdrawn_at__isnull=False),
     ).update(
         status=PushDelivery.Status.SKIPPED,
         error_code="notification_withdrawn",
@@ -238,10 +245,12 @@ def _materialize_due_deliveries(limit: int) -> int:
             push_expires_at__gt=now,
             cancelled_at__isnull=True,
             withdrawn_at__isnull=True,
+            mobile_push_withdrawn_at__isnull=True,
             student__is_active=True,
             student__application_status="active",
             student__role__role="student",
         )
+        .exclude(notification_type=StudentNotification.NotificationType.QUIZ_REMINDER)
         .filter(Exists(missing_device_exists))
         .select_related("student")
         .prefetch_related(
@@ -297,6 +306,7 @@ def _claim_due_deliveries(limit: int) -> list[PushDelivery]:
             attempt_count__lt=MAX_PUSH_ATTEMPTS,
             notification__cancelled_at__isnull=True,
             notification__withdrawn_at__isnull=True,
+            notification__mobile_push_withdrawn_at__isnull=True,
             notification__push_expires_at__gt=now,
             notification__student__is_active=True,
             notification__student__application_status="active",
@@ -423,11 +433,24 @@ def _send_chunk(deliveries: list[PushDelivery]) -> dict[str, int]:
             status=PushDelivery.Status.SENDING,
         ).filter(
             Q(notification__withdrawn_at__isnull=False)
+            | Q(notification__mobile_push_withdrawn_at__isnull=False)
             | Q(notification__cancelled_at__isnull=False),
-        ).values_list("pk", "notification__withdrawn_at")
+        ).values_list(
+            "pk",
+            "notification__withdrawn_at",
+            "notification__mobile_push_withdrawn_at",
+        )
     )
-    withdrawn_ids = {delivery_id for delivery_id, withdrawn_at in blocked if withdrawn_at is not None}
-    cancelled_ids = {delivery_id for delivery_id, withdrawn_at in blocked if withdrawn_at is None}
+    withdrawn_ids = {
+        delivery_id
+        for delivery_id, withdrawn_at, mobile_withdrawn_at in blocked
+        if withdrawn_at is not None or mobile_withdrawn_at is not None
+    }
+    cancelled_ids = {
+        delivery_id
+        for delivery_id, withdrawn_at, mobile_withdrawn_at in blocked
+        if withdrawn_at is None and mobile_withdrawn_at is None
+    }
     now = timezone.now()
     if withdrawn_ids:
         PushDelivery.objects.filter(
@@ -559,7 +582,10 @@ def _recover_stale_sending() -> None:
             )[:DELIVERY_SCAN_LIMIT]
         )
         for delivery in stale:
-            if delivery.notification.withdrawn_at is not None:
+            if (
+                delivery.notification.withdrawn_at is not None
+                or delivery.notification.mobile_push_withdrawn_at is not None
+            ):
                 delivery.status = PushDelivery.Status.SKIPPED
                 delivery.error_code = "notification_withdrawn"
                 delivery.error_message = _("The notification was withdrawn before delivery.")
@@ -612,6 +638,9 @@ def _acquire_provider_slot(requests_per_second: int) -> None:
             count = cache.incr(key)
         except ValueError:
             count = requests_per_second + 1
+        if count is None:
+            # Cache outage: provider throttling is best-effort, keep sending.
+            return
         if count <= requests_per_second:
             return
         time.sleep(max(0.01, bucket + 1 - time.time()))

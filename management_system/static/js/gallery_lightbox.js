@@ -1,6 +1,7 @@
 /* Graduation gallery lightbox: smooth fade/slide, keyboard, swipe, video support. */
 (function () {
   var lastOpener = null;
+  var lockedScroll = 0;
   function collectCells() {
     return Array.prototype.slice.call(document.querySelectorAll("[data-gallery-open]"));
   }
@@ -50,7 +51,9 @@
     if (!box) return;
     box.setAttribute("data-index", String(idx));
     box.hidden = false;
-    document.body.classList.add("gg-lock");
+    lockedScroll = window.scrollY || window.pageYOffset || 0;
+    document.documentElement.classList.add("gg-lock");
+    if (lockedScroll) window.scrollTo(0, 0);
     render("");
     var closeBtn = document.getElementById("gallery-lightbox-close") || box.querySelector("[data-gallery-close]");
     if (closeBtn) closeBtn.focus({preventScroll: true});
@@ -59,7 +62,9 @@
     var box = document.getElementById("gallery-lightbox");
     if (!box) return;
     box.hidden = true;
-    document.body.classList.remove("gg-lock");
+    document.documentElement.classList.remove("gg-lock");
+    if (lockedScroll) window.scrollTo(0, lockedScroll);
+    lockedScroll = 0;
     var media = document.getElementById("gallery-lightbox-media");
     if (media) media.innerHTML = "";
     if (lastOpener && lastOpener.isConnected) lastOpener.focus({preventScroll: true});

@@ -31,6 +31,7 @@
 .sn-review-answer b{ display: block; margin-top: 2px; font-size: .78rem; }
 .sn-review-card.is-wrong .sn-review-answer--correct{ background: #d7ebdf; }
 .sn-review-card.is-wrong .sn-review-answer--given{ background: #f6e4e4; }
+.sn-review-card .sn-pill--muted{ background: var(--sn-mist); color: var(--sn-muted); }
 .sn-review-list{ display: grid; gap: 3px; margin: 4px 0 0; padding-inline-start: 18px; }
 .sn-review-list li{ color: var(--sn-ink); font-size: .78rem; line-height: 1.45; }
 [dir="rtl"] .sn-review-answer span{ font-size: .72rem; }

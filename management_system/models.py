@@ -23,7 +23,7 @@ from .utils.timezones import (
 )
 from .utils.search import SearchNormalize
 from .managers import CanonicalUserManager
-from .utils.validators import normalize_username
+from .utils.validators import normalize_username, normalize_phone
 
 # Constants
 MANAGEMENT_ROLES = ["admin", "staff"]
@@ -123,28 +123,16 @@ class Role(models.Model):
     def __str__(self):
         return self.get_role_display()
     
-    @staticmethod
-    def get_default():
-        return Role.objects.get_or_create(role='student')[0]
-    
-    @staticmethod
-    def get_by_readable_value(readable_value):
-        role_value = None
-        for role in Role.ROLES:
-            if readable_value == str(_(role[1])): # Compare with translated value
-                role_value = role[0]
-                break
-        return Role.objects.get(role=role_value)
-
-    @staticmethod
-    def get_readable_values():
-        return [str(_(role.get_role_display())) for role in Role.objects.all()] # Translate display values
 
 class User(AbstractUser):
     objects = CanonicalUserManager()
 
     class Meta:
         indexes = [
+            models.Index(
+                fields=["last_name", "first_name", "username"],
+                name="user_name_order_idx",
+            ),
             models.Index(
                 fields=["application_status", "-date_joined", "-id"],
                 name="user_app_status_date_idx",
@@ -165,6 +153,7 @@ class User(AbstractUser):
             GinIndex(OpClass(SearchNormalize("last_name"), name="gin_trgm_ops"), name="user_last_name_trgm_idx"),
             GinIndex(OpClass(SearchNormalize("priest_name"), name="gin_trgm_ops"), name="user_priest_name_trgm_idx"),
             GinIndex(OpClass(SearchNormalize("phone"), name="gin_trgm_ops"), name="user_phone_trgm_idx"),
+            models.Index(fields=["phone_normalized"], name="user_phone_normalized_idx"),
             GinIndex(OpClass(SearchNormalize("identity_number"), name="gin_trgm_ops"), name="user_identity_trgm_idx"),
         ]
         constraints = [
@@ -179,6 +168,9 @@ class User(AbstractUser):
     time_zone = models.CharField(max_length=64, default=settings.TIME_ZONE)
 
     phone = models.CharField(max_length=20, unique=True, null=True, blank=True)
+    # Derived by User.save() only; a bulk_create/update(phone=...) must set it
+    # explicitly or Telegram phone linking will not find the account.
+    phone_normalized = models.CharField(max_length=32, blank=True, default="", editable=False)
     priest_name = models.CharField(max_length=255, null=True, blank=True)
     priest_phone = models.CharField(max_length=20, null=True, blank=True)
     church = models.CharField(max_length=255, null=True, blank=True)
@@ -196,6 +188,15 @@ class User(AbstractUser):
         default=StudentExperienceOverride.INHERIT,
         editable=False,
     )
+    quiz_reminders_enabled = models.BooleanField(
+        default=True,
+        help_text=_("Send exam reminders for quizzes this student has not taken."),
+    )
+    # Per-account login lockout. Failures are counted in the login view; a
+    # locked account is refused before the password is checked. A successful
+    # login or an admin unlock clears both fields.
+    failed_login_count = models.PositiveSmallIntegerField(default=0)
+    locked_until = models.DateTimeField(null=True, blank=True)
 
     IDENTITY_TYPES = [("national_id", _("National ID")), ("passport", _("Passport"))]
     identity_type = models.CharField(max_length=20, choices=IDENTITY_TYPES, null=True, blank=True)
@@ -221,6 +222,11 @@ class User(AbstractUser):
 
     def save(self, *args, **kwargs):
         self.username = normalize_username(self.username)
+        normalized_phone = normalize_phone(self.phone) or ""
+        if self.phone_normalized != normalized_phone:
+            self.phone_normalized = normalized_phone
+            if kwargs.get("update_fields") is not None:
+                kwargs["update_fields"] = set(kwargs["update_fields"]) | {"phone_normalized"}
         if kwargs.get("update_fields") is not None:
             kwargs["update_fields"] = set(kwargs["update_fields"]) | {"username"}
         if not self.role_id:
@@ -376,6 +382,7 @@ class TelegramWebhookUpdate(models.Model):
     update_id = models.BigIntegerField()
     payload = models.JSONField(default=dict)
     received_at = models.DateTimeField(auto_now_add=True)
+    processing_started_at = models.DateTimeField(null=True, blank=True)
     processed_at = models.DateTimeField(null=True, blank=True)
     processing_error = models.TextField(blank=True, default="")
 
@@ -400,6 +407,7 @@ class TelegramNotificationDelivery(models.Model):
     class NotificationType(models.TextChoices):
         LESSON_PUBLISHED = "lesson_published", _("Lesson published")
         QUIZ_OPENING = "quiz_opening", _("Exam opening")
+        QUIZ_REMINDER = "quiz_reminder", _("Exam reminder")
         ANNOUNCEMENT = "announcement", _("Announcement")
 
     class Status(models.TextChoices):
@@ -425,6 +433,15 @@ class TelegramNotificationDelivery(models.Model):
         related_name="notification_deliveries",
     )
     telegram_chat_id = models.BigIntegerField(null=True, blank=True)
+    bot_config = models.ForeignKey(
+        "TelegramBotConfig",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        db_index=False,
+        related_name="notification_deliveries",
+        help_text="Bot that sent this message; deletion must use the same bot.",
+    )
     student_notification = models.ForeignKey(
         "StudentNotification",
         on_delete=models.SET_NULL,
@@ -490,6 +507,11 @@ class TelegramNotificationDelivery(models.Model):
                     )
                     | models.Q(
                         notification_type="quiz_opening",
+                        lesson__isnull=True,
+                        announcement__isnull=True,
+                    )
+                    | models.Q(
+                        notification_type="quiz_reminder",
                         lesson__isnull=True,
                         announcement__isnull=True,
                     )
@@ -759,12 +781,57 @@ class Announcement(models.Model):
         return self.title
 
 
+NOTIFICATION_GROUP_FIELDS = (
+    "notification_type",
+    "entity_id",
+    "offering_id",
+    "announcement_id",
+)
+SUPPORT_GROUP_FIELDS = ("body_ar", "body_en", "idempotency_key")
+NOTIFICATION_IDENTITY_FIELDS = NOTIFICATION_GROUP_FIELDS + SUPPORT_GROUP_FIELDS
+
+
+def notification_message_identity(notification) -> dict[str, object]:
+    """Return the filter that selects every recipient of the same message.
+
+    The title is not part of the identity: editing a message's title must not
+    split one event into two history rows. A private support message is the
+    exception - its body is the message, and its idempotency key (one outbound
+    reply) keeps two generic-bodied replies in separate groups.
+    """
+
+    identity = {field: getattr(notification, field) for field in NOTIFICATION_GROUP_FIELDS}
+    if notification.notification_type == "support_message":
+        identity.update(
+            {field: getattr(notification, field) for field in SUPPORT_GROUP_FIELDS}
+        )
+    return identity
+
+
+def student_notification_group_key(notification) -> str:
+    """Stable hash of the message identity shared by every recipient row.
+
+    The history page groups by this one indexed column instead of grouping the
+    whole table on text columns. This is the only definition of the identity;
+    the recipient fallback and the history grouping both use it.
+    """
+
+    identity = notification_message_identity(notification)
+    payload = [
+        identity[field] if identity[field] is not None else 0
+        for field in identity
+    ]
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+    ).hexdigest()
+
+
 class StudentNotification(models.Model):
     """One durable, student-visible academic notification event."""
-
     class NotificationType(models.TextChoices):
         LESSON_PUBLISHED = "lesson_published", _("Lesson published")
         QUIZ_OPENING = "quiz_opening", _("Exam opening")
+        QUIZ_REMINDER = "quiz_reminder", _("Exam reminder")
         ANNOUNCEMENT = "announcement", _("Announcement")
         SUPPORT_MESSAGE = "support_message", _("Support message")
 
@@ -807,6 +874,7 @@ class StudentNotification(models.Model):
     effective_opening_at = models.DateTimeField(null=True, blank=True)
     effective_closing_at = models.DateTimeField(null=True, blank=True)
     idempotency_key = models.CharField(max_length=255, unique=True)
+    group_key = models.CharField(max_length=64, blank=True, default="", editable=False)
     redelivery_job = models.ForeignKey(
         "AdminOperationJob", on_delete=models.SET_NULL, null=True, blank=True,
         related_name="notification_copies",
@@ -841,6 +909,10 @@ class StudentNotification(models.Model):
         db_index=False,
         related_name="withdrawn_student_notifications",
     )
+    inbox_withdrawn_at = models.DateTimeField(null=True, blank=True)
+    web_push_withdrawn_at = models.DateTimeField(null=True, blank=True)
+    mobile_push_withdrawn_at = models.DateTimeField(null=True, blank=True)
+    telegram_withdrawn_at = models.DateTimeField(null=True, blank=True)
     read_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -859,6 +931,13 @@ class StudentNotification(models.Model):
                     )
                     | models.Q(
                         notification_type="quiz_opening",
+                        lesson__isnull=True,
+                        navigation_type="quiz",
+                        effective_opening_at__isnull=False,
+                        effective_closing_at__isnull=False,
+                    )
+                    | models.Q(
+                        notification_type="quiz_reminder",
                         lesson__isnull=True,
                         navigation_type="quiz",
                         effective_opening_at__isnull=False,
@@ -934,12 +1013,19 @@ class StudentNotification(models.Model):
                 name="notif_history_student_type_idx",
             ),
             models.Index(fields=["notification_type", "entity_id", "offering_id"], name="notif_history_event_idx"),
+            models.Index(fields=["group_key"], name="notif_history_group_idx"),
             GinIndex(OpClass(SearchNormalize("title_ar"), name="gin_trgm_ops"), name="notif_history_title_ar_idx"),
             GinIndex(OpClass(SearchNormalize("title_en"), name="gin_trgm_ops"), name="notif_history_title_en_idx"),
         ]
 
     def __str__(self):
         return self.idempotency_key
+
+    def save(self, *args, **kwargs):
+        self.group_key = student_notification_group_key(self)
+        if kwargs.get("update_fields") is not None:
+            kwargs["update_fields"] = set(kwargs["update_fields"]) | {"group_key"}
+        super().save(*args, **kwargs)
 
 
 class PushDelivery(models.Model):
@@ -1221,6 +1307,7 @@ class TelegramConversation(models.Model):
         ]
         indexes = [
             models.Index(fields=["status", "last_message_at"], name="tg_conversation_status_idx"),
+            models.Index(fields=["last_message_at"], name="tg_conversation_last_msg_idx"),
             models.Index(fields=["user", "status"], name="tg_conversation_user_idx"),
         ]
 
@@ -1387,6 +1474,10 @@ class TelegramMessage(models.Model):
             models.Index(fields=["conversation", "created_at"], name="tg_message_conversation_idx"),
             models.Index(fields=["delivery_status", "created_at"], name="tg_message_delivery_idx"),
             models.Index(fields=["conversation", "answered_at"], name="tg_message_answered_idx"),
+            GinIndex(
+                OpClass(SearchNormalize("text"), name="gin_trgm_ops"),
+                name="tg_message_text_trgm_idx",
+            ),
         ]
 
     def __str__(self):
@@ -1538,6 +1629,7 @@ class TelegramBroadcastRecipient(models.Model):
         SENT = "sent", _("Sent")
         FAILED = "failed", _("Failed")
         SKIPPED = "skipped", _("Skipped")
+        UNKNOWN = "unknown", _("Delivery outcome unknown")
 
     broadcast = models.ForeignKey(
         TelegramBroadcast,
@@ -1602,6 +1694,15 @@ class TelegramBroadcastDeliveryMessage(models.Model):
         related_name="messages",
     )
     telegram_message_id = models.BigIntegerField()
+    bot_config = models.ForeignKey(
+        TelegramBotConfig,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        db_index=False,
+        related_name="broadcast_delivery_messages",
+        help_text="Bot that sent this message; deletion must use the same bot.",
+    )
     sent_at = models.DateTimeField(default=timezone.now)
     deletion_status = models.CharField(
         max_length=16,
@@ -1729,9 +1830,6 @@ class Course(models.Model):
     def get_columns():
             return [_("Name"), _("Description"), _("Level"), _("Instructor")]
 
-    def get_name_year(self):
-        return f"{self.name} - {self.level.display_name}"
-
     def fetch_quizzes(self, user):
         return Quiz.objects.filter(course_offering__course=self)
 
@@ -1780,12 +1878,6 @@ class AcademicPayment(models.Model):
             models.UniqueConstraint(
                 fields=["student", "academic_year_level"],
                 name="academic_payment_student_unique",
-            ),
-        ]
-        indexes = [
-            models.Index(
-                fields=["academic_year_level", "student"],
-                name="academic_payment_student_idx",
             ),
         ]
 
@@ -2071,9 +2163,6 @@ class PromotionFormula(models.Model):
                 name="promotion_formula_unique_offering",
             ),
         ]
-        indexes = [
-            models.Index(fields=["academic_year_level", "course_offering"], name="promo_formula_scope_idx"),
-        ]
 
     def clean(self):
         super().clean()
@@ -2094,10 +2183,6 @@ class PromotionFormula(models.Model):
                 raise ValidationError({"evaluation_ends_on": _("Evaluation end date must be inside the academic year.")})
             if self.evaluation_ends_on > min(timezone.localdate(), year.ends_on):
                 raise ValidationError({"evaluation_ends_on": _("Evaluation end date cannot be in the future.")})
-
-    @property
-    def applies_to_all_courses(self):
-        return self.course_offering_id is None
 
 
 class PromotionRule(models.Model):
@@ -2696,6 +2781,32 @@ class StudentExperienceSettings(models.Model):
         return result
 
 
+MAX_EXAM_REMINDER_OFFSETS = 5
+
+
+def parse_exam_reminder_offsets(value: object) -> list[int]:
+    """Parse "24, 2" into unique descending hour offsets (1..720, at most 5)."""
+    if isinstance(value, (list, tuple)):
+        parts = [str(part) for part in value]
+    else:
+        parts = str(value or "").split(",")
+    offsets: list[int] = []
+    for part in parts:
+        text = part.strip()
+        if not text:
+            continue
+        if not text.isdigit():
+            raise ValueError(_("Each reminder offset must be a whole number of hours."))
+        hours = int(text)
+        if not 1 <= hours <= 720:
+            raise ValueError(_("Reminder offsets must be between 1 and 720 hours."))
+        if hours not in offsets:
+            offsets.append(hours)
+    if not offsets or len(offsets) > MAX_EXAM_REMINDER_OFFSETS:
+        raise ValueError(_("Use between 1 and 5 reminder offsets."))
+    return sorted(offsets, reverse=True)
+
+
 class QuizSettings(models.Model):
     """Institute-wide quiz submission and answer-release policy."""
 
@@ -2714,6 +2825,21 @@ class QuizSettings(models.Model):
             "Timed attempts still submit automatically at the deadline."
         ),
     )
+    exam_reminders_enabled = models.BooleanField(
+        default=True,
+        help_text=_(
+            "Send web push and Telegram reminders to students who have not taken "
+            "an exam before it closes."
+        ),
+    )
+    exam_reminder_offsets = models.CharField(
+        max_length=64,
+        default="24, 2",
+        help_text=_(
+            "Hours before the exam closes, separated by commas, for example "
+            "\"24, 2\". Each offset sends one reminder, up to five offsets."
+        ),
+    )
     updated_at = models.DateTimeField(auto_now=True)
     updated_by = models.ForeignKey(
         "User",
@@ -2729,6 +2855,15 @@ class QuizSettings(models.Model):
 
     def __str__(self):
         return str(_("Quiz Settings"))
+
+    def clean(self):
+        super().clean()
+        try:
+            self.exam_reminder_offsets = ", ".join(
+                str(hours) for hours in parse_exam_reminder_offsets(self.exam_reminder_offsets)
+            )
+        except ValueError as exc:
+            raise ValidationError({"exam_reminder_offsets": str(exc)}) from None
 
     @classmethod
     def load(cls) -> "QuizSettings":
@@ -2807,7 +2942,7 @@ class ViewingSession(models.Model):
         MOBILE = "mobile", _("Mobile")
 
     student = models.ForeignKey(User, on_delete=models.CASCADE, related_name="viewing_sessions")
-    lesson = models.ForeignKey("Lesson", on_delete=models.CASCADE, related_name="viewing_sessions")
+    lesson = models.ForeignKey("Lesson", on_delete=models.PROTECT, related_name="viewing_sessions")
     mobile_session = models.ForeignKey(
         StudentMobileSession,
         on_delete=models.SET_NULL,
@@ -2906,7 +3041,7 @@ class LectureProgressEvent(models.Model):
         ENDED = "ended", _("Ended")
 
     student = models.ForeignKey(User, on_delete=models.CASCADE, related_name="lecture_progress_events")
-    lesson = models.ForeignKey("Lesson", on_delete=models.CASCADE, related_name="lecture_progress_events")
+    lesson = models.ForeignKey("Lesson", on_delete=models.PROTECT, related_name="lecture_progress_events")
     viewing_session = models.ForeignKey(
         ViewingSession,
         on_delete=models.SET_NULL,
@@ -2957,7 +3092,7 @@ class LectureProgressEvent(models.Model):
 
 class LectureProgress(models.Model):
     student = models.ForeignKey(User, on_delete=models.CASCADE, related_name="lecture_progress")
-    lesson = models.ForeignKey("Lesson", on_delete=models.CASCADE, related_name="lecture_progress")
+    lesson = models.ForeignKey("Lesson", on_delete=models.PROTECT, related_name="lecture_progress")
     part_id = models.CharField(max_length=100)
     merged_ranges = models.JSONField(default=list)
     unique_seconds = models.PositiveIntegerField(default=0)
@@ -2990,7 +3125,7 @@ class LectureProgress(models.Model):
 
 class LectureWatchSession(models.Model):
     student = models.ForeignKey(User, on_delete=models.CASCADE, related_name="lecture_watch_sessions")
-    lesson = models.ForeignKey("Lesson", on_delete=models.CASCADE, related_name="lecture_watch_sessions")
+    lesson = models.ForeignKey("Lesson", on_delete=models.PROTECT, related_name="lecture_watch_sessions")
     part_id = models.CharField(max_length=100)
     started_at = models.DateTimeField()
     last_active_at = models.DateTimeField()
@@ -3032,9 +3167,6 @@ class LectureWatchDay(models.Model):
                 fields=["watch_session", "study_date"],
                 name="lecture_watch_day_unique",
             ),
-        ]
-        indexes = [
-            models.Index(fields=["study_date", "watch_session"], name="lecture_watch_day_date_idx"),
         ]
 
 
@@ -3241,6 +3373,10 @@ class Quiz(models.Model):
     opening_date = models.DateTimeField(default=now)
     closing_date = models.DateTimeField(default=now)
     duration_minutes = models.PositiveIntegerField(default=0)
+    reminders_enabled = models.BooleanField(
+        default=True,
+        help_text=_("Send reminder notifications before this exam closes."),
+    )
     publication_event_version = models.PositiveIntegerField(default=1, editable=False)
     created_date = models.DateField(auto_now=True)
 
@@ -3270,6 +3406,7 @@ class Quiz(models.Model):
             "opening_date" : format_application_datetime(self.opening_date, "%Y-%m-%dT%H:%M:%S"),
             "closing_date" : format_application_datetime(self.closing_date, "%Y-%m-%dT%H:%M:%S"),
             "duration_minutes": self.duration_minutes,
+            "reminders_enabled": self.reminders_enabled,
         }
 
     def serialize_pagination(self):
@@ -3302,7 +3439,7 @@ class Quiz(models.Model):
         ]
 
 class QuizStudentOpening(models.Model):
-    quiz = models.ForeignKey(Quiz, on_delete=models.CASCADE, related_name="student_openings")
+    quiz = models.ForeignKey(Quiz, on_delete=models.PROTECT, related_name="student_openings")
     student = models.ForeignKey(User, on_delete=models.CASCADE, related_name="quiz_openings")
     opening_date = models.DateTimeField()
     closing_date = models.DateTimeField()
@@ -3342,7 +3479,7 @@ class Question(models.Model):
 
     STRUCTURED_QUESTION_TYPES = {"order_events", "match_related"}
 
-    quiz = models.ForeignKey(Quiz, on_delete=models.CASCADE, related_name="questions")
+    quiz = models.ForeignKey(Quiz, on_delete=models.PROTECT, related_name="questions")
     title = models.CharField(max_length=255)
     correct_answer = models.CharField(max_length=255, null=True)
     question_type = models.CharField(max_length=512, choices=QUESTION_TYPES)
@@ -3350,6 +3487,10 @@ class Question(models.Model):
     config = models.JSONField(default=dict, blank=True)
     grade = models.PositiveSmallIntegerField(default=1)
     auto_grade = models.BooleanField(default=True)
+    # A question removed after students answered it is kept so their saved
+    # answers stay visible; every quiz-taking path excludes it and its marks
+    # are excluded from totals.
+    removed_at = models.DateTimeField(null=True, blank=True)
 
     def get_config(self):
         return self.config if isinstance(self.config, dict) else {}
@@ -3522,6 +3663,7 @@ class Question(models.Model):
             "answer_payload_json" : json.dumps(answer_payload, ensure_ascii=False) if isinstance(answer_payload, (dict, list)) else (answer_payload or ""),
             "auto_grade" : self.auto_grade,
             "correct_answer" : self.correct_answer,
+            "removed" : self.removed_at is not None,
         }
 
     def serialize_student(self):
@@ -3532,10 +3674,6 @@ class Question(models.Model):
         base.pop("config_json", None)
         return base
 
-    @staticmethod
-    def get_types():
-        return [str(_(question_type[1])) for question_type in Question.QUESTION_TYPES] # Translate display values
-
 class Submission(models.Model):
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="grades")
     question = models.ForeignKey(Question, on_delete=models.SET_NULL, related_name="submitted_answers", null=True)
@@ -3545,6 +3683,12 @@ class Submission(models.Model):
 
     
     def assign_grade(self, is_graded=False, grade=0):
+        if self.question is None:
+            # A legacy orphan row (question deleted before archiving existed).
+            # Keep it inert instead of raising AttributeError.
+            self.is_graded = False
+            self.grade = 0
+            return
         question_grade = self.question.grade
 
         if is_graded:
@@ -3558,6 +3702,25 @@ class Submission(models.Model):
         return
 
     def serialize(self):
+        if self.question is None:
+            return {
+                "id": None,
+                "name": _("Removed question"),
+                "type": "",
+                "grade": 0,
+                "choices": [],
+                "config": {},
+                "config_json": "{}",
+                "answer_payload": "",
+                "answer_payload_json": "",
+                "auto_grade": False,
+                "correct_answer": "",
+                "removed": True,
+                "submitted_answer": self.submitted_answer,
+                "submitted_answer_payload": self.submitted_answer,
+                "current_grade": self.grade,
+                "is_graded": self.is_graded,
+            }
         submitted_answer_payload = self.question.get_submitted_answer_payload(self.submitted_answer)
         return {
             "submitted_answer" : self.submitted_answer,
@@ -3568,10 +3731,19 @@ class Submission(models.Model):
             **self.question.serialize()
         }
 
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=["is_graded"],
+                name="submission_ungraded_idx",
+                condition=models.Q(is_graded=False),
+            ),
+        ]
+
 
 class Grade(models.Model):
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="submitted_quizzes")
-    quiz = models.ForeignKey(Quiz, on_delete=models.CASCADE, related_name="grade")
+    quiz = models.ForeignKey(Quiz, on_delete=models.PROTECT, related_name="grade")
     total_grade = models.PositiveSmallIntegerField()
     submitted_at = models.DateTimeField(auto_now_add=True)  # Timestamp
 
@@ -3739,7 +3911,7 @@ class MediaGateToken(models.Model):
 
 
 class QuizAnswerSnapshot(models.Model):
-    quiz = models.ForeignKey(Quiz, on_delete=models.CASCADE, related_name="answer_snapshots", db_index=False)
+    quiz = models.ForeignKey(Quiz, on_delete=models.PROTECT, related_name="answer_snapshots", db_index=False)
     user = models.ForeignKey(User, on_delete=models.CASCADE)
     answers = models.JSONField(default=dict)
     revision = models.PositiveIntegerField(default=1)
@@ -3801,6 +3973,7 @@ class AdminOperationJob(models.Model):
         QUIZ_SUMMARY_EXPORT = "quiz_summary_export", _("Quiz summary export")
         EVALUATION_EXPORT = "evaluation_export", _("Evaluation export")
         GRADES_REPORT_EXPORT = "grades_report_export", _("Grades report export")
+        GRADES_MATRIX_EXPORT = "grades_matrix_export", _("Grades matrix export")
         COURSE_COPY = "course_copy", _("Course copy")
         ATTENDANCE_RECONCILE = "attendance_reconcile", _("Attendance reconcile")
         STORAGE_RENAME = "storage_rename", _("Storage rename")

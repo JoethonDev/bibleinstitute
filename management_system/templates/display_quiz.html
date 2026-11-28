@@ -76,7 +76,11 @@
                     {% if mode == "ready" %}
                     <div class="alert alert-info mb-4" role="status">
                         <strong>{% translate "This exam is open." %}</strong>
+                        {% if quiz_duration_minutes %}
                         {% blocktranslate with minutes=quiz_duration_minutes close=quiz_closing_date_str %}You have {{ minutes }} minutes after starting. Your attempt ends at this time limit or when the exam closes at {{ close }}, whichever comes first.{% endblocktranslate %}
+                        {% else %}
+                        {% blocktranslate with close=quiz_closing_date_str %}There is no time limit after starting. Your attempt ends when the exam closes at {{ close }}.{% endblocktranslate %}
+                        {% endif %}
                     </div>
                     <form method="post" action="{{ quiz_start_url }}" class="d-grid">
                         {% csrf_token %}

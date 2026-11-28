@@ -10,11 +10,13 @@ control; its field names are the ones `unpack_quiz_form` parses.
 <div class="sn-review-cards">
   {% for question in questions %}
     {% with counter=forloop.counter0 %}
-      <article class="sn-review-card{% if question.is_graded and question.current_grade < question.grade %} is-wrong{% endif %}">
-        {% if review_can_grade %}<input type="hidden" name="questions[{{ counter }}][id]" value="{{ question.id }}">{% endif %}
+      <article class="sn-review-card{% if question.is_graded and question.current_grade < question.grade and not question.removed %} is-wrong{% endif %}">
+        {% if review_can_grade and not question.removed %}<input type="hidden" name="questions[{{ counter }}][id]" value="{{ question.id }}">{% endif %}
         <div class="sn-review-card-head">
           <span>{{ forloop.counter }}</span>
-          {% if review_unsolved %}
+          {% if question.removed %}
+            <span class="sn-pill sn-pill--muted">{% translate "Removed from quiz - not counted" %}</span>
+          {% elif review_unsolved %}
             <span class="sn-pill">{% translate "Not submitted" %}</span>
             <span class="sn-pill sn-pill--gold"><bdi dir="ltr">{{ question.grade }}</bdi></span>
           {% elif is_management_preview and not review_can_grade %}
@@ -47,7 +49,7 @@ control; its field names are the ones `unpack_quiz_form` parses.
             </div>
           {% endif %}
         </div>
-        {% if review_can_grade %}
+        {% if review_can_grade and not question.removed %}
           <div class="sn-review-grade">
             <label for="manual_grade_{{ counter }}">{% translate "Give Question Grade" %}</label>
             <input type="number" id="manual_grade_{{ counter }}" name="questions[{{ counter }}][manual_grade]"

@@ -266,7 +266,6 @@ body.aw-admin .aw-mb-2 { margin-bottom: 8px; }
 body.aw-admin .aw-mb-3 { margin-bottom: 12px; }
 body.aw-admin .aw-me-2 { margin-inline-end: 8px; }
 body.aw-admin .aw-ms-1 { margin-inline-start: 4px; }
-body.aw-admin .aw-ps-3 { padding-inline-start: 12px; }
 body.aw-admin .aw-text-danger { color: var(--aw-red); }
 body.aw-admin .aw-strong { font-weight: 650; }
 body.aw-admin .aw-break { overflow-wrap: anywhere; }
@@ -1179,10 +1178,6 @@ body.aw-admin .aw-cmd-sub { font-size: 10.5px; color: var(--aw-muted); overflow:
 body.aw-admin .aw-cmd-star { border: 0; background: none; padding: 2px 4px; color: var(--aw-muted); cursor: pointer; }
 body.aw-admin .aw-cmd-star.is-pinned { color: var(--aw-gold-2); }
 
-
-
-body.aw-admin .aw-delta .aw-ico { width: 11px; height: 11px; }
-
 body.aw-admin .aw-grid { display: grid; gap: 14px; }
 body.aw-admin .aw-grid--2 { grid-template-columns: minmax(0, 1.6fr) minmax(300px, 1fr); }
 body.aw-admin .aw-grid--2-even { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -1287,10 +1282,6 @@ body.aw-admin .aw-tl-item::before {
 body.aw-admin .aw-tl-item b { display: block; font-size: 11.5px; font-weight: 650; }
 body.aw-admin .aw-tl-item span { display: block; margin-top: 1px; font-size: 10px; color: var(--aw-muted); }
 
-
-
-body.aw-admin .aw-stat-row .aw-label { color: var(--aw-slate); font-weight: 600; }
-body.aw-admin .aw-stat-row .aw-value { text-align: end; font-weight: 750; font-variant-numeric: tabular-nums; }
 body.aw-admin .aw-bar { height: 7px; border-radius: 99px; background: var(--aw-paper-3); overflow: hidden; }
 body.aw-admin .aw-bar > span { display: block; height: 100%; border-radius: inherit; background: var(--aw-teal); }
 
@@ -2361,25 +2352,6 @@ body.aw-admin .aw-step-line { flex: 1; min-width: 18px; height: 1px; background:
 body.aw-admin .aw-tabpanel[hidden] { display: none; }
 body.aw-admin .aw-tabpanel { min-width: 0; }
 
-/* Compact table used inside a peek drawer (attendance day detail). */
-body.aw-admin .aw-drawer-table { width: 100%; border-collapse: collapse; font-size: 11px; }
-body.aw-admin .aw-drawer-table th {
-    position: sticky;
-    top: 0;
-    z-index: 1;
-    padding: 5px 6px;
-    border-bottom: 1px solid var(--aw-line);
-    background: var(--aw-paper-2);
-    color: var(--aw-muted);
-    font-size: 9.5px;
-    font-weight: 800;
-    letter-spacing: .05em;
-    text-transform: uppercase;
-    text-align: start;
-}
-body.aw-admin .aw-drawer-table td { padding: 5px 6px; border-bottom: 1px solid var(--aw-row-line); text-align: start; }
-body.aw-admin .aw-drawer-scroll { max-height: 58vh; overflow: auto; }
-
 /* Secondary line inside a table header (meeting course name under the date). */
 body.aw-admin .aw-th-sub {
     display: block;
@@ -2415,11 +2387,6 @@ body.aw-admin .aw-matrix thead th.aw-th-subhead { top: 26px; }
 
 
 
-
-
-body.aw-admin .aw-cal-add .aw-ico { width: 11px; height: 11px; }
-
-body.aw-admin .aw-cal-event .aw-ico { width: 9px; height: 9px; }
 
 
 body.aw-admin .aw-cal-legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 10px; color: var(--aw-muted); }
@@ -2652,7 +2619,6 @@ body.aw-admin .aw-lightbox-close {
 }
 body.aw-admin .aw-lightbox-close:hover { background: rgba(255, 255, 255, .26); }
 body.aw-admin.aw-lightbox-open { overflow: hidden; }
-body.aw-admin .aw-msg-expand { align-self: flex-start; }
 
 /* Calendar agenda inside the drawer: the month-cell styles are compact by
    design, so the drawer needs a readable variant of the same markup. */
@@ -3028,6 +2994,16 @@ body.aw-admin .aw-folder-card {
 }
 body.aw-admin .aw-folder-card:hover { border-color: var(--aw-gold); background: var(--aw-gold-soft); }
 body.aw-admin .aw-folder-card .aw-ico { color: var(--aw-gold-2); }
+body.aw-admin .aw-folder-card .aw-flex { min-width: 0; }
+body.aw-admin .aw-folder-card .aw-flex .aw-ico,
+body.aw-admin .aw-folder-card .aw-menu-wrap { flex: 0 0 auto; }
+body.aw-admin .aw-folder-card .aw-flex b {
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    line-height: 1.3;
+}
 body.aw-admin .aw-folder-card b { display: block; font-size: 11px; }
 body.aw-admin .aw-folder-card span { display: block; font-size: 9.5px; color: var(--aw-muted); }
 
@@ -3761,16 +3737,6 @@ body.aw-admin .aw-quiz-editor .form-select:focus {
 body.aw-admin .aw-quiz-editor .form-control-sm,
 body.aw-admin .aw-quiz-editor .form-select-sm { min-height: 29px; font-size: 12px; }
 
-/* Lesson media part footer (server-rendered and JS-created cards). */
-body.aw-admin .aw-part-foot {
-    display: flex;
-    justify-content: flex-end;
-    gap: 4px;
-    padding: 5px 8px;
-    border-top: 1px solid var(--aw-line);
-    background: var(--aw-paper-2);
-}
-
 /* Success tone used by the scanner preview status panel. */
 body.aw-admin .aw-alert--success {
     background: var(--aw-green-soft);
@@ -3817,6 +3783,8 @@ body.aw-admin .aw-notif-group-progress progress { display: block; width: 100%; h
 body.aw-admin .aw-notif-group-date { flex: 0 0 auto; font-size: 10.5px; color: var(--aw-muted); }
 body.aw-admin .aw-notif-group-open { flex: 0 0 auto; }
 body.aw-admin .aw-notif-group-open .aw-ico { width: 14px; height: 14px; }
+body.aw-admin .aw-notif-group-withdraw { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+body.aw-admin .aw-notif-group-withdraw .aw-check { font-size: 10.5px; }
 
 /* Drawer body: search box above a list that appends the next page when the
    operator scrolls to its sentinel (admin_shell.js [data-aw-load-more]). */
@@ -3862,3 +3830,19 @@ body.aw-admin .aw-load-more.is-loading { opacity: .55; }
     body.aw-admin .aw-notif-recipient-row > .aw-btn { order: 1; }
 }
 
+
+#page-region:focus {
+  outline: none;
+}
+
+.aw-th-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}

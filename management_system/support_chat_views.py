@@ -124,6 +124,11 @@ def student_support_send(request):
     file arriving without a token is refused instead of silently accepted.
     """
     _require_chat_student(request)
+    if not support_chat.allow_student_send(request.user):
+        return _chat_error(
+            _("You are sending messages too quickly. Try again shortly."),
+            status=429,
+        )
     if request.FILES.get("attachment") is not None:
         return _chat_error(_("Reload the page and attach the file again."))
     upload_token = (request.POST.get("direct_upload_token_attachment") or "").strip()

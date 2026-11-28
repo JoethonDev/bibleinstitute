@@ -7,6 +7,7 @@
   <title>{% translate "Downloaded media" %} | {% translate "Bible Institute" %}</title>
   <link rel="icon" type="image/png" href="{% static 'pwa/icons/icon-192.png' %}">
   <link rel="stylesheet" href="{% static 'pwa/pwa.css' %}?v={{ static_asset_version }}">
+  <link rel="stylesheet" href="{% static 'css/media_privacy.css' %}?v={{ static_asset_version }}">
 </head>
 <body class="pwa-shell" data-account-id="{{ offline_account_id|default:'' }}" data-max-bytes="{{ offline_max_bytes }}" data-validate-url="{% url 'pwa-validate-offline' %}" data-shell-url="{% url 'offline-library' %}">
   <header class="pwa-header">
@@ -81,5 +82,7 @@
     };
   </script>
   <script defer src="{% static 'pwa/offline-library.js' %}?v={{ static_asset_version }}"></script>
+  {% include "partials/media_privacy_shield.html" %}
+  <script defer src="{% static 'js/media_privacy.js' %}?v={{ static_asset_version }}"></script>
 </body>
 </html>

@@ -33,6 +33,7 @@ from .legacy_user_import import execute_legacy_user_import
 from .utils.attendance import execute_attendance_reconcile
 from .academic_copy import execute_course_copy
 from .evaluation_export import execute_evaluation_export
+from .grade_matrix import execute_grades_matrix_export
 from .report_export import execute_report_export
 from .storage_jobs import execute_storage_delete, execute_storage_rename, execute_storage_usage
 from .utils.csv_export import execute_quiz_export
@@ -89,6 +90,9 @@ def execute_admin_operation(job: AdminOperationJob, token: uuid.UUID) -> dict:
     if job.kind == AdminOperationJob.Kind.GRADES_REPORT_EXPORT:
 
         return execute_report_export(job, token)
+    if job.kind == AdminOperationJob.Kind.GRADES_MATRIX_EXPORT:
+
+        return execute_grades_matrix_export(job, token)
     if job.kind == AdminOperationJob.Kind.STORAGE_RENAME:
 
         return execute_storage_rename(job, token)

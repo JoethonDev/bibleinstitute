@@ -131,8 +131,6 @@ PURPOSE_LIMITS: dict[str, dict[str, object]] = {
     },
 }
 
-_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
-
 
 class DirectUploadError(Exception):
     """Expected, translated rejection from the direct-upload boundary."""
@@ -493,6 +491,7 @@ def _finalize_direct_upload(
     token: str,
     validator: Callable[[object], None] | None = None,
     expected_purpose: str | None = None,
+    expected_document_type: str | None = None,
     metadata: dict | None = None,
     final_folder: str | None = None,
     applicant_session: str | None = None,
@@ -500,7 +499,11 @@ def _finalize_direct_upload(
     """Validate the stored object and publish those exact bytes to a final key.
 
     Idempotent: finalizing an already-finalized capability returns the same
-    object reference instead of publishing twice or re-validating.
+    object reference instead of publishing twice. The download and validation
+    run without a row lock; the exact final key is reserved in a committed
+    transaction, the capability row is held across the publish, and the status
+    write follows. A crash after publishing therefore leaves a PENDING row
+    naming the object for the expiry sweep, and a retry reuses the same key.
     """
 
     client = get_r2_client()
@@ -509,109 +512,159 @@ def _finalize_direct_upload(
             "storage_unavailable", _("File storage is unavailable. Try again shortly.")
         )
     now = timezone.now()
-    with transaction.atomic():
-        authorization = (
-            DirectUploadAuthorization.objects.select_for_update()
-            .filter(token=str(token or ""))
-            .first()
+    authorization = (
+        DirectUploadAuthorization.objects.filter(token=str(token or "")).first()
+    )
+    if authorization is None:
+        raise DirectUploadError(
+            "not_found", _("This upload is no longer available. Please upload the file again.")
         )
-        if authorization is None:
-            raise DirectUploadError(
-                "not_found", _("This upload is no longer available. Please upload the file again.")
-            )
-        # The bucket is part of the capability, never taken from the request.
-        bucket = authorization.bucket or _bucket_name()
-        if applicant_session:
-            # A capability minted before the account existed is bound to the
-            # anonymous session that requested it, never to an account.
-            stored_session = str((authorization.metadata or {}).get("applicant_session") or "")
-            if authorization.actor_id is not None or stored_session != applicant_session:
-                raise DirectUploadError(
-                    "forbidden", _("This upload cannot be used here.")
-                )
-        elif authorization.actor_id != getattr(actor, "pk", None):
-            raise DirectUploadError("forbidden", _("This upload belongs to another account."))
-        if expected_purpose and authorization.purpose != expected_purpose:
+    # The bucket is part of the capability, never taken from the request.
+    bucket = authorization.bucket or _bucket_name()
+    if applicant_session:
+        # A capability minted before the account existed is bound to the
+        # anonymous session that requested it, never to an account.
+        stored_session = str((authorization.metadata or {}).get("applicant_session") or "")
+        if authorization.actor_id is not None or stored_session != applicant_session:
             raise DirectUploadError("forbidden", _("This upload cannot be used here."))
-        if authorization.status == DirectUploadAuthorization.Status.FINALIZED:
-            return FinalizedUpload(
-                token=authorization.token,
-                key=authorization.final_key,
-                original_filename=authorization.declared_filename,
-                content_type=authorization.declared_content_type,
-                size=authorization.declared_size,
-                metadata=dict(authorization.metadata or {}),
-            )
-        if authorization.status != DirectUploadAuthorization.Status.PENDING:
-            raise DirectUploadError(
-                "expired", _("This upload expired. Please upload the file again.")
-            )
-        if now > authorization.expires_at + FINALIZE_GRACE:
-            raise DirectUploadError(
-                "expired", _("This upload expired. Please upload the file again.")
-            )
+    elif authorization.actor_id != getattr(actor, "pk", None):
+        raise DirectUploadError("forbidden", _("This upload belongs to another account."))
+    if expected_purpose and authorization.purpose != expected_purpose:
+        raise DirectUploadError("forbidden", _("This upload cannot be used here."))
+    if expected_document_type and (
+        authorization.purpose != DirectUploadAuthorization.Purpose.APPLICATION_DOCUMENT
+        or str((authorization.metadata or {}).get("document_type") or "")
+        != expected_document_type
+    ):
+        # The capability is bound to the document type it was minted for;
+        # block both first use and the FINALIZED short-circuit below.
+        raise DirectUploadError(
+            "document_type_mismatch",
+            _("This upload is for a different document."),
+        )
+    if authorization.status == DirectUploadAuthorization.Status.FINALIZED:
+        return _finalized_upload(authorization)
+    if authorization.status != DirectUploadAuthorization.Status.PENDING:
+        raise DirectUploadError(
+            "expired", _("This upload expired. Please upload the file again.")
+        )
+    if now > authorization.expires_at + FINALIZE_GRACE:
+        raise DirectUploadError(
+            "expired", _("This upload expired. Please upload the file again.")
+        )
+
+    staging_key = authorization.staging_key
+    try:
+        head = client.head_object(Bucket=bucket, Key=staging_key)
+    except Exception as exc:  # noqa: BLE001 - provider boundary
+        raise DirectUploadError(
+            "object_missing", _("The uploaded file was not found. Upload it again.")
+        ) from exc
+    real_size = int(head.get("ContentLength") or 0)
+    real_type = str(head.get("ContentType") or "").split(";")[0].strip().lower()
+    if real_size <= 0 or real_size > authorization.max_bytes:
+        _delete_staging(client, bucket, staging_key)
+        raise DirectUploadError(
+            "file_too_large",
+            _("This file exceeds the allowed size for this field."),
+        )
+    if real_size != authorization.declared_size:
+        # The declared size is part of the capability: a transfer that does
+        # not match it is either truncated or padded, so it is never
+        # published under the user's original authorization.
+        _delete_staging(client, bucket, staging_key)
+        raise DirectUploadError(
+            "size_mismatch",
+            _("The uploaded file did not arrive completely. Please upload it again."),
+        )
+    content_type = authorization.declared_content_type
+    if real_type and real_type != content_type:
         try:
-            head = client.head_object(Bucket=bucket, Key=authorization.staging_key)
-        except Exception as exc:  # noqa: BLE001 - provider boundary
+            limits = _family_limits(authorization.purpose, real_type)
+        except DirectUploadError:
+            limits = None
+        if limits is None or real_type not in limits.content_types:
+            _delete_staging(client, bucket, staging_key)
             raise DirectUploadError(
-                "object_missing", _("The uploaded file was not found. Upload it again.")
-            ) from exc
-        real_size = int(head.get("ContentLength") or 0)
-        real_type = str(head.get("ContentType") or "").split(";")[0].strip().lower()
-        if real_size <= 0 or real_size > authorization.max_bytes:
-            _delete_staging(client, bucket, authorization.staging_key)
-            raise DirectUploadError(
-                "file_too_large",
-                _("This file exceeds the allowed size for this field."),
+                "unsupported_type", _("This file type is not allowed.")
             )
-        if real_size != authorization.declared_size:
-            # The declared size is part of the capability: a transfer that does
-            # not match it is either truncated or padded, so it is never
-            # published under the user's original authorization.
-            _delete_staging(client, bucket, authorization.staging_key)
+        content_type = real_type
+
+    temp_path = None
+    final_key = ""
+    published = False
+    try:
+        temp_path, _stored_type, written = _download_to_temp(
+            client=client,
+            bucket=bucket,
+            key=staging_key,
+            expected_size=authorization.declared_size,
+        )
+        if written != real_size:
             raise DirectUploadError(
                 "size_mismatch",
-                _("The uploaded file did not arrive completely. Please upload it again."),
+                _("The uploaded file changed during validation. Please upload it again."),
             )
-        if real_type and real_type != authorization.declared_content_type:
-            try:
-                limits = _family_limits(authorization.purpose, real_type)
-            except DirectUploadError:
-                limits = None
-            if limits is None or real_type not in limits.content_types:
-                _delete_staging(client, bucket, authorization.staging_key)
-                raise DirectUploadError(
-                    "unsupported_type", _("This file type is not allowed.")
-                )
-            authorization.declared_content_type = real_type
-
-        temp_path = None
-        try:
-            temp_path, _stored_type, written = _download_to_temp(
-                client=client,
-                bucket=bucket,
-                key=authorization.staging_key,
-                expected_size=authorization.declared_size,
-            )
-            if written != real_size:
-                raise DirectUploadError(
-                    "size_mismatch",
-                    _("The uploaded file changed during validation. Please upload it again."),
-                )
-            if validator is not None:
-                with open(temp_path, "rb") as probe:
-                    validator(
-                        _StagedUpload(
-                            probe,
-                            name=authorization.declared_filename,
-                            content_type=authorization.declared_content_type,
-                            size=written,
-                        )
+        if validator is not None:
+            with open(temp_path, "rb") as probe:
+                validator(
+                    _StagedUpload(
+                        probe,
+                        name=authorization.declared_filename,
+                        content_type=content_type,
+                        size=written,
                     )
-            final_key = (
-                f"{(final_folder or _final_folder(authorization.purpose, authorization.target)).rstrip('/')}"
-                f"/{uuid.uuid4().hex}-{authorization.declared_filename}"
+                )
+        # Reserve the exact final key in a committed transaction before the
+        # object exists, so a crash after publishing leaves a PENDING row that
+        # names the object and the expiry sweep can remove it. A retry reuses
+        # the same key instead of leaking another copy.
+        with transaction.atomic():
+            reserved = (
+                DirectUploadAuthorization.objects.select_for_update()
+                .filter(pk=authorization.pk)
+                .first()
             )
+            if reserved is None:
+                raise DirectUploadError(
+                    "expired", _("This upload expired. Please upload the file again.")
+                )
+            if reserved.status == DirectUploadAuthorization.Status.FINALIZED:
+                return _finalized_upload(reserved)
+            if (
+                reserved.status != DirectUploadAuthorization.Status.PENDING
+                or timezone.now() > reserved.expires_at + FINALIZE_GRACE
+            ):
+                raise DirectUploadError(
+                    "expired", _("This upload expired. Please upload the file again.")
+                )
+            final_key = reserved.final_key
+            if not final_key:
+                final_key = (
+                    f"{(final_folder or _final_folder(authorization.purpose, authorization.target)).rstrip('/')}"
+                    f"/{uuid.uuid4().hex}-{authorization.declared_filename}"
+                )
+                reserved.final_key = final_key
+                reserved.save(update_fields=["final_key"])
+        # Hold this capability row across the publish so a concurrent finalize
+        # or the expiry sweep cannot act on it mid-upload; the crash path only
+        # releases the lock and leaves the committed final_key behind.
+        with transaction.atomic():
+            reserved = (
+                DirectUploadAuthorization.objects.select_for_update()
+                .filter(pk=authorization.pk)
+                .first()
+            )
+            if reserved is None:
+                raise DirectUploadError(
+                    "expired", _("This upload expired. Please upload the file again.")
+                )
+            if reserved.status == DirectUploadAuthorization.Status.FINALIZED:
+                return _finalized_upload(reserved)
+            if reserved.status != DirectUploadAuthorization.Status.PENDING:
+                raise DirectUploadError(
+                    "expired", _("This upload expired. Please upload the file again.")
+                )
             lock_storage_namespace(final_key)
             assert_storage_namespace_available(final_key, check_media_outputs=False)
             _publish_final(
@@ -619,22 +672,55 @@ def _finalize_direct_upload(
                 bucket=bucket,
                 temp_path=temp_path,
                 final_key=final_key,
-                content_type=authorization.declared_content_type,
+                content_type=content_type,
             )
-        except Exception:
-            _delete_staging(client, bucket, authorization.staging_key)
-            raise
-        finally:
-            if temp_path and os.path.exists(temp_path):
-                os.unlink(temp_path)
+            published = True
+    except Exception:
+        if published:
+            _delete_key(client, bucket, final_key)
+        _delete_staging(client, bucket, staging_key)
+        raise
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
 
+    with transaction.atomic():
+        locked = (
+            DirectUploadAuthorization.objects.select_for_update()
+            .filter(pk=authorization.pk)
+            .first()
+        )
+        if locked is None:
+            _delete_key(client, bucket, final_key)
+            raise DirectUploadError(
+                "not_found", _("This upload is no longer available. Please upload the file again.")
+            )
+        if locked.status == DirectUploadAuthorization.Status.FINALIZED:
+            # A concurrent finalize published first; the winner is canonical.
+            # The reserved key is shared, so only a different key is removed.
+            if final_key != locked.final_key:
+                _delete_key(client, bucket, final_key)
+            return _finalized_upload(locked)
+        if (
+            locked.status != DirectUploadAuthorization.Status.PENDING
+            or timezone.now() > locked.expires_at + FINALIZE_GRACE
+        ):
+            _delete_key(client, bucket, final_key)
+            raise DirectUploadError(
+                "expired", _("This upload expired. Please upload the file again.")
+            )
+        merged_metadata = dict(locked.metadata or {})
         if metadata:
-            authorization.metadata = {**dict(authorization.metadata or {}), **metadata}
-        authorization.final_key = final_key
-        authorization.status = DirectUploadAuthorization.Status.FINALIZED
-        authorization.finalized_at = now
-        authorization.failure_reason = ""
-        authorization.save(
+            # Authorize-time metadata is authoritative; a later caller may add
+            # keys but may not rewrite the document type or applicant binding.
+            merged_metadata = {**metadata, **merged_metadata}
+        locked.metadata = merged_metadata
+        locked.declared_content_type = content_type
+        locked.final_key = final_key
+        locked.status = DirectUploadAuthorization.Status.FINALIZED
+        locked.finalized_at = timezone.now()
+        locked.failure_reason = ""
+        locked.save(
             update_fields=[
                 "final_key",
                 "status",
@@ -646,14 +732,25 @@ def _finalize_direct_upload(
         )
 
     transaction.on_commit(
-        lambda: _delete_staging_safely(client, bucket, authorization.staging_key)
+        lambda: _delete_staging(client, bucket, staging_key)
     )
     return FinalizedUpload(
+        token=locked.token,
+        key=locked.final_key,
+        original_filename=locked.declared_filename,
+        content_type=locked.declared_content_type,
+        size=locked.declared_size,
+        metadata=dict(locked.metadata or {}),
+    )
+
+
+def _finalized_upload(authorization) -> FinalizedUpload:
+    return FinalizedUpload(
         token=authorization.token,
-        key=final_key,
+        key=authorization.final_key,
         original_filename=authorization.declared_filename,
         content_type=authorization.declared_content_type,
-        size=real_size,
+        size=authorization.declared_size,
         metadata=dict(authorization.metadata or {}),
     )
 
@@ -688,11 +785,16 @@ def _persist_failure(*, token: str, actor, code: str) -> None:
     )
     try:
         with transaction.atomic():
-            DirectUploadAuthorization.objects.filter(
+            updated = DirectUploadAuthorization.objects.filter(
                 token=str(token or ""),
                 actor_id=getattr(actor, "pk", None),
                 status=DirectUploadAuthorization.Status.PENDING,
             ).update(status=target_status, failure_reason=normalized)
+        if not updated:
+            return
+        # Do not delete a reserved final object here: a concurrent finalize may
+        # have published the same key. FAILED rows keep it tracked and the
+        # bounded purge removes it after the retention window.
     except Exception:  # noqa: BLE001 - never mask the original failure
         logger.warning("direct upload failure state could not be recorded")
 
@@ -703,6 +805,7 @@ def finalize_direct_upload(
     token: str,
     validator: Callable[[object], None] | None = None,
     expected_purpose: str | None = None,
+    expected_document_type: str | None = None,
     metadata: dict | None = None,
     final_folder: str | None = None,
     applicant_session: str | None = None,
@@ -715,12 +818,16 @@ def finalize_direct_upload(
             token=token,
             validator=validator,
             expected_purpose=expected_purpose,
+            expected_document_type=expected_document_type,
             metadata=metadata,
             final_folder=final_folder,
             applicant_session=applicant_session,
         )
     except DirectUploadError as exc:
-        _persist_failure(token=token, actor=actor, code=exc.code)
+        if exc.code != "document_type_mismatch":
+            # A wrong field must not burn a capability that is still valid for
+            # its own document type.
+            _persist_failure(token=token, actor=actor, code=exc.code)
         raise
     except Exception as exc:
         _persist_failure(
@@ -774,15 +881,17 @@ def read_finalized_payload(finalized, *, purpose: str, max_bytes: int) -> bytes:
     )
 
 
-def _delete_staging(client, bucket: str, key: str) -> None:
+def _delete_key(client, bucket: str, key: str) -> None:
+    """Best-effort removal of one object from its bucket."""
+
     try:
         delete_from_bucket(client, bucket, key)
     except Exception:  # noqa: BLE001 - cleanup is best effort and observable elsewhere
         pass
 
 
-def _delete_staging_safely(client, bucket: str, key: str) -> None:
-    _delete_staging(client, bucket, key)
+def _delete_staging(client, bucket: str, key: str) -> None:
+    _delete_key(client, bucket, key)
 
 
 def discard_direct_upload(
@@ -812,33 +921,89 @@ def discard_direct_upload(
     authorization.save(update_fields=["status", "failure_reason"])
     bucket = authorization.bucket or getattr(settings, "R2_BUCKET_NAME", "") or ""
     if bucket:
-        _delete_staging(get_r2_client(), bucket, authorization.staging_key)
+        client = get_r2_client()
+        _delete_staging(client, bucket, authorization.staging_key)
+        if authorization.final_key:
+            _delete_key(client, bucket, authorization.final_key)
 
 
 def expire_abandoned_direct_uploads(*, limit: int = MAX_SWEEP_ROWS) -> dict[str, int]:
-    """Expire a bounded batch of abandoned capabilities and their staged bytes."""
+    """Expire a bounded batch of abandoned capabilities and their bytes."""
 
     bounded = max(1, min(int(limit), MAX_SWEEP_ROWS))
     now = timezone.now()
-    stale = list(
+    purge_cutoff = now - timedelta(days=7)
+    purge_rows = list(
         DirectUploadAuthorization.objects.filter(
-            status=DirectUploadAuthorization.Status.PENDING,
-            expires_at__lt=now - FINALIZE_GRACE,
+            status__in=[
+                DirectUploadAuthorization.Status.EXPIRED,
+                DirectUploadAuthorization.Status.FAILED,
+            ],
+            expires_at__lt=purge_cutoff,
         )
         .order_by("expires_at")
-        .values_list("pk", "staging_key")[:bounded]
+        .values_list("pk", "staging_key", "bucket", "final_key")[:bounded]
     )
-    if not stale:
-        return {"expired": 0, "keys_removed": 0}
-    bucket = getattr(settings, "R2_BUCKET_NAME", "") or ""
-    client = get_r2_client() if bucket else None
+    with transaction.atomic():
+        stale = list(
+            DirectUploadAuthorization.objects.select_for_update(skip_locked=True)
+            .filter(
+                status=DirectUploadAuthorization.Status.PENDING,
+                expires_at__lt=now - FINALIZE_GRACE,
+            )
+            .order_by("expires_at")
+            .values_list("pk", "staging_key", "bucket", "final_key")[:bounded]
+        )
+        if stale:
+            # Commit the terminal state before touching storage: a crash after
+            # this point can leak bytes, but it cannot leave a PENDING row whose
+            # bytes were already deleted. Finalize holds the row across its
+            # publish, and this sweep skips locked rows, so a publish cannot
+            # race the terminal write.
+            DirectUploadAuthorization.objects.filter(
+                pk__in=[pk for pk, _key, _bucket, _final in stale],
+            ).update(
+                status=DirectUploadAuthorization.Status.EXPIRED,
+                failure_reason="expired_without_finalize",
+            )
+    default_bucket = getattr(settings, "R2_BUCKET_NAME", "") or ""
+    client = get_r2_client()
     removed = 0
-    for _pk, key in stale:
-        if client is not None and key:
-            _delete_staging(client, bucket, key)
+    for _pk, key, row_bucket, final_key in stale:
+        if client is None:
+            break
+        bucket = row_bucket or default_bucket
+        if not bucket:
+            continue
+        if key and delete_from_bucket(client, bucket, key):
             removed += 1
-    DirectUploadAuthorization.objects.filter(pk__in=[pk for pk, _key in stale]).update(
-        status=DirectUploadAuthorization.Status.EXPIRED,
-        failure_reason="expired_without_finalize",
-    )
-    return {"expired": len(stale), "keys_removed": removed}
+        if final_key and delete_from_bucket(client, bucket, final_key):
+            removed += 1
+
+    # Purge terminal rows only after every referenced object is gone. If a
+    # provider delete fails, the row stays and the next sweep retries, so a
+    # row never disappears while its bytes are stranded without a name.
+    purged = 0
+    purge_ids = []
+    for pk, key, row_bucket, final_key in purge_rows:
+        if client is None:
+            break
+        bucket = row_bucket or default_bucket
+        if not bucket:
+            continue
+        deleted_ok = True
+        if key:
+            if delete_from_bucket(client, bucket, key):
+                removed += 1
+            else:
+                deleted_ok = False
+        if final_key:
+            if delete_from_bucket(client, bucket, final_key):
+                removed += 1
+            else:
+                deleted_ok = False
+        if deleted_ok:
+            purge_ids.append(pk)
+    if purge_ids:
+        purged = DirectUploadAuthorization.objects.filter(pk__in=purge_ids).delete()[0]
+    return {"expired": len(stale), "keys_removed": removed, "purged": purged}

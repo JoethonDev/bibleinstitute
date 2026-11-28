@@ -30,6 +30,7 @@ from .media_processing import (
     MediaProcessingStatus,
     MediaProcessingError,
     automation_part_id,
+    canonical_academic_media_folder,
     claim_attachment_retry,
     is_automation_job,
     is_retryable_failed_job,
@@ -104,7 +105,8 @@ def _failed_auth_is_rate_limited(request) -> bool:
             count = cache.incr(cache_key)
         return count > AUTH_FAILURE_LIMIT
     except Exception:
-        return False
+        logger.warning("automation auth limiter unavailable; failing closed")
+        return True
 
 
 def _automation_authentication_error(request) -> JsonResponse | None:
@@ -112,10 +114,13 @@ def _automation_authentication_error(request) -> JsonResponse | None:
     if not configured or len(configured) < 32:
         return _error("automation_not_configured", 503)
     supplied = request.META.get("HTTP_X_KEY")
+    # compare_digest raises TypeError on non-ASCII str, which would escape as a
+    # 409 and skip the failed-auth limiter. Treat it as an ordinary bad key.
     valid = (
         isinstance(supplied, str)
         and bool(supplied)
         and "," not in supplied
+        and supplied.isascii()
         and hmac.compare_digest(supplied, configured)
     )
     if not valid:
@@ -160,7 +165,7 @@ def automation_endpoint(method: str) -> Callable:
                     "automation_api_failed",
                     extra={
                         "automation_method": request.method,
-                        "automation_path": request.path,
+                        "automation_route": f"{view.__module__}.{view.__name__}",
                         "exception_type": type(exc).__name__,
                     },
                 )
@@ -272,9 +277,10 @@ def _canonical_folder(meeting: AcademicYearLevelMeeting) -> str:
     values = _event_values(meeting)
     year = values["academic_year"].replace("/", "-")
     try:
-        return validate_requested_folder(
+        folder = canonical_academic_media_folder(
             f'{values["level"]}/Academic Year - {year}/{values["course"]}/Lectures'
         )
+        return validate_requested_folder(folder)
     except ValidationError as exc:
         raise AutomationApiError(NEXT_OPERATOR, 409) from exc
 

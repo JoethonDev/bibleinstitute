@@ -1,7 +1,7 @@
 {% load i18n %}
 {# Canonical calendar month grid shared by the admin and student calendars. #}
 {# Consumes: month_grid (list of weeks, each a list of day dicts from the shared view builder), #}
-{# weekday_names (locale-aware Mon..Sun labels from _calendar_weekday_abbreviations), #}
+{# weekday_names (locale-aware labels from calendar_grid.weekday_header_labels), #}
 {# and cell_variant ("admin" renders interactive cells, "student" renders read-only cells). #}
 {# Cell state-class contract: is-out / is-holiday / is-meeting / has-meeting / is-today. #}
 {# has-meeting = a course meeting is scheduled on that day; is-meeting = configured meeting weekday. #}

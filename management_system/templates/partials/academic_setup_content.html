@@ -1,4 +1,5 @@
-{% load i18n %}
+{% load i18n aw_ui %}
+{% aw_capabilities as caps %}
 {% comment %}
 Academic setup workspace: academic years, the selected year's level links with
 their meeting weekdays, and the selected scope's course offerings. Every id,
@@ -216,7 +217,7 @@ HTMX navigation into a scope keeps landing on the panel it asked for.
                                 </td>
                                 <td>
                                     <div class="aw-row-actions">
-                                    {% if not y.is_active %}
+                                    {% if not y.is_active and caps.manage_academic_setup %}
                                     <form method="post" action="{% url 'academic-year-activate' y.id %}" hx-post="{% url 'academic-year-activate' y.id %}" hx-target="#content" hx-swap="outerHTML" hx-select="#content" hx-select-oob="#toast-stack" hx-push-url="true" class="aw-inline-form" data-confirm-message="{% translate 'Activate this academic year?' %}">
                                         {% csrf_token %}
                                         <button type="submit" class="aw-icon-btn" title="{% translate "Activate" %}"><i class="fas fa-check" aria-hidden="true"></i></button>
@@ -226,6 +227,7 @@ HTMX navigation into a scope keeps landing on the panel it asked for.
                                        hx-get="?{% if search %}q={{ search }}&{% endif %}{% if active_filter != "all" %}active={{ active_filter }}&{% endif %}academic_year={{ y.pk }}" hx-target="#content" hx-select="#content" hx-swap="outerHTML" hx-push-url="true" hx-indicator="#setup-loading">
                                         <i class="fas fa-layer-group" aria-hidden="true"></i>
                                     </a>
+                                    {% if caps.manage_academic_setup %}
                                     <button class="aw-icon-btn" data-bs-toggle="modal" data-bs-target="#yearModal{{ y.id }}" title="{% translate "Edit" %}">
                                         <i class="fas fa-edit" aria-hidden="true"></i>
                                     </button>
@@ -233,6 +235,7 @@ HTMX navigation into a scope keeps landing on the panel it asked for.
                                         {% csrf_token %}
                                         <button type="submit" class="aw-icon-btn is-danger" title="{% translate "Delete" %}"><i class="fas fa-trash" aria-hidden="true"></i></button>
                                     </form>
+                                    {% endif %}
                                     </div>
                                 </td>
                             </tr>
@@ -288,13 +291,16 @@ HTMX navigation into a scope keeps landing on the panel it asked for.
                                 <i class="fas fa-book" aria-hidden="true"></i>
                                 <span>{% translate "Offerings" %}</span>
                             </a>
+                            {% if caps.manage_academic_setup %}
                             <form method="post" action="{% url 'academic-year-level-delete' ayl.pk %}" hx-post="{% url 'academic-year-level-delete' ayl.pk %}" hx-target="#content" hx-swap="outerHTML" hx-select="#content" hx-select-oob="#toast-stack" hx-push-url="true" class="aw-inline-form" data-confirm-message="{% translate 'Delete this level from the academic year?' %}">
                                 {% csrf_token %}
                                 <button type="submit" class="aw-icon-btn is-danger" title="{% translate "Delete" %}"><i class="fas fa-trash" aria-hidden="true"></i></button>
                             </form>
+                            {% endif %}
                         </div>
                     </div>
                     {# --- Weekday checkboxes --- #}
+                    {% if caps.manage_academic_setup %}
                     <form method="post" action="{% url 'academic-year-level-weekdays' ayl.pk %}" hx-post="{% url 'academic-year-level-weekdays' ayl.pk %}" hx-target="#content" hx-swap="outerHTML" hx-select="#content" hx-select-oob="#toast-stack" hx-push-url="true">
                         {% csrf_token %}
                         <div class="aw-field">
@@ -312,6 +318,7 @@ HTMX navigation into a scope keeps landing on the panel it asked for.
                             <button type="submit" class="aw-btn aw-btn--outline aw-btn--sm">{% translate "Save Weekdays" %}</button>
                         </div>
                     </form>
+                    {% endif %}
                 </div>
                 {% endfor %}
             </div>
@@ -332,6 +339,7 @@ HTMX navigation into a scope keeps landing on the panel it asked for.
                         <h3>{% translate "Course Offerings" %} - {{ selected_scope.level.display_name }} / {{ selected_scope.academic_year.name }}</h3>
                     </div>
                     <div class="aw-flex">
+                        {% if caps.manage_academic_setup %}
                         <button type="button" class="aw-btn aw-btn--primary aw-btn--sm" data-bs-toggle="modal" data-bs-target="#offeringModal">
                             <i class="fas fa-plus" aria-hidden="true"></i>
                             <span>{% translate "New Offering" %}</span>
@@ -340,6 +348,7 @@ HTMX navigation into a scope keeps landing on the panel it asked for.
                             <i class="fas fa-copy" aria-hidden="true"></i>
                             <span>{% translate "Copy Offerings" %}</span>
                         </button>
+                        {% endif %}
                     </div>
                 </div>
                 <form method="get" action="{% url 'academic-setup' %}" class="aw-table-tools" role="search"
@@ -379,6 +388,7 @@ HTMX navigation into a scope keeps landing on the panel it asked for.
                                 <td>{% include "partials/components/aw_status_pill.html" with status=o.status label=o.get_status_display %}</td>
                                 <td>
                                     <div class="aw-row-actions">
+                                    {% if caps.manage_academic_setup %}
                                     <button type="button" class="aw-icon-btn" data-bs-toggle="modal" data-bs-target="#offeringEditModal" data-offering-action="{% url 'course-offering-edit' o.id %}" data-offering-course="{{ o.course_id }}" data-offering-instructor="{{ o.instructor|default:''|escapejs }}" data-offering-status="{{ o.status }}" data-offering-name="{{ o.course.name|escapejs }}" title="{% translate "Edit" %}">
                                         <i class="fas fa-edit" aria-hidden="true"></i>
                                     </button>
@@ -386,6 +396,7 @@ HTMX navigation into a scope keeps landing on the panel it asked for.
                                         {% csrf_token %}
                                         <button type="submit" class="aw-icon-btn is-danger" title="{% translate "Delete" %}"><i class="fas fa-trash" aria-hidden="true"></i></button>
                                     </form>
+                                    {% endif %}
                                     </div>
                                 </td>
                             </tr>
@@ -410,7 +421,7 @@ HTMX navigation into a scope keeps landing on the panel it asked for.
     </div>
 
     {# --- Create Offering Modal --- #}
-    {% if selected_scope %}
+    {% if selected_scope and caps.manage_academic_setup %}
     <div class="modal fade aw-modal" id="offeringModal" tabindex="-1" aria-labelledby="offeringModalLabel" aria-hidden="true" data-bs-backdrop="static">
         <div class="modal-dialog modal-dialog-centered">
             <div class="modal-content">
@@ -493,6 +504,7 @@ HTMX navigation into a scope keeps landing on the panel it asked for.
     </div>
     {% endif %}
 
+    {% if caps.manage_academic_setup %}
     {# --- Year edit modals --- #}
     {% for y in year_page_obj.object_list %}
     <div class="modal fade aw-modal" id="yearModal{{ y.id }}" tabindex="-1" aria-labelledby="yearModalLabel{{ y.id }}" aria-hidden="true" data-bs-backdrop="static">
@@ -596,6 +608,7 @@ HTMX navigation into a scope keeps landing on the panel it asked for.
             </div>
         </div>
     </div>
+    {% endif %}
 
     <script>
     (function() {

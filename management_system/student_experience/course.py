@@ -6,7 +6,7 @@ from django.utils.translation import gettext as _
 
 from ..course_content import course_navigation, with_offering_content_counts
 from ..models import Question
-from ..utils.helpers import parse_json_value
+from ..utils.helpers import parse_lesson_links
 from ..utils.student_data import (
     student_course_progress_data,
     student_course_quiz_data,
@@ -18,14 +18,9 @@ COURSE_CHILD_PAGE_SIZE = 20
 
 def _lesson_media_summary(raw_links) -> str:
     """Return a concise, deduplicated label of part types inside a lesson."""
-    parts = parse_json_value(raw_links, default=[])
-    if not isinstance(parts, list):
-        return ""
     labels: list[str] = []
     seen: set[str] = set()
-    for part in parts:
-        if not isinstance(part, dict):
-            continue
+    for part in parse_lesson_links(raw_links):
         file_type = part.get("file_type")
         if file_type == "video":
             key, label = "video", _("Video")
@@ -39,7 +34,15 @@ def _lesson_media_summary(raw_links) -> str:
     return " + ".join(labels)
 
 
-def build_course_context(user, offering, *, management_preview: bool = False) -> dict:
+def build_course_context(
+    user,
+    offering,
+    *,
+    management_preview: bool = False,
+    lesson_page: int = 1,
+    quiz_page: int = 1,
+    lesson_detail_ids=None,
+) -> dict:
     """Build the visible course outline and own-account learning state."""
     if not hasattr(offering, "published_lesson_count"):
         offering = with_offering_content_counts(
@@ -51,21 +54,43 @@ def build_course_context(user, offering, *, management_preview: bool = False) ->
             "academic_year_level__level",
         ).get()
     navigation = course_navigation(offering, include_drafts=management_preview)
-    lessons = list(
+    lesson_queryset = (
         navigation["lessons"]
         .only("id", "name", "course_offering_id", "opening_date", "links", "status")
-        .order_by("created_date", "pk")[:COURSE_CHILD_PAGE_SIZE]
+        .order_by("created_date", "pk")
     )
+    lesson_total = lesson_queryset.count()
+    lesson_pages = max(
+        1,
+        (lesson_total + COURSE_CHILD_PAGE_SIZE - 1) // COURSE_CHILD_PAGE_SIZE,
+    )
+    lesson_page = max(1, min(int(lesson_page or 1), lesson_pages))
+    lessons = list(
+        lesson_queryset[
+            (lesson_page - 1) * COURSE_CHILD_PAGE_SIZE:
+            lesson_page * COURSE_CHILD_PAGE_SIZE
+        ]
+    )
+    quiz_total = max(0, int(offering.published_quiz_count or 0))
+    quiz_pages = max(
+        1,
+        (quiz_total + COURSE_CHILD_PAGE_SIZE - 1) // COURSE_CHILD_PAGE_SIZE,
+    )
+    quiz_page = max(1, min(int(quiz_page or 1), quiz_pages))
     quiz_rows = student_course_quiz_data(
         user,
         offering,
         limit=COURSE_CHILD_PAGE_SIZE,
+        offset=(quiz_page - 1) * COURSE_CHILD_PAGE_SIZE,
         include_drafts=management_preview,
     )
     quiz_ids = [row["id"] for row in quiz_rows]
     question_counts = (
         dict(
-            Question.objects.filter(quiz_id__in=quiz_ids)
+            Question.objects.filter(
+                quiz_id__in=quiz_ids,
+                removed_at__isnull=True,
+            )
             .values_list("quiz_id")
             .annotate(total=Count("pk"))
         )
@@ -90,7 +115,8 @@ def build_course_context(user, offering, *, management_preview: bool = False) ->
             user,
             [offering],
             include_unpublished=False,
-            lesson_detail_ids={lesson.pk for lesson in lessons},
+            lesson_detail_ids={lesson.pk for lesson in lessons}
+            | set(lesson_detail_ids or ()),
             include_attendance_metrics=user.study_mode != "online",
             include_quiz_metrics=False,
         )[offering.pk]
@@ -117,7 +143,7 @@ def build_course_context(user, offering, *, management_preview: bool = False) ->
             round(sum(grade_percents) / len(grade_percents))
             if grade_percents else None
         )
-        if progress.get("watchable_parts"):
+        if user.study_mode == "online" and progress.get("watchable_parts"):
             completion_percent = progress.get("watch_percent", 0)
         elif progress.get("attendance_total"):
             completion_percent = round(
@@ -180,6 +206,13 @@ def build_course_context(user, offering, *, management_preview: bool = False) ->
         "next_meeting": None if management_preview else next_student_meeting(user),
         "next_action": next_action,
         "management_preview": management_preview,
-        "has_more_lessons": offering.published_lesson_count > len(lessons),
-        "has_more_quizzes": offering.published_quiz_count > len(quiz_rows),
+        "lesson_page": lesson_page,
+        "lesson_page_count": lesson_pages,
+        "has_more_lessons": lesson_page < lesson_pages,
+        "has_previous_lessons": lesson_page > 1,
+        "quiz_page": quiz_page,
+        "quiz_page_count": quiz_pages,
+        "quiz_total": quiz_total,
+        "has_more_quizzes": quiz_page < quiz_pages,
+        "has_previous_quizzes": quiz_page > 1,
     }

@@ -1,11 +1,11 @@
 import hashlib
-import json
 import re
 from logging import getLogger
 
 from django.core.cache import cache
 
-from ..utils.storage_operations import download_from_bucket
+from .helpers import parse_lesson_links
+from .storage_operations import download_from_bucket
 
 logger = getLogger(__name__)
 
@@ -15,6 +15,7 @@ SEGMENT_NUMBER_RE = re.compile(r"(?:^|[_-])(?P<number>\d+)\.ts(?:[?#].*)?$", re.
 # re-encode), so the segment timeline can be cached. This removes the per-
 # heartbeat R2 GET that would otherwise run for every active student.
 SEGMENTS_CACHE_TTL_SECONDS = 3600
+MAX_HLS_MANIFEST_BYTES = 2 * 1024 * 1024
 
 
 def _segments_cache_key(key: str) -> str:
@@ -31,7 +32,12 @@ def _segments_for_key(cloud_client, bucket_name, key):
         cached = None
     if cached is not None:
         return cached
-    content = download_from_bucket(cloud_client, bucket_name, key)
+    content = download_from_bucket(
+        cloud_client,
+        bucket_name,
+        key,
+        max_bytes=MAX_HLS_MANIFEST_BYTES,
+    )
     if not content:
         # Never cache a miss: a transient storage error would otherwise pin an
         # empty timeline for the whole TTL.
@@ -79,7 +85,7 @@ def get_lesson_segments(
     lesson, cloud_client, bucket_name, media_key=None, requested_part_id=None
 ):
     result = {}
-    links = json.loads(lesson.links)
+    links = parse_lesson_links(lesson.links)
     candidates = {}
     for item in links:
         if item.get("file_type") not in {"video", "audio"}:

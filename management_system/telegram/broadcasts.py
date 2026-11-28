@@ -31,6 +31,7 @@ from ..models import (
     User,
 )
 from ..utils.storage_operations import get_r2_client
+from ..utils.decorators import can_manage_announcements
 from .configuration import stored_token
 from .deletion import delete_bot_message
 from .recipients import eligible_student_queryset
@@ -62,8 +63,8 @@ class BroadcastRecipientDeletionResult:
 
 
 def _require_admin(actor: User) -> None:
-    if not getattr(getattr(actor, "role", None), "role", None) == "admin":
-        raise BroadcastError(_("Only administrators can manage Telegram broadcasts."))
+    if not can_manage_announcements(actor):
+        raise BroadcastError(_("You are not allowed to manage Telegram broadcasts."))
 
 
 def active_broadcast_year():
@@ -240,17 +241,28 @@ def confirm_broadcast(broadcast_id: int, actor: User) -> TelegramBroadcast:
 def _claim_recipient_ids(broadcast_id: int, limit: int) -> list[int]:
     now = timezone.now()
     stale_before = now - timedelta(minutes=15)
-    TelegramBroadcastRecipient.objects.filter(
-        broadcast_id=broadcast_id,
-        status=TelegramBroadcastRecipient.Status.SENDING,
-        updated_at__lt=stale_before,
-    ).update(
-        status=TelegramBroadcastRecipient.Status.QUEUED,
-        scheduled_for=now,
-        last_error=_("A previous delivery worker stopped before completion."),
-        updated_at=now,
-    )
     with transaction.atomic():
+        # The stale reset and the claim are one fenced transaction. A second
+        # claimer cannot observe the reset between two transactions and claim
+        # the same row.
+        stale_ids = list(
+            TelegramBroadcastRecipient.objects.select_for_update(skip_locked=True)
+            .filter(
+                broadcast_id=broadcast_id,
+                status=TelegramBroadcastRecipient.Status.SENDING,
+                updated_at__lt=stale_before,
+            )
+            .values_list("pk", flat=True)[:max(1, min(limit, BROADCAST_BATCH_SIZE))]
+        )
+        if stale_ids:
+            # A worker died between the provider call and the SENT write. The
+            # message may already be delivered, so requeueing would send it
+            # twice; record the outcome as unknown and terminal instead.
+            TelegramBroadcastRecipient.objects.filter(pk__in=stale_ids).update(
+                status=TelegramBroadcastRecipient.Status.UNKNOWN,
+                last_error=_("A previous delivery worker stopped before completion."),
+                updated_at=now,
+            )
         ids = list(
             TelegramBroadcastRecipient.objects.select_for_update(skip_locked=True)
             .filter(
@@ -315,19 +327,35 @@ def _send_attachment(bot, chat_id: int, attachment: TelegramBroadcastAttachment,
             pass
 
 
-def _send_recipient(bot, recipient: TelegramBroadcastRecipient, attachments, client, bucket: str):
+def _send_recipient(bot, recipient: TelegramBroadcastRecipient, attachments, client, bucket: str, config):
+    def touch_recipient() -> None:
+        # A large attachment batch can outlive the 15-minute stale window; keep
+        # the live claim fresh so a second dispatcher cannot mark it UNKNOWN.
+        TelegramBroadcastRecipient.objects.filter(
+            pk=recipient.pk,
+            status=TelegramBroadcastRecipient.Status.SENDING,
+        ).update(updated_at=timezone.now())
+
     try:
-        response = bot.send_message(recipient.telegram_chat_id, recipient.broadcast.message)
-        message_id = getattr(response, "message_id", None)
-        if message_id is None:
-            raise BroadcastDeliveryError
-        TelegramBroadcastDeliveryMessage.objects.create(
-            recipient=recipient,
-            telegram_message_id=message_id,
-            sent_at=timezone.now(),
-        )
-        time.sleep(BROADCAST_SEND_DELAY_SECONDS)
-        for attachment in attachments:
+        # Delivery rows are written in send order (text first, then each
+        # attachment), so a retry after an attachment failure resumes after
+        # whatever already reached the provider instead of resending it.
+        sent_rows = recipient.messages.count()
+        if sent_rows == 0:
+            response = bot.send_message(recipient.telegram_chat_id, recipient.broadcast.message)
+            message_id = getattr(response, "message_id", None)
+            if message_id is None:
+                raise BroadcastDeliveryError
+            TelegramBroadcastDeliveryMessage.objects.create(
+                recipient=recipient,
+                telegram_message_id=message_id,
+                bot_config=config,
+                sent_at=timezone.now(),
+            )
+            time.sleep(BROADCAST_SEND_DELAY_SECONDS)
+            touch_recipient()
+            sent_rows = 1
+        for attachment in attachments[max(0, sent_rows - 1):]:
             response = _send_attachment(bot, recipient.telegram_chat_id, attachment, client, bucket)
             message_id = getattr(response, "message_id", None)
             if message_id is None:
@@ -335,9 +363,11 @@ def _send_recipient(bot, recipient: TelegramBroadcastRecipient, attachments, cli
             TelegramBroadcastDeliveryMessage.objects.create(
                 recipient=recipient,
                 telegram_message_id=message_id,
+                bot_config=config,
                 sent_at=timezone.now(),
             )
             time.sleep(BROADCAST_SEND_DELAY_SECONDS)
+            touch_recipient()
         return None
     except BroadcastDeliveryError:
         raise
@@ -351,13 +381,17 @@ def _refresh_broadcast(broadcast_id: int) -> dict[str, int | bool]:
     for row in rows.values("status").annotate(total=Count("pk")):
         counts[row["status"]] = row["total"]
     pending = counts[TelegramBroadcastRecipient.Status.QUEUED] + counts[TelegramBroadcastRecipient.Status.SENDING]
+    unconfirmed = (
+        counts[TelegramBroadcastRecipient.Status.FAILED]
+        + counts[TelegramBroadcastRecipient.Status.UNKNOWN]
+    )
     now = timezone.now()
     updates = {
         "sent_count": counts[TelegramBroadcastRecipient.Status.SENT],
-        "failed_count": counts[TelegramBroadcastRecipient.Status.FAILED],
+        "failed_count": unconfirmed,
         "skipped_count": counts[TelegramBroadcastRecipient.Status.SKIPPED],
         "status": TelegramBroadcast.Status.SENDING if pending else (
-            TelegramBroadcast.Status.FAILED if counts[TelegramBroadcastRecipient.Status.FAILED] else TelegramBroadcast.Status.COMPLETED
+            TelegramBroadcast.Status.FAILED if unconfirmed else TelegramBroadcast.Status.COMPLETED
         ),
     }
     if not pending:
@@ -388,7 +422,7 @@ def process_due_broadcast(broadcast_id: int, limit: int = BROADCAST_BATCH_SIZE) 
     allowed = set()
     try:
         _validate_target(broadcast)
-        if broadcast.created_by.is_active and broadcast.created_by.role and broadcast.created_by.role.role == "admin":
+        if can_manage_announcements(broadcast.created_by):
             allowed = set(recipient_queryset(broadcast).filter(pk__in=[r.user_id for r in recipients])
                           .values_list("pk", "telegram_account__pk", "telegram_account__telegram_chat_id"))
     except BroadcastError:
@@ -403,7 +437,7 @@ def process_due_broadcast(broadcast_id: int, limit: int = BROADCAST_BATCH_SIZE) 
             _mark_failed(recipient, _("Telegram message delivery failed."))
             continue
         try:
-            _send_recipient(bot, recipient, attachments, client, bucket)
+            _send_recipient(bot, recipient, attachments, client, bucket, config)
             TelegramBroadcastRecipient.objects.filter(
                 pk=recipient.pk, status=TelegramBroadcastRecipient.Status.SENDING
             ).update(
@@ -437,7 +471,10 @@ def broadcast_redelivery_audience(broadcast: TelegramBroadcast, *, failed_only: 
             user_id=OuterRef("user_id"),
         ).order_by("-pk").values("status")[:1]
         originals = originals.annotate(latest_status=Subquery(latest_status)).filter(
-            latest_status=TelegramBroadcastRecipient.Status.FAILED,
+            latest_status__in=[
+                TelegramBroadcastRecipient.Status.FAILED,
+                TelegramBroadcastRecipient.Status.UNKNOWN,
+            ],
         )
     return recipient_queryset(broadcast).filter(pk__in=originals.values("user_id"))
 
@@ -519,6 +556,7 @@ def delete_broadcast_recipient_messages(
             raise BroadcastError(_("Wait for this recipient's broadcast delivery to finish."))
         rows = list(
             TelegramBroadcastDeliveryMessage.objects.filter(recipient_id=recipient.pk)
+            .select_related("bot_config")
             .exclude(deletion_status__in=(
                 TelegramBroadcastDeliveryMessage.DeletionStatus.DELETED,
                 TelegramBroadcastDeliveryMessage.DeletionStatus.EXPIRED,
@@ -528,14 +566,22 @@ def delete_broadcast_recipient_messages(
     if not rows:
         return BroadcastRecipientDeletionResult(deleted=0, expired=0, failed=0)
 
-    config = TelegramBotConfig.objects.filter(is_active=True).first()
-    try:
-        bot = telebot.TeleBot(stored_token(config), parse_mode=None, threaded=False) if config else None
-    except Exception:
-        bot = None
+    fallback = TelegramBotConfig.objects.filter(is_active=True).first()
+    bots: dict[int | None, object] = {}
+    for row in rows:
+        if row.bot_config_id not in bots:
+            bot_config = row.bot_config or fallback
+            try:
+                bots[row.bot_config_id] = (
+                    telebot.TeleBot(stored_token(bot_config), parse_mode=None, threaded=False)
+                    if bot_config else None
+                )
+            except Exception:
+                bots[row.bot_config_id] = None
     counts = {"deleted": 0, "expired": 0, "failed": 0}
     now = timezone.now()
     for row in rows:
+        bot = bots.get(row.bot_config_id)
         if bot is None:
             status, error = "failed", _("The Telegram bot is not active.")
         else:

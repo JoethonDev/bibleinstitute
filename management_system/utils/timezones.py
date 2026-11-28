@@ -50,10 +50,6 @@ def format_application_datetime(value: datetime, output_format: str) -> str:
     return timezone.localtime(ensure_aware(value), application_timezone()).strftime(output_format)
 
 
-def format_user_datetime(value: datetime, user, output_format: str) -> str:
-    return timezone.localtime(ensure_aware(value), user_timezone(user)).strftime(output_format)
-
-
 def format_human_datetime(value: datetime, user=None) -> str:
     target_timezone = user_timezone(user) if user is not None else application_timezone()
     localized = timezone.localtime(ensure_aware(value), target_timezone)

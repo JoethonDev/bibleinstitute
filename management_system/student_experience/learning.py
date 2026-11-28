@@ -8,7 +8,11 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from django.utils.translation import gettext_lazy as _
 
-from ..academic_access import accessible_offerings
+from ..academic_access import (
+    accessible_offerings,
+    offering_access_annotations,
+    offering_access_kind,
+)
 from ..course_content import with_offering_content_counts
 from ..models import (
     AcademicYear,
@@ -213,18 +217,6 @@ def build_learning_context(request) -> dict:
     user = request.user
     if is_management_student_view(user):
         return _management_learning_context(request)
-    normal_active = Enrollment.objects.filter(
-        student=user,
-        status=Enrollment.Status.ACTIVE,
-        enrollment_type=Enrollment.Type.NORMAL,
-        academic_year_level_id=OuterRef("academic_year_level_id"),
-    )
-    normal_readable = Enrollment.objects.filter(
-        student=user,
-        status__in=(Enrollment.Status.ACTIVE, Enrollment.Status.COMPLETED),
-        enrollment_type=Enrollment.Type.NORMAL,
-        academic_year_level_id=OuterRef("academic_year_level_id"),
-    )
     normal_completed = Enrollment.objects.filter(
         student=user,
         status=Enrollment.Status.COMPLETED,
@@ -239,8 +231,7 @@ def build_learning_context(request) -> dict:
         "academic_year_level__academic_year",
         "academic_year_level__level",
     ).annotate(
-        has_normal_readable_access=Exists(normal_readable),
-        has_normal_active_access=Exists(normal_active),
+        **offering_access_annotations(user),
         is_normal_completed=Exists(normal_completed),
     ).order_by(
         "-academic_year_level__academic_year__ordering",
@@ -249,7 +240,7 @@ def build_learning_context(request) -> dict:
     )
     counts = offerings.aggregate(
         all=Count("pk"),
-        current=Count("pk", filter=Q(has_normal_active_access=True)),
+        current=Count("pk", filter=Q(student_has_active_normal_access=True)),
         completed=Count("pk", filter=Q(is_normal_completed=True)),
     )
 
@@ -258,7 +249,7 @@ def build_learning_context(request) -> dict:
         selected_filter = "all"
     filtered = offerings
     if selected_filter == "current":
-        filtered = filtered.filter(has_normal_active_access=True)
+        filtered = filtered.filter(student_has_active_normal_access=True)
     elif selected_filter == "completed":
         filtered = filtered.filter(is_normal_completed=True)
 
@@ -293,13 +284,7 @@ def build_learning_context(request) -> dict:
             progress["ring_offset"] = 100
         else:
             progress["ring_offset"] = 100 - progress["completion_percent"]
-        access_kind = (
-            "current"
-            if offering.has_normal_active_access
-            else "historical"
-            if offering.has_normal_readable_access
-            else "exceptional"
-        )
+        access_kind = offering_access_kind(offering)
         grouped[(scope.academic_year_id, scope.level_id)].append(
             (offering, access_kind)
         )

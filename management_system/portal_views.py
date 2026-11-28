@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import zipfile
 
 from django import forms
 from django.conf import settings
@@ -25,9 +26,15 @@ from .models import StudentMode
 from .student_experience.mode import resolve_student_mode
 from .student_experience.render import render_student_page
 from .storage_coordination import assert_storage_namespace_available, guarded_storage_write, lock_storage_namespace
-from .utils.decorators import capability_required, can_manage_academic_setup
+from .utils.decorators import (
+    capability_required,
+    can_manage_announcements,
+    can_manage_releases,
+    has_active_role,
+)
 from .utils.helpers import generate_breadcrumb, pagination_query_string, render_page
 from .utils.storage_operations import get_r2_client
+from .utils.validators import parse_bool
 
 APK_MAX_BYTES = 500 * 1024 * 1024
 APK_PREFIX = "app-releases"
@@ -100,6 +107,23 @@ def _validate_apk(upload) -> None:
         pass
     if header[:2] != b"PK":
         raise ValueError(_("The file is not a valid Android package."))
+    # A PK signature only proves "zip". An Android package always carries a
+    # manifest and at least one classes*.dex entry.
+    try:
+        with zipfile.ZipFile(upload) as archive:
+            names = set(archive.namelist())
+    except (zipfile.BadZipFile, OSError, ValueError):
+        raise ValueError(_("The file is not a valid Android package.")) from None
+    finally:
+        try:
+            upload.seek(0)
+        except (AttributeError, OSError):
+            pass
+    has_dex = any(
+        name.startswith("classes") and name.endswith(".dex") for name in names
+    )
+    if "AndroidManifest.xml" not in names or not has_dex:
+        raise ValueError(_("The file is not a valid Android package."))
 
 
 def _safe_version(value: str) -> str:
@@ -119,7 +143,10 @@ def download_app(request):
             template="student_next/download_app.html",
             context={"release": release},
         )
-    return render(request, "download_app.html", {"release": release})
+    return render(request, "download_app.html", {
+        "release": release,
+        "show_offline_library": has_active_role(request.user, ("student",)),
+    })
 
 
 @login_required
@@ -163,7 +190,11 @@ def _save_update_policy(request):
     if platform is None:
         messages.error(request, _("Choose a valid platform for the update policy."))
         return redirect("app-release-manage")
-    is_enabled = bool(request.POST.get(f"policy_{platform}_enabled"))
+    try:
+        is_enabled = parse_bool(request.POST.get(f"policy_{platform}_enabled"), text=True)
+    except ValueError:
+        messages.error(request, _("Invalid request format."))
+        return redirect("app-release-manage")
     min_code = _parse_policy_code(request.POST.get(f"policy_{platform}_min_code"))
     latest_code = _parse_policy_code(request.POST.get(f"policy_{platform}_latest_code"))
     min_name = (request.POST.get(f"policy_{platform}_min_name") or "").strip()[:50]
@@ -203,8 +234,16 @@ def _save_update_policy(request):
 def _save_download_policy(request):
     """Save the in-app vs on-device download master switches."""
     policy = MobileDownloadPolicy.load()
-    policy.in_app_download_enabled = bool(request.POST.get("in_app_download_enabled"))
-    policy.device_download_enabled = bool(request.POST.get("device_download_enabled"))
+    try:
+        policy.in_app_download_enabled = parse_bool(
+            request.POST.get("in_app_download_enabled"), text=True
+        )
+        policy.device_download_enabled = parse_bool(
+            request.POST.get("device_download_enabled"), text=True
+        )
+    except ValueError:
+        messages.error(request, _("Invalid request format."))
+        return redirect("app-release-manage")
     policy.updated_by = request.user if getattr(request.user, "is_authenticated", False) else None
     policy.save()
     messages.success(request, _("Download policy saved."))
@@ -214,7 +253,13 @@ def _save_download_policy(request):
 def _save_push_policy(request):
     """Save the Expo mobile push master switch."""
     push_settings = MobilePushSettings.load()
-    push_settings.expo_push_enabled = bool(request.POST.get("expo_push_enabled"))
+    try:
+        push_settings.expo_push_enabled = parse_bool(
+            request.POST.get("expo_push_enabled"), text=True
+        )
+    except ValueError:
+        messages.error(request, _("Invalid request format."))
+        return redirect("app-release-manage")
     push_settings.updated_by = request.user if getattr(request.user, "is_authenticated", False) else None
     push_settings.save()
     messages.success(
@@ -224,7 +269,7 @@ def _save_push_policy(request):
     return redirect("app-release-manage")
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_releases)
 def app_release_manage(request):
     if request.method == "POST":
         if request.POST.get("policy_platform"):
@@ -240,20 +285,26 @@ def app_release_manage(request):
         except (TypeError, ValueError):
             version_code = 0
         upload_token = (request.POST.get("direct_upload_token_apk") or "").strip()
+        request.session["app_release_draft"] = {
+            "version_name": version_name,
+            "version_code": request.POST.get("version_code") or "",
+            "release_notes": release_notes,
+        }
+
+        def release_failed(message):
+            messages.error(request, message)
+            return redirect(f"{reverse('app-release-manage')}?new=1")
+
         if not version_name or version_code <= 0:
-            messages.error(request, _("Version name and a positive version code are required."))
-            return redirect("app-release-manage")
+            return release_failed(_("Version name and a positive version code are required."))
         if MobileAppRelease.objects.filter(version_code=version_code).exists():
-            messages.error(request, _("This version code is already published."))
-            return redirect("app-release-manage")
+            return release_failed(_("This version code is already published."))
         if not upload_token:
-            messages.error(request, _("Choose the .apk file to publish."))
-            return redirect("app-release-manage")
+            return release_failed(_("Choose the .apk file to publish."))
         bucket = getattr(settings, "R2_BUCKET_NAME", "") or ""
         client = get_r2_client()
         if not bucket or client is None:
-            messages.error(request, _("Storage is not configured."))
-            return redirect("app-release-manage")
+            return release_failed(_("Storage is not configured."))
         try:
             finalized = finalize_direct_upload(
                 actor=request.user,
@@ -263,11 +314,9 @@ def app_release_manage(request):
                 final_folder=APK_PREFIX,
             )
         except DirectUploadError as exc:
-            messages.error(request, exc.message)
-            return redirect("app-release-manage")
+            return release_failed(exc.message)
         except ValueError as exc:
-            messages.error(request, str(exc))
-            return redirect("app-release-manage")
+            return release_failed(str(exc))
         key = finalized.key
         try:
             with transaction.atomic():
@@ -285,20 +334,18 @@ def app_release_manage(request):
             # A concurrent publish won the unique version code after the
             # pre-check; remove only this attempt's object and keep the old build.
             _delete_orphan_apk(client, bucket, key)
-            messages.error(request, _("This version code is already published."))
-            return redirect("app-release-manage")
+            return release_failed(_("This version code is already published."))
         except ValidationError as exc:
             _delete_orphan_apk(client, bucket, key)
-            messages.error(request, str(exc))
-            return redirect("app-release-manage")
+            return release_failed(str(exc))
         except Exception:
             logger.exception(
                 "app release save failed",
                 extra={"event": "app_release_save_failed", "apk_key": key},
             )
             _delete_orphan_apk(client, bucket, key)
-            messages.error(request, _("The release could not be saved. Please retry."))
-            return redirect("app-release-manage")
+            return release_failed(_("The release could not be saved. Please retry."))
+        request.session.pop("app_release_draft", None)
         messages.success(request, _("App version %(version)s published.") % {"version": version_name})
         return redirect("app-release-manage")
     releases_page_obj = Paginator(
@@ -316,15 +363,17 @@ def app_release_manage(request):
             return redirect("app-release-manage")
         return render(request, "partials/drawer/app_release_form.html")
 
+    release_draft = request.session.pop("app_release_draft", None)
     return render_page(request, "app_release_manage.html", "partials/app_release_manage_content.html", {
         "releases_page_obj": releases_page_obj,
+        "release_draft": release_draft,
         "update_policies": policies,
         "download_policy": MobileDownloadPolicy.load(),
         "push_settings": MobilePushSettings.load(),
         "expo_token_configured": bool(getattr(settings, "EXPO_PUSH_ACCESS_TOKEN", "").strip()),
         # The inline card is the no-JS path (?new=1); the normal path opens the
         # shared drawer instead.
-        "show_form": request.GET.get("new") == "1",
+        "show_form": request.GET.get("new") == "1" or bool(release_draft),
         "pagination_query": pagination_query_string(request),
         "pagination_aria_label": _("Page navigation"),
         "breadcrumb_items": generate_breadcrumb([
@@ -334,33 +383,39 @@ def app_release_manage(request):
     })
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_releases)
 @require_POST
 def app_release_delete(request, release_id: int):
     try:
         with guarded_storage_write(APK_PREFIX):
             release = get_object_or_404(MobileAppRelease, pk=release_id)
-            others = MobileAppRelease.objects.exclude(pk=release.pk).exists()
             key = release.apk_key
-            release.delete()
-            # Keep the currently served build downloadable: only remove the R2 object
-            # when another release remains published.
-            if others:
+            shared = MobileAppRelease.objects.filter(apk_key=key).exclude(pk=release.pk).exists()
+            if key and not shared:
                 client = get_r2_client()
                 bucket = getattr(settings, "R2_BUCKET_NAME", "") or ""
-                if client is not None and bucket:
-                    try:
-                        client.delete_object(Bucket=bucket, Key=key)
-                    except Exception:
-                        pass
+                if client is None or not bucket:
+                    raise ValidationError(
+                        _("Storage is not configured; the release was kept.")
+                    )
+                client.delete_object(Bucket=bucket, Key=key)
+            # The object is gone before the row: a provider failure keeps the
+            # release row and can be retried; even the last release is removed.
+            release.delete()
     except ValidationError as exc:
         messages.error(request, str(exc))
+        return redirect("app-release-manage")
+    except Exception:  # noqa: BLE001 - provider boundary
+        messages.error(
+            request,
+            _("The build file could not be deleted. The release was kept; try again."),
+        )
         return redirect("app-release-manage")
     messages.success(request, _("App release deleted."))
     return redirect("app-release-manage")
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 def banner_manage(request):
     if request.method == "POST":
         form = BannerForm(request.POST)
@@ -398,7 +453,7 @@ def banner_manage(request):
     })
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_POST
 def banner_toggle(request, banner_id: int):
     banner = get_object_or_404(StudentBanner, pk=banner_id)
@@ -408,7 +463,7 @@ def banner_toggle(request, banner_id: int):
     return redirect("banner-manage")
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_POST
 def banner_delete(request, banner_id: int):
     get_object_or_404(StudentBanner, pk=banner_id).delete()

@@ -207,6 +207,7 @@ bordered calendar.
     </div>
   {% endif %}
 
+  {% if can_manage_holidays %}
   {# Add Holiday Modal #}
   <div class="modal fade aw-modal" id="addHolidayModal" tabindex="-1" aria-labelledby="addHolidayModalLabel" aria-hidden="true" data-bs-backdrop="static">
     <div class="modal-dialog modal-dialog-centered modal-sm">
@@ -240,6 +241,9 @@ bordered calendar.
     </div>
   </div>
 
+  {% endif %}
+
+  {% if can_edit_meetings %}
   {# Add Meeting Modal #}
   <div class="modal fade aw-modal" id="addMeetingModal" tabindex="-1" aria-labelledby="addMeetingModalLabel" aria-hidden="true" data-bs-backdrop="static">
     <div class="modal-dialog modal-dialog-centered modal-sm">
@@ -277,6 +281,8 @@ bordered calendar.
   {# Shared phone day sheet + its canonical script #}
   {% include "partials/calendar_day_modal.html" %}
   <script src="{% static 'js/calendar_day_sheet.js' %}?v={{ static_asset_version }}"></script>
+
+  {% endif %}
 
   <script>
   (function() {

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import math
 import re
 import unicodedata
+from datetime import timedelta
 from urllib.parse import parse_qs
 
 from celery import shared_task
@@ -26,6 +26,7 @@ from .models import (
     TelegramBotConfig,
     TelegramMessage,
     TelegramWebhookUpdate,
+    User,
 )
 from .telegram.configuration import stored_token
 from .telegram.linking import TelegramLinkError, is_eligible_user, link_with_phone, link_with_token
@@ -56,15 +57,12 @@ from .telegram.support import (
     send_support_digest,
 )
 from .utils.quiz_access import quiz_window
+from .utils.helpers import parse_lesson_links
 from .utils.lesson_access import lesson_available_filter
 from .utils.storage_operations import get_r2_client
 
 
 logger = logging.getLogger(__name__)
-
-
-class TelegramDeliveryError(Exception):
-    """Safe retryable failure that never carries a Telegram token or API URL."""
 
 
 def _private_message(payload: dict) -> dict | None:
@@ -257,10 +255,7 @@ def _handle_audio(bot, user, chat_id: int, offering_id: str, lesson_id: str, aud
     except (TypeError, ValueError):
         bot.send_message(chat_id, _("This action is no longer available."))
         return
-    try:
-        links = audio_links(json.loads(lesson.links))
-    except (TypeError, ValueError, json.JSONDecodeError):
-        links = []
+    links = audio_links(parse_lesson_links(lesson.links))
     if selected_index < 0 or selected_index >= len(links):
         bot.send_message(chat_id, _("This action is no longer available."))
         return
@@ -318,6 +313,23 @@ def _handle_callback(bot, callback: dict) -> None:
         _linked_prompt(bot, chat_id)
         return
 
+    if action == "reminderoff":
+        User.objects.filter(pk=user.pk).update(quiz_reminders_enabled=False)
+        _answer_callback(
+            bot,
+            callback_id,
+            _("Exam reminders are off. You can turn them back on from My learning."),
+        )
+        try:
+            bot.edit_message_reply_markup(
+                chat_id,
+                int(message["message_id"]),
+                reply_markup=None,
+            )
+        except Exception:
+            logger.debug("Telegram reminder keyboard update failed.")
+        return
+
     try:
         if action == "home":
             text, keyboard = format_home(user), home_keyboard()
@@ -367,10 +379,7 @@ def _handle_callback(bot, callback: dict) -> None:
             offering, lesson = _active_lesson(user, parts[0], parts[1])
             if offering is None or lesson is None:
                 raise LookupError
-            try:
-                lesson_audio_links = audio_links(json.loads(lesson.links))
-            except (TypeError, ValueError, json.JSONDecodeError):
-                lesson_audio_links = []
+            lesson_audio_links = audio_links(parse_lesson_links(lesson.links))
             text, keyboard = (
                 format_lesson(lesson, bool(lesson_audio_links), user),
                 lesson_detail_keyboard(offering.pk, lesson.pk, lesson_audio_links),
@@ -514,21 +523,23 @@ def _message_reply(bot, message: dict, sender_id: int, chat_id: int, update_id: 
 def process_telegram_update(update_id: int) -> None:
     with transaction.atomic():
         update = TelegramWebhookUpdate.objects.select_for_update().get(pk=update_id)
-        if update.processed_at:
+        if update.processed_at or update.processing_started_at:
             return
+        # Claim before any provider call. A retried task must not replay a
+        # reply that Telegram may already have delivered.
+        update.processing_started_at = timezone.now()
+        update.save(update_fields=["processing_started_at"])
         config = TelegramBotConfig.objects.filter(
             is_active=True,
             bot_id=update.bot_id,
         ).first()
         payload = update.payload
-
-    if config is None:
-        with transaction.atomic():
-            TelegramWebhookUpdate.objects.filter(pk=update_id, processed_at__isnull=True).update(
-                processed_at=timezone.now(),
-                processing_error=_("The Telegram bot is inactive."),
-            )
-        return
+        if config is None:
+            update.processed_at = timezone.now()
+            update.processing_error = _("The Telegram bot is inactive.")
+            update.payload = {}
+            update.save(update_fields=["processed_at", "processing_error", "payload"])
+            return
 
     with translation.override("ar"):
         message = _private_message(payload)
@@ -536,6 +547,7 @@ def process_telegram_update(update_id: int) -> None:
         if message is None and not isinstance(callback, dict):
             TelegramWebhookUpdate.objects.filter(pk=update_id, processed_at__isnull=True).update(
                 processed_at=timezone.now(),
+                payload={},
             )
             return
         if isinstance(callback, dict):
@@ -558,6 +570,7 @@ def process_telegram_update(update_id: int) -> None:
         if sender_ids is None:
             TelegramWebhookUpdate.objects.filter(pk=update_id, processed_at__isnull=True).update(
                 processed_at=timezone.now(),
+                payload={},
             )
             return
         sender_id, chat_id = sender_ids
@@ -570,12 +583,65 @@ def process_telegram_update(update_id: int) -> None:
         except Exception:
             TelegramWebhookUpdate.objects.filter(pk=update_id).update(
                 processing_error=_("Telegram message delivery failed."),
+                processed_at=timezone.now(),
+                payload={},
             )
-            raise TelegramDeliveryError(_("Telegram message delivery failed.")) from None
+            # The failure is recorded terminally; raising would only spend
+            # autoretry attempts that can never replay the claim.
+            return
         TelegramWebhookUpdate.objects.filter(pk=update_id, processed_at__isnull=True).update(
             processed_at=timezone.now(),
             processing_error="",
+            payload={},
         )
+
+
+@shared_task(ignore_result=True)
+def recover_pending_telegram_updates(limit: int = 50) -> None:
+    """Enqueue webhook rows that were committed but never claimed."""
+    bounded = max(1, min(int(limit), 200))
+    now = timezone.now()
+    # A worker killed after claiming (hard kill, OOM) leaves the row neither
+    # retried nor purgeable. Close that claim as a recorded failure once it is
+    # clearly abandoned.
+    stale_ids = list(
+        TelegramWebhookUpdate.objects.filter(
+            processed_at__isnull=True,
+            processing_started_at__lt=now - timedelta(hours=1),
+        ).order_by("received_at", "pk").values_list("pk", flat=True)[:bounded]
+    )
+    if stale_ids:
+        TelegramWebhookUpdate.objects.filter(pk__in=stale_ids).update(
+            processed_at=now,
+            processing_error=_("The worker stopped before the update was processed."),
+            payload={},
+        )
+    update_ids = list(
+        TelegramWebhookUpdate.objects.filter(
+            processed_at__isnull=True,
+            processing_started_at__isnull=True,
+        ).order_by("received_at", "pk").values_list("pk", flat=True)[:bounded]
+    )
+    for update_id in update_ids:
+        try:
+            process_telegram_update.delay(update_id)
+        except Exception:  # noqa: BLE001 - the next beat retries the row
+            logger.warning("telegram update recovery enqueue failed", exc_info=True)
+
+
+@shared_task(ignore_result=True)
+def purge_telegram_webhook_updates(days: int = 30, limit: int = 1000) -> int:
+    """Delete old dedupe rows in bounded batches after their payload is scrubbed."""
+    cutoff = timezone.now() - timedelta(days=max(1, min(int(days), 365)))
+    bounded = max(1, min(int(limit), 5000))
+    ids = list(
+        TelegramWebhookUpdate.objects.filter(processed_at__lt=cutoff)
+        .order_by("processed_at", "pk")
+        .values_list("pk", flat=True)[:bounded]
+    )
+    if not ids:
+        return 0
+    return TelegramWebhookUpdate.objects.filter(pk__in=ids).delete()[0]
 
 
 @shared_task(
@@ -645,41 +711,73 @@ def send_web_support_digest(message_id: int) -> None:
     ignore_result=True,
 )
 def delete_web_support_digest(self, message_id: int) -> int:
-    """Best-effort removal of a support message's Telegram copies."""
+    """Best-effort removal of a support message's Telegram copies.
+
+    Each copy is deleted through the bot that sent it; the active bot is only a
+    fallback for rows saved before the sending bot was recorded.
+    """
     source = (
         TelegramMessage.objects.filter(pk=message_id)
-        .only("id", "origin", "telegram_chat_id", "telegram_message_id")
+        .only("id", "origin", "telegram_chat_id", "telegram_message_id", "bot_config_id")
         .first()
     )
-    targets = []
+    targets: list[tuple[int | None, int, int]] = []
     if (
         source is not None
         and source.origin == TelegramMessage.Origin.TELEGRAM
         and source.telegram_chat_id is not None
         and source.telegram_message_id is not None
     ):
-        targets.append((source.telegram_chat_id, source.telegram_message_id))
+        targets.append(
+            (source.bot_config_id, source.telegram_chat_id, source.telegram_message_id)
+        )
     digests = list(
         TelegramMessage.objects.filter(
             source_message_id=message_id,
             content_type=TelegramMessage.ContentType.DIGEST,
             telegram_chat_id__isnull=False,
             telegram_message_id__isnull=False,
-        ).only("id", "telegram_chat_id", "telegram_message_id")
+        ).only("id", "telegram_chat_id", "telegram_message_id", "bot_config_id")
     )
     targets.extend(
-        (digest.telegram_chat_id, digest.telegram_message_id)
+        (digest.bot_config_id, digest.telegram_chat_id, digest.telegram_message_id)
         for digest in digests
-        if (digest.telegram_chat_id, digest.telegram_message_id) not in targets
+        if (digest.telegram_chat_id, digest.telegram_message_id) not in {
+            (chat_id, telegram_message_id) for _bot_id, chat_id, telegram_message_id in targets
+        }
     )
     if not targets:
         return 0
-    config = TelegramBotConfig.objects.filter(is_active=True).first()
-    if config is None:
-        return 0
-    bot = telebot.TeleBot(stored_token(config), parse_mode=None, threaded=False)
+    active_config = None
+    bots: dict[int, object] = {}
     deleted = 0
-    for chat_id, telegram_message_id in targets:
+    for bot_id, chat_id, telegram_message_id in targets:
+        config = TelegramBotConfig.objects.filter(pk=bot_id).first() if bot_id else None
+        if config is None:
+            if active_config is None:
+                active_config = TelegramBotConfig.objects.filter(is_active=True).first()
+            config = active_config
+        if config is None:
+            continue
+        if config.pk not in bots:
+            try:
+                bots[config.pk] = telebot.TeleBot(
+                    stored_token(config), parse_mode=None, threaded=False
+                )
+            except Exception:
+                # An undecryptable/rotated token must not abort the copies that
+                # other, healthy bots can still delete.
+                logger.warning(
+                    "support telegram bot unavailable",
+                    extra={
+                        "event": "support_telegram_bot_unavailable",
+                        "bot_config_id": config.pk,
+                    },
+                )
+                bots[config.pk] = None
+        bot = bots[config.pk]
+        if bot is None:
+            continue
         try:
             bot.delete_message(chat_id, telegram_message_id)
             deleted += 1
@@ -689,6 +787,7 @@ def delete_web_support_digest(self, message_id: int) -> int:
                 extra={
                     "event": "support_telegram_delete_failed",
                     "message_id": message_id,
+                    "bot_config_id": config.pk,
                 },
             )
     return deleted

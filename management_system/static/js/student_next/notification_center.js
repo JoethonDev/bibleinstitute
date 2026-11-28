@@ -29,6 +29,32 @@
     var card = document.createElement("a");
     card.className = "sn-notification-toast";
     card.href = item.target_url || item.open_url || "#";
+    card.addEventListener("click", function (event) {
+      // The open endpoint marks the item read and then redirects; a plain link
+      // would leave the unread badge counting an item the student opened.
+      if (!item.open_url) return;
+      event.preventDefault();
+      var form = document.createElement("form");
+      form.method = "post";
+      form.action = item.open_url;
+      var csrf = document.querySelector("[name=csrfmiddlewaretoken]");
+      if (csrf) {
+        var token = document.createElement("input");
+        token.type = "hidden";
+        token.name = "csrfmiddlewaretoken";
+        token.value = csrf.value;
+        form.appendChild(token);
+      }
+      if (item.target_url) {
+        var target = document.createElement("input");
+        target.type = "hidden";
+        target.name = "target_url";
+        target.value = item.target_url;
+        form.appendChild(target);
+      }
+      document.body.appendChild(form);
+      form.submit();
+    });
     var title = document.createElement("strong");
     title.textContent = item.title;
     var body = document.createElement("span");

@@ -57,7 +57,7 @@ def check_start_response_keeps_session_token() -> None:
         expires_at=datetime(2026, 11, 18, tzinfo=timezone.utc),
     )
     progress = SimpleNamespace(values=lambda *_args, **_kwargs: SimpleNamespace(first=lambda: None))
-    request = RequestFactory().get("/start/")
+    request = RequestFactory().post("/start/")
     request.user = SimpleNamespace(is_authenticated=True, pk=42)
 
     def fake_reverse(name, *_args, **_kwargs):
@@ -76,7 +76,6 @@ def check_start_response_keeps_session_token() -> None:
         }),
     ):
         response = views.start_viewing_session.__wrapped__(request, 7, 8, 0)
-
     payload = json.loads(response.content)
     if payload.get("token") != "session-signature":
         raise AssertionError("edge token replaced the viewing-session token")

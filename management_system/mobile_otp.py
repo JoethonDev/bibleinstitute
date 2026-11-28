@@ -10,6 +10,8 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.core.cache import cache
+
+from .cache import cache_available
 from django.db import transaction
 from django.utils import timezone
 from django.utils.translation import gettext as _
@@ -60,6 +62,13 @@ def _cache_key(prefix: str, value: str) -> str:
 
 
 def _check_rate_limit(prefix: str, value: str, limit: int) -> None:
+    if not cache_available():
+        # Fail closed: without the shared counter an OTP flood has no limit.
+        raise MobileOtpError(
+            "otp_unavailable",
+            _("OTP delivery is temporarily unavailable."),
+            status=503,
+        )
     key = _cache_key(prefix, value)
     if cache.add(key, 1, timeout=OTP_RATE_WINDOW):
         return
@@ -68,6 +77,12 @@ def _check_rate_limit(prefix: str, value: str, limit: int) -> None:
     except ValueError:
         cache.set(key, 1, timeout=OTP_RATE_WINDOW)
         return
+    if count is None:
+        raise MobileOtpError(
+            "otp_unavailable",
+            _("OTP delivery is temporarily unavailable."),
+            status=503,
+        )
     if count > limit:
         raise MobileOtpError(
             "otp_rate_limited",

@@ -6,19 +6,16 @@ import json
 import re
 from django.conf import settings
 from django.contrib import messages as django_messages
-from django.core.exceptions import PermissionDenied, ValidationError
+from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
 from django.shortcuts import render
 from django.template.loader import render_to_string
 from django.urls import reverse
 from django.utils.translation import gettext as _
 from django.utils.timezone import now
-from logging import getLogger
 from urllib.parse import unquote, urlsplit
-from management_system.utils.decorators import check_role_permission
 from management_system.models import (
     AcademicYear,
-    User,
     MANAGEMENT_ROLES,
     Grade,
     QuizAnswerSnapshot,
@@ -28,8 +25,6 @@ from management_system.academic_access import user_can_write_offering_activity
 from management_system.admin_tables import TABLE_VIEWS, create_selection_token
 from .timezones import ensure_aware
 from .quiz_access import quiz_attempt_status_from
-
-logger = getLogger(__name__)
 
 
 def hx_target_id(request):
@@ -79,6 +74,40 @@ def parse_json_value(value, default=None):
         return json.loads(value)
     except (TypeError, json.JSONDecodeError):
         return value
+
+
+def iter_lesson_links(raw):
+    """Yield ``(raw_index, mapping)`` for a lesson ``links`` payload.
+
+    Media routes index the raw JSON array, so display callers must keep the
+    original position even when an earlier entry is not a mapping.
+    """
+    value = parse_json_value(raw, default=[])
+    if not isinstance(value, list):
+        return
+    for index, item in enumerate(value):
+        if isinstance(item, dict):
+            yield index, item
+
+
+def safe_download_filename(value, fallback: str = "download") -> str:
+    """ASCII-safe filename segment for Content-Disposition headers and artifacts."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(value or "")).strip("._")
+    return (cleaned or fallback)[:120]
+
+
+def parse_lesson_links(raw) -> list[dict]:
+    """Return only the mapping entries of a lesson ``links`` payload.
+
+    Display and read paths use this so an empty or malformed row renders as a
+    lesson without parts; cleanup and reference-rewrite paths must keep their
+    own fail-closed parsing, because silently reading a bad row as "no links"
+    there could delete or rewrite media that is still referenced.
+    """
+    value = parse_json_value(raw, default=[])
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)]
 
 
 def is_quiz_in_user_window(quiz, user) -> bool:
@@ -235,31 +264,21 @@ def paginate_obj(request, obj, page_size=15):
 
 
 def render_dashboard(request, obj, view, context, parameters=None):
-    parameters = list(parameters or ())
     """
     Render dashboard with pagination and filters.
     Handles both full page and HTMX partial rendering.
-    
+
     Args:
         request: Django request object
         obj: Queryset or list of objects to display
         view: View name/identifier
         context: Additional context dictionary
         parameters: URL parameters for the dashboard
-    
+
     Returns:
         Rendered template response
     """
-    # Check permission
-    try:
-        user = User.objects.get(username=request.user)
-    except User.DoesNotExist:
-        raise PermissionDenied
-    
-    if not check_role_permission(user, 'management'):
-        logger.warning(f"User: {user} attempted to access {view} dashboard")
-        raise PermissionDenied
-    
+    parameters = list(parameters or ())
     sort_fields = context.get("sort_fields", {})
     if sort_fields:
         obj, sort_key, sort_order = apply_table_sorting(
@@ -283,7 +302,7 @@ def render_dashboard(request, obj, view, context, parameters=None):
         context["bulk_selection_token"] = create_selection_token(
             view=view,
             scope=table_scope,
-            actor_id=user.pk,
+            actor_id=request.user.pk,
         )
 
     
@@ -297,8 +316,6 @@ def render_dashboard(request, obj, view, context, parameters=None):
     sort_params.pop("order", None)
     context["sort_query"] = sort_params.urlencode()
     
-    logger.info(f"User: {user} accesses page {page_obj.number} in {view} dashboard")
-
     render_context = {
         "page_obj": page_obj,
         "header": _(view.capitalize()),
@@ -336,7 +353,11 @@ def render_dashboard(request, obj, view, context, parameters=None):
 
 def select_content_academic_year(request):
     """Resolve the requested management content year, defaulting to active."""
-    active_year = AcademicYear.objects.get(is_active=True)
+    active_year = (
+        AcademicYear.objects.filter(is_active=True).order_by("ordering", "pk").first()
+    )
+    if active_year is None:
+        raise ValidationError(_("No active academic year is configured."))
     requested_id = request.GET.get("academic_year")
     if not requested_id:
         selected_year = active_year
@@ -393,31 +414,24 @@ def unpack_quiz_form(form_dict):
             else:
                 questions[index] = {key_value: val}
         
-        # Handle top-level quiz fields
+        # Handle top-level quiz fields; a posted total is never trusted.
         else:
+            if key == "total_grade":
+                continue
             quiz_data[key] = val[-1] if isinstance(val, list) and len(val) == 1 else val
-    
+
+    if questions:
+        total_grade = 0
+        for question in questions.values():
+            try:
+                total_grade += int(question.get("grade", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+        quiz_data["total_grade"] = total_grade
+
     return questions, quiz_data
 
 
-def format_file_size(size_bytes):
-    """
-    Format file size in bytes to human-readable format.
-    
-    Args:
-        size_bytes: Size in bytes
-    
-    Returns:
-        Formatted string (e.g., "1.5 MB", "342 KB")
-    """
-    if size_bytes < 1024:
-        return f"{size_bytes} B"
-    elif size_bytes < 1048576:  # 1024 * 1024
-        return f"{size_bytes / 1024:.2f} KB"
-    elif size_bytes < 1073741824:  # 1024 * 1024 * 1024
-        return f"{size_bytes / 1048576:.2f} MB"
-    else:
-        return f"{size_bytes / 1073741824:.2f} GB"
 
 
 def generate_breadcrumb(items):
@@ -437,40 +451,6 @@ def generate_breadcrumb(items):
             'url': url
         })
     return breadcrumb_items
-
-
-def safe_get_user(request):
-    """
-    Safely get the authenticated user object.
-    
-    Args:
-        request: Django request object
-    
-    Returns:
-        User object or None if not found
-    """
-    if not request.user.is_authenticated:
-        return None
-    
-    try:
-        return User.objects.get(username=request.user)
-    except User.DoesNotExist:
-        logger.warning(f"Authenticated user {request.user} not found in database")
-        return None
-
-
-def is_ajax(request):
-    """
-    Check if request is an AJAX request.
-    Compatible with Django 3.1+ (X-Requested-With header).
-    
-    Args:
-        request: Django request object
-    
-    Returns:
-        Boolean indicating if request is AJAX
-    """
-    return request.headers.get('X-Requested-With') == 'XMLHttpRequest'
 
 
 def is_htmx(request):

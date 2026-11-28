@@ -126,7 +126,7 @@ def begin_registration(user: User) -> dict:
             _("This account already has the maximum number of passkeys."),
             409,
         )
-    rp_id, rp_name, _ = _rp_and_origin()
+    rp_id, rp_name, _origin = _rp_and_origin()
     existing = [
         PublicKeyCredentialDescriptor(id=base64url_to_bytes(credential_id))
         for credential_id in WebAuthnCredential.objects.filter(
@@ -175,7 +175,7 @@ def finish_registration(
         raise PasskeyError("invalid_label", _("Enter a name for this passkey."))
     if not isinstance(credential, dict):
         raise PasskeyError("invalid_credential", _("The passkey response is invalid."))
-    rp_id, _, origin = _rp_and_origin()
+    rp_id, _rp_name, origin = _rp_and_origin()
     try:
         verified = verify_registration_response(
             credential=credential,
@@ -218,7 +218,7 @@ def finish_registration(
 def begin_authentication() -> dict:
     if not settings.WEBAUTHN_ENABLED:
         raise PasskeyError("disabled", _("Passkeys are not enabled."), 404)
-    rp_id, _, _ = _rp_and_origin()
+    rp_id, _rp_name, _origin = _rp_and_origin()
     options = generate_authentication_options(
         rp_id=rp_id,
         challenge=secrets.token_bytes(32),
@@ -254,7 +254,7 @@ def finish_authentication(*, challenge_id: str, credential: dict) -> User:
     user = stored.user
     if not user.is_active:
         raise PasskeyError("inactive_account", _("This account is not active."), 403)
-    rp_id, _, origin = _rp_and_origin()
+    rp_id, _rp_name, origin = _rp_and_origin()
     try:
         verified = verify_authentication_response(
             credential=credential,

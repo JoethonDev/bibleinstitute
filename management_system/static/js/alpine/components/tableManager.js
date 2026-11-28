@@ -299,11 +299,17 @@ function tableManager() {
                 return;
             }
 
-            const message = interpolate(
-                gettext('Delete %(count)s selected item(s)? This action cannot be undone.'),
-                { count: this.selectionCount() },
-                true
-            );
+            const message = this.viewKey === 'user'
+                ? interpolate(
+                    gettext('Deactivate %(count)s selected account(s)? All academic records are kept.'),
+                    { count: this.selectionCount() },
+                    true
+                )
+                : interpolate(
+                    gettext('Delete %(count)s selected item(s)? This action cannot be undone.'),
+                    { count: this.selectionCount() },
+                    true
+                );
             if (typeof window.appConfirm === 'function') window.appConfirm(message, () => this.confirmDelete());
             else this.confirmDelete();
         },
@@ -344,8 +350,11 @@ function tableManager() {
 
                 if (response.ok) {
                     if (window.Alpine && Alpine.store('notifications')) {
+                        const deactivated = Number(data.deactivated || 0);
                         Alpine.store('notifications').add(
-                            interpolate(gettext('%(count)s item(s) deleted successfully.'), { count: data.deleted }, true),
+                            deactivated
+                                ? interpolate(gettext('%(count)s account(s) deactivated; history kept.'), { count: deactivated }, true)
+                                : interpolate(gettext('%(count)s item(s) deleted successfully.'), { count: data.deleted || 0 }, true),
                             'success'
                         );
                     }

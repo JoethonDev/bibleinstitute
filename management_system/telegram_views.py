@@ -96,7 +96,12 @@ from .telegram.broadcasts import (
 )
 from .telegram_forms import TelegramBotConfigForm, TelegramBroadcastForm, TelegramSupportReplyForm
 from .support_chat import stream_support_attachment
-from .utils.decorators import can_manage_academic_setup, capability_required
+from .utils.decorators import (
+    is_admin,
+    can_manage_announcements,
+    can_manage_releases,
+    capability_required,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -120,7 +125,7 @@ def _configuration_context(config, form, config_error=""):
     }
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_releases)
 def telegram_config(request):
     config = get_or_create_config()
     form = TelegramBotConfigForm(request.POST or None)
@@ -331,8 +336,17 @@ def telegram_webhook(request):
         )
         update = TelegramWebhookUpdate.objects.get(bot_id=config.bot_id, update_id=update_number)
         created = False
+    if update.processed_at is None and update.processing_started_at is None:
+        # A broker failure after the row commit must not lose the update: the
+        # retry sees the same unprocessed row and enqueues it again.
+        def _enqueue_update():
+            try:
+                process_telegram_update.delay(update.pk)
+            except Exception:  # noqa: BLE001 - the beat recovery is the fallback
+                logger.warning("telegram update enqueue failed", exc_info=True)
+
+        transaction.on_commit(_enqueue_update)
     if created:
-        transaction.on_commit(lambda: process_telegram_update.delay(update.pk))
         logger.info(
             "event=%s created=%s update_id=%s chat_id=%s chat_type=%s sender_id=%s sender_username=%s sender_language_code=%s",
             "webhook_accepted",
@@ -352,7 +366,7 @@ def telegram_webhook(request):
 @require_POST
 @login_required
 def telegram_unlink(request):
-    if getattr(getattr(request.user, "role", None), "role", None) != "admin":
+    if not is_admin(request.user):
         return JsonResponse({"error": _("Only administrators may unlink a Telegram account.")}, status=403)
     unlink_telegram_account(request.user)
     messages.success(request, _("Your Telegram account was unlinked."))
@@ -419,7 +433,9 @@ def _conversation_search_queryset(search: str):
                 ("user__username", "user__first_name", "user__last_name", "user__email"),
                 search,
             )
-            | Q(user__telegram_conversations__messages__text__icontains=search)
+            | Q(
+                user__telegram_conversations__messages__text__normalized_contains=search
+            )
         ).distinct()
     return queryset
 
@@ -445,11 +461,6 @@ def _conversation_list_context(request):
         latest_user_message_text=Subquery(_latest_user_message_queryset().values("text")[:1]),
         latest_user_message_content_type=Subquery(_latest_user_message_queryset().values("content_type")[:1]),
         latest_inbound_at=Subquery(_latest_inbound_message_queryset().values("created_at")[:1]),
-        message_count=Count(
-            "messages",
-            filter=~Q(messages__content_type=TelegramMessage.ContentType.DIGEST),
-            distinct=True,
-        ),
     ).annotate(
         is_unread=unread_conversation_filter(),
     )
@@ -458,7 +469,9 @@ def _conversation_list_context(request):
         conversations = conversations.filter(unread_conversation_filter())
     elif status == "processed":
         conversations = conversations.filter(processed_conversation_filter())
-    conversations = conversations.order_by("-latest_user_message_at", "-pk")
+    conversations = conversations.order_by(
+        F("last_message_at").desc(nulls_last=True), "-pk"
+    )
     page_obj = Paginator(conversations, 25).get_page(request.GET.get("page", 1))
     level_labels = current_level_labels(
         conversation.user_id for conversation in page_obj
@@ -486,7 +499,7 @@ def _conversation_list_context(request):
     }
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_GET
 def telegram_conversations(request):
     fragment = request.GET.get("fragment")
@@ -670,6 +683,7 @@ def _conversation_detail_context(
         # the same bounded list context feeds it and the open row is marked.
         "active_conversation_id": conversation.pk,
         "conversation": conversation,
+        "show_contact_pii": is_admin(request.user),
         "conversation_level": current_level_labels([conversation.user_id]).get(
             conversation.user_id,
             _("Level not assigned"),
@@ -699,7 +713,7 @@ def _conversation_detail_context(
     }
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_GET
 def telegram_conversation_detail(request, conversation_id):
     fragment = request.GET.get("fragment")
@@ -756,7 +770,7 @@ def _finalized_telegram_attachment(
     )
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_POST
 def telegram_conversation_reply(request, conversation_id):
     conversation = get_object_or_404(_conversation_queryset(), pk=conversation_id)
@@ -864,7 +878,7 @@ def telegram_conversation_reply(request, conversation_id):
     return redirect("telegram-conversation-detail", conversation_id=conversation.pk)
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_POST
 def telegram_start_conversation(request, user_id):
     try:
@@ -877,7 +891,7 @@ def telegram_start_conversation(request, user_id):
     return redirect("telegram-conversation-detail", conversation_id=conversation.pk)
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_POST
 def telegram_conversation_mark_read(request, conversation_id):
     """Record one conversation as read; the panel then hides its unread action."""
@@ -901,7 +915,7 @@ def telegram_conversation_mark_read(request, conversation_id):
     return redirect("telegram-conversation-detail", conversation_id=conversation_id)
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_POST
 def telegram_conversation_claim_view(request, conversation_id):
     panel_request = request.GET.get("fragment") == "panel"
@@ -925,7 +939,7 @@ def telegram_conversation_claim_view(request, conversation_id):
     )
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_POST
 def telegram_conversation_release_view(request, conversation_id):
     panel_request = request.GET.get("fragment") == "panel"
@@ -949,7 +963,7 @@ def telegram_conversation_release_view(request, conversation_id):
     )
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_POST
 def telegram_conversation_message_delete(request, conversation_id, message_id):
     panel_request = request.GET.get("fragment") == "panel"
@@ -1014,7 +1028,7 @@ def telegram_conversation_message_delete(request, conversation_id, message_id):
     return redirect("telegram-conversation-detail", conversation_id=conversation_id)
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_POST
 def telegram_conversations_mark_all_read(request):
     """Record every unseen inbound conversation as read for the current operator."""
@@ -1033,7 +1047,7 @@ def telegram_conversations_mark_all_read(request):
     return redirect("telegram-conversations")
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_POST
 def telegram_admin_unlink(request, user_id):
     """Unlink the Telegram account of one user from the admin user page."""
@@ -1047,7 +1061,7 @@ def telegram_admin_unlink(request, user_id):
     return redirect("user-profile", user_id=user.pk)
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 def telegram_attachment(request, attachment_id):
     """Stream one support attachment with byte-range support for media playback."""
     attachment = get_object_or_404(TelegramAttachment, pk=attachment_id)
@@ -1070,7 +1084,7 @@ def _broadcast_target_label(broadcast):
     return str(_("All levels"))
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_GET
 def telegram_broadcasts(request):
     broadcasts = TelegramBroadcast.objects.select_related(
@@ -1116,7 +1130,7 @@ def telegram_broadcasts(request):
     return render_page(request, "telegram_broadcasts.html", "partials/telegram_broadcasts_content.html", context)
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 def telegram_broadcast_create(request):
     active_year, links, choices = _broadcast_year_context()
     form = TelegramBroadcastForm(
@@ -1179,7 +1193,7 @@ def telegram_broadcast_create(request):
     return redirect("telegram-broadcast-confirm-page", broadcast_id=broadcast.pk)
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_GET
 def telegram_broadcast_confirm_page(request, broadcast_id):
     broadcast = get_object_or_404(
@@ -1220,7 +1234,7 @@ def telegram_broadcast_confirm_page(request, broadcast_id):
     )
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_POST
 def telegram_broadcast_confirm(request, broadcast_id):
     try:
@@ -1232,7 +1246,7 @@ def telegram_broadcast_confirm(request, broadcast_id):
     return redirect("telegram-broadcast-detail", broadcast_id=broadcast.pk)
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_POST
 def telegram_broadcast_cancel(request, broadcast_id):
     try:
@@ -1244,7 +1258,7 @@ def telegram_broadcast_cancel(request, broadcast_id):
     return redirect("telegram-broadcasts")
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_GET
 def telegram_broadcast_detail(request, broadcast_id):
     broadcast = get_object_or_404(
@@ -1299,7 +1313,7 @@ def telegram_broadcast_detail(request, broadcast_id):
     )
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_POST
 def telegram_broadcast_recipient_delete(request, broadcast_id, recipient_id):
     try:
@@ -1342,7 +1356,7 @@ def _telegram_account_level_id(value: str) -> int | None:
     return level_id
 
 
-def telegram_accounts_queryset(search: str = "", level_id: int | None = None):
+def telegram_accounts_queryset(search: str = "", level_id: int | None = None, *, include_contact: bool = True):
     """Eligible LMS accounts with their Telegram link state and current level.
 
     The current level is the level of the student's active normal enrollment in
@@ -1381,7 +1395,8 @@ def telegram_accounts_queryset(search: str = "", level_id: int | None = None):
             ("username", "first_name", "last_name", "email"),
             search,
         )
-        query |= Q(phone__icontains=search) | Q(telegram_account__phone__icontains=search)
+        if include_contact:
+            query |= Q(phone__icontains=search) | Q(telegram_account__phone__icontains=search)
         digits = "".join(character for character in search if character.isdigit())
         if digits and len(digits) <= 18:
             query |= Q(telegram_account__telegram_user_id=int(digits))
@@ -1393,8 +1408,12 @@ def _telegram_account_status_queryset(
     status: str,
     search: str = "",
     level_id: int | None = None,
+    *,
+    include_contact: bool = True,
 ):
-    users = telegram_accounts_queryset(search, level_id)
+    users = telegram_accounts_queryset(
+        search, level_id, include_contact=include_contact
+    )
     if status == "linked":
         return users.filter(telegram_account__is_active=True)
     if status == "unlinked":
@@ -1453,7 +1472,7 @@ def _telegram_account_rows(page_obj):
     return rows
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_GET
 def telegram_accounts(request):
     """Report of eligible accounts and their Telegram link/phone match state."""
@@ -1463,9 +1482,14 @@ def telegram_accounts(request):
         status = "all"
     level_id = _telegram_account_level_id(request.GET.get("level", TELEGRAM_ACCOUNT_LEVEL_ALL).strip())
     level = str(level_id) if level_id is not None else TELEGRAM_ACCOUNT_LEVEL_ALL
-    scoped = telegram_accounts_queryset(search, level_id)
+    show_contact_pii = is_admin(request.user)
+    scoped = telegram_accounts_queryset(
+        search, level_id, include_contact=show_contact_pii
+    )
     page_obj = Paginator(
-        _telegram_account_status_queryset(status, search, level_id),
+        _telegram_account_status_queryset(
+            status, search, level_id, include_contact=show_contact_pii
+        ),
         TELEGRAM_ACCOUNTS_PAGE_SIZE,
     ).get_page(request.GET.get("page", 1))
     # One aggregate for every stat card instead of four separate counts.
@@ -1488,6 +1512,7 @@ def telegram_accounts(request):
         {
             "title": _("Telegram Accounts"),
             "rows": _telegram_account_rows(page_obj),
+            "show_contact_pii": show_contact_pii,
             "page_obj": page_obj,
             "pagination_query": pagination_query_string(request),
             "search": search,
@@ -1506,7 +1531,7 @@ def telegram_accounts(request):
     )
 
 
-@capability_required(can_manage_academic_setup)
+@capability_required(can_manage_announcements)
 @require_POST
 def telegram_account_unlink(request, user_id):
     """Unlink one Telegram account from the accounts report and stay on it."""

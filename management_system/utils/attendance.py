@@ -21,8 +21,6 @@ from ..models import (
     AttendanceRecord,
     CourseOffering,
     Enrollment,
-    Lesson,
-    PublicationStatus,
     User,
 )
 
@@ -480,57 +478,6 @@ def get_expected_dates(academic_year_level, through_date=None):
             expected.append(current)
         current += timedelta(days=1)
     return expected
-
-
-def get_course_attendance_summary(student, course_offering, through_date=None, starts_on=None):
-    """Return graded attendance against the offering's current published lesson count.
-
-    ``valid`` counts full days, ``invalid`` partial days, and ``attendance_rate``
-    uses the graded points (full + 0.5 x partial) over the published lessons.
-    """
-    if student.study_mode == "online":
-        return {
-            "expected": 0, "valid": 0, "invalid": 0, "absent": 0,
-            "fully_scanned": 0,
-            "score": DAY_GRADE_NONE, "attendance_rate": None, "absence_rate": None,
-        }
-
-    year = course_offering.academic_year_level.academic_year
-    starts_on = starts_on or year.starts_on
-    effective_end = min(through_date or year.ends_on, year.ends_on)
-    policy = AttendancePolicy.load()
-    records = AttendanceRecord.objects.filter(
-        student=student,
-        course_offering=course_offering,
-        attendance_date__gte=starts_on,
-        attendance_date__lte=effective_end,
-    ).values("student_id", "course_offering_id", "attendance_date", "action", "source", "scanned_at")
-
-    full = partial = fully_scanned = 0
-    score = DAY_GRADE_NONE
-    for pair in pair_attendance_records(records).values():
-        fully_scanned += int(fully_scanned_attendance_day(pair))
-        day = grade_attendance_day(pair.get("entrance"), pair.get("exit"), policy)
-        score += day.grade
-        if day.grade == DAY_GRADE_FULL:
-            full += 1
-        elif day.grade == DAY_GRADE_PARTIAL:
-            partial += 1
-    expected_count = Lesson.objects.filter(
-        course_offering=course_offering,
-        status=PublicationStatus.PUBLISHED,
-    ).count()
-    absent_count = max(expected_count - full - partial, 0)
-    return {
-        "expected": expected_count,
-        "valid": full,
-        "invalid": partial,
-        "absent": absent_count,
-        "fully_scanned": fully_scanned,
-        "score": score,
-        "attendance_rate": float(score / expected_count) if expected_count else 0,
-        "absence_rate": absent_count / expected_count if expected_count else 0,
-    }
 
 
 def is_expected_date(academic_year_level, check_date):

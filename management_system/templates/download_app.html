@@ -14,7 +14,7 @@
     <p>{% translate "Install this website on your phone or computer for a full-screen app experience, saved audio and PDFs, and browser notifications. No separate download is needed." %}</p>
     <div class="pwa-install-actions">
       <button type="button" class="pwa-install-button" data-pwa-install>{% translate "Install app" %}</button>
-      <a class="pwa-install-button" href="{% url 'offline-library' %}">{% translate "Downloaded media" %}</a>
+      {% if show_offline_library %}<a class="pwa-install-button" href="{% url 'offline-library' %}">{% translate "Downloaded media" %}</a>{% endif %}
       <a class="pwa-save-button" href="{% url 'student-notifications' %}">{% translate "Notification settings" %}</a>
     </div>
     <p class="pwa-installed-status" data-pwa-installed hidden>{% translate "Installed on this device" %}</p>

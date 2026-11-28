@@ -22,11 +22,15 @@ from django.views.generic import RedirectView
 from django.templatetags.static import static
 from management_system.telegram_views import telegram_webhook
 from management_system import error_views, pwa_views
+from management_system.views import healthz
 
 urlpatterns = [
     path("favicon.ico", RedirectView.as_view(url=static("login-logo.png"), permanent=False)),
     path("manifest.webmanifest", pwa_views.pwa_manifest, name="pwa-manifest"),
     path("service-worker.js", pwa_views.pwa_service_worker, name="pwa-service-worker"),
+    # Unprefixed on purpose: the deploy health gate must not depend on a
+    # language redirect or a public page that answers without a query.
+    path("healthz/", healthz, name="healthz"),
     path('admin/', admin.site.urls),
     path("i18n/", include("django.conf.urls.i18n")),
     path(
@@ -53,4 +57,5 @@ urlpatterns += i18n_patterns(
 
 handler400 = error_views.bad_request
 handler403 = error_views.permission_denied
+handler404 = error_views.not_found
 handler500 = error_views.server_error

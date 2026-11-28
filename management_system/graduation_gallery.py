@@ -15,6 +15,7 @@ from django.utils.translation import gettext as _
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from .models import AcademicYearLevel, GraduationGalleryItem, PromotionHistory
+from .utils.decorators import has_active_role
 from .utils.storage_operations import get_r2_client
 
 
@@ -51,8 +52,8 @@ MAX_ZIP_EXPANDED_BYTES = 2 * 1024 * 1024 * 1024
 
 
 def is_management_user(user) -> bool:
-    """Return True for admin/staff gallery managers and viewers."""
-    return bool(getattr(getattr(user, "role", None), "role", None) in {"admin", "staff"})
+    """Return True for active admin/staff gallery managers and viewers."""
+    return has_active_role(user, {"admin", "staff"})
 
 
 def can_upload_gallery(user) -> bool:
@@ -63,20 +64,6 @@ def can_upload_gallery(user) -> bool:
 def can_delete_gallery(user) -> bool:
     """Admin and staff may delete gallery items (content management)."""
     return is_management_user(user)
-
-
-def graduation_scope_for_year(academic_year) -> object | None:
-    """Return the AcademicYearLevel that opens the gallery for a year, if any."""
-    graduation_level_id = getattr(academic_year, "graduation_level_id", None)
-    if not graduation_level_id:
-        return None
-    return (
-        AcademicYearLevel.objects.filter(
-            academic_year_id=academic_year.pk, level_id=graduation_level_id
-        )
-        .select_related("academic_year", "level")
-        .first()
-    )
 
 
 def is_scope_graduate(user, scope) -> bool:
@@ -144,8 +131,14 @@ def human_slug(filename: str, fallback: str) -> str:
     return slug or fallback
 
 
-def build_original_key(academic_year_name: str, level_ordering: int, filename: str) -> str:
-    """Build one human-readable original key under the gallery prefix."""
+def build_original_key(
+    academic_year_name: str, level_ordering: int, filename: str, suffix: str = ""
+) -> str:
+    """Build one human-readable original key under the gallery prefix.
+
+    A supplied suffix makes the key deterministic so a retried job overwrites
+    the same object and its item row is deduplicated instead of duplicated.
+    """
     year = _slug_year_name(academic_year_name)
     ext = os.path.splitext(filename or "")[1].lower() or ".mp4"
     if ext == ".mov":
@@ -153,16 +146,18 @@ def build_original_key(academic_year_name: str, level_ordering: int, filename: s
     if ext not in GALLERY_VIDEO_EXTENSIONS:
         ext = ".mp4"
     name = human_slug(filename, "video")
-    unique_suffix = uuid.uuid4().hex[:6]
+    unique_suffix = suffix or uuid.uuid4().hex[:6]
     return f"{GALLERY_PUBLIC_PREFIX}/{year}/{int(level_ordering)}/original/{name}-{unique_suffix}{ext}"
 
 
-def build_image_keys(academic_year_name: str, level_ordering: int, filename: str) -> tuple[str, str]:
+def build_image_keys(
+    academic_year_name: str, level_ordering: int, filename: str, suffix: str = ""
+) -> tuple[str, str]:
     """Build the human-readable (display_webp_key, original_key) pair for one image."""
     year = _slug_year_name(academic_year_name)
     level = int(level_ordering)
     name = human_slug(filename, "photo")
-    unique_suffix = uuid.uuid4().hex[:6]
+    unique_suffix = suffix or uuid.uuid4().hex[:6]
     display_key = f"{GALLERY_PUBLIC_PREFIX}/{year}/{level}/display/{name}-{unique_suffix}.webp"
     ext = os.path.splitext(filename or "")[1].lower() or ".jpg"
     if ext not in GALLERY_IMAGE_EXTENSIONS:
@@ -179,10 +174,10 @@ def build_staging_key(job_uuid: str, filename: str) -> str:
 
 def _gallery_url_expires_seconds() -> int:
     try:
-        value = int(getattr(settings, "GALLERY_URL_EXPIRES_SECONDS", 21600) or 21600)
+        value = int(getattr(settings, "GALLERY_URL_EXPIRES_SECONDS", 3600) or 3600)
     except (TypeError, ValueError):
-        value = 21600
-    return max(600, min(value, 7 * 24 * 3600))
+        value = 3600
+    return max(300, min(value, 24 * 3600))
 
 
 def _gallery_cache_timeout(expires_in: int) -> int:
@@ -213,6 +208,8 @@ def presigned_gallery_url(key: str, expires_in: int | None = None) -> str | None
         max_age = int(getattr(settings, "GALLERY_R2_PUBLIC_CACHE_MAX_AGE", 31536000) or 31536000)
     except (TypeError, ValueError):
         max_age = 31536000
+    # Never let a shared cache serve the bytes past the signature lifetime.
+    max_age = max(0, min(max_age, expires))
     try:
         url = client.generate_presigned_url(
             "get_object",
@@ -301,12 +298,19 @@ def validate_single_upload(filename: str, content_type: str, size: int) -> None:
     raise ValueError(_("Only JPG, PNG, WebP images, MP4 videos, or a zip of those is allowed."))
 
 
-def optimize_gallery_image(raw: bytes) -> tuple[bytes, int, int]:
-    """Return (webp_bytes, width, height) bounded to the display maximum."""
+def optimize_gallery_image(raw: bytes) -> tuple[bytes, int, int, str]:
+    """Return (webp_bytes, width, height, original_mime) bounded to the display maximum.
+
+    The MIME type comes from the decoded format, never from the filename, so a
+    mislabelled upload is published with the type its bytes actually are.
+    """
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(BytesIO(raw)) as source:
+                original_mime = Image.MIME.get(source.format or "", "")
+                if original_mime not in {"image/jpeg", "image/png", "image/webp"}:
+                    raise ValueError(_("Image content could not be read."))
                 transposed = ImageOps.exif_transpose(source)
                 image = transposed if transposed is not None else source
                 if image.mode in {"RGBA", "LA", "P"}:
@@ -322,6 +326,6 @@ def optimize_gallery_image(raw: bytes) -> tuple[bytes, int, int]:
                 width, height = image.size
                 out = BytesIO()
                 image.save(out, format="WEBP", quality=GALLERY_DISPLAY_QUALITY, method=6)
-                return out.getvalue(), int(width), int(height)
+                return out.getvalue(), int(width), int(height), original_mime
     except (Image.DecompressionBombError, Image.DecompressionBombWarning, UnidentifiedImageError, OSError, ValueError) as exc:
         raise ValueError(_("Image content could not be read.")) from exc
