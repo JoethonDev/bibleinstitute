@@ -45,3 +45,4 @@ opencode.json
 prototype/
 load_tests/k6/users.json
 load_tests/reports/
+load_tests/.env

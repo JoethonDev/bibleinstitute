@@ -49,6 +49,7 @@ from management_system.models import (
     LectureProgress,
     Lesson,
     Level,
+    MediaGateToken,
     PublicationStatus,
     Question,
     Quiz,
@@ -258,6 +259,14 @@ class Command(BaseCommand):
         now = timezone.now()
         roles = self._roles()
         admin, staff, hashed = self._users(roles, options)
+        MediaGateToken.objects.update_or_create(
+            singleton="default",
+            defaults={
+                "current_token": "A" * 16,
+                "previous_token": "B" * 16,
+                "current_started_at": now,
+            },
+        )
         levels = self._levels()
         years = self._years(levels)
         year_levels = self._year_levels(years, levels)
@@ -546,10 +555,23 @@ class Command(BaseCommand):
                 [MARKER_TOKEN],
             )
 
+        samples = {}
+        for level_number in (1, 2, 3):
+            offering = offerings_by_level[level_number][0]
+            quiz = quizzes_by_offering[offering.pk][0]
+            lesson = lessons_by_offering[offering.pk][0]
+            samples[str(level_number)] = {
+                "offering_id": offering.pk,
+                "quiz_id": quiz.pk,
+                "lesson_id": lesson.pk,
+                "file_index": 0,
+            }
+
         payload = {
             "password": options["password"],
             "admin": {"username": admin.username},
             "staff": {"username": staff.username},
+            "samples": samples,
             "students": [
                 {
                     "username": username,
