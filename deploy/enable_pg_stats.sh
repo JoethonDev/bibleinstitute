@@ -177,6 +177,8 @@ write_env_key() {
         END { if (!done) print key "=" value }
     ' "$file" > "$tmp"
     chmod 600 "$tmp"
+    # Preserve the owner when run with sudo; the app reads these files as deploy.
+    chown --reference="$file" "$tmp" 2>/dev/null || true
     mv "$tmp" "$file"
 }
 
