@@ -43,17 +43,6 @@
     if (wasOpen && restoreFocus) button.focus();
   }
 
-  function reinitAlpine(target) {
-    if (!target || !(target instanceof Element)) return;
-    if (!window.Alpine || typeof window.Alpine.initTree !== "function") return;
-    try {
-      window.Alpine.initTree(target);
-    } catch (error) {
-      // Alpine owns its own scope; a detached or already-initialized subtree
-      // must never break the rest of the page.
-    }
-  }
-
   function activateProfileTab(tabButton) {
     var profileRoot = tabButton.closest(".sn-profile-card") || tabButton.closest("[data-profile-tabs], .sn-tabs");
     if (!profileRoot) return;
@@ -156,8 +145,9 @@
     var ctx = event.detail && event.detail.ctx;
     var target = (ctx && ctx.target) || event.target;
     if (!target || !(target instanceof Element)) return;
+    // Alpine initializes inserted nodes through its own mutation observer;
+    // calling Alpine.initTree() here would double-bind the swapped tree.
     restoreDismissedAlerts(target);
-    reinitAlpine(target);
   });
 
   restoreDismissedAlerts(document);

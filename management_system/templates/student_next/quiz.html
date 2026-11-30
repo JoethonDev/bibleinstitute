@@ -13,7 +13,7 @@
 </nav>
 
 {% if mode == "exam" %}
-  <form action="" method="post" id="quiz-form"
+  <form action="" method="post" id="quiz-form" class="is-view-all"
         data-deadline="{{ attempt_deadline|default_if_none:'' }}"
         data-server-now="{{ server_now_ms|default:0 }}"
         data-snapshot-url="{{ snapshot_url }}"
@@ -36,11 +36,16 @@
       <div class="sn-exam-meta">
         <span class="sn-timer" id="timer" aria-live="off"><svg class="sn-ico" aria-hidden="true"><use href="#i-clock"></use></svg><span>--:--</span></span>
         <span class="sn-save-state" id="snapshot-status" role="status" aria-live="polite">{% translate "Autosave is on" %}</span>
-        <span class="sn-exam-progress">{% translate "Question" %} <b id="current-question">1</b> {% translate "of" %} {{ questions|length }}</span>
+        <span class="sn-exam-progress" data-progress-all>{% translate "Answered" %} <b id="answered-count">0</b> {% translate "of" %} {{ questions|length }}</span>
+        <span class="sn-exam-progress" data-progress-one hidden>{% translate "Question" %} <b id="current-question">1</b> {% translate "of" %} {{ questions|length }}</span>
       </div>
     </header>
     <div class="sn-exam-layout">
       <div class="sn-exam-main">
+        <div class="sn-exam-view" role="group" aria-label="{% translate 'Question view' %}">
+          <button type="button" class="is-active" data-quiz-view="all" aria-pressed="true">{% translate "All questions" %}</button>
+          <button type="button" data-quiz-view="one" aria-pressed="false">{% translate "One at a time" %}</button>
+        </div>
         <div class="sn-question-wrap">
           {% include "student_next/partials/quiz_questions.html" with mode=mode questions=questions %}
         </div>
@@ -57,13 +62,13 @@
         </div>
       </div>
       <aside class="sn-exam-side">
-        <section class="sn-card sn-exam-card">
+        <section class="sn-card sn-exam-card sn-exam-card--qnav">
           <div class="sn-section-head"><div class="sn-section-head-main"><h2><svg class="sn-ico" aria-hidden="true"><use href="#i-grid"></use></svg>{% translate "Questions" %}</h2><p>{% translate "Jump to any question." %}</p></div></div>
           <div class="sn-card-body">
             <div class="sn-qnav" aria-label="{% translate 'Question navigation' %}">
               {% for question in questions %}<button type="button" data-qnav="{{ forloop.counter }}" class="{% if forloop.first %}is-current{% endif %}" aria-label="{% blocktrans with number=forloop.counter %}Question {{ number }}{% endblocktrans %}">{{ forloop.counter }}</button>{% endfor %}
             </div>
-            <div class="sn-qlegend"><span><i class="is-answered"></i>{% translate "Answered" %}</span><span><i class="is-current"></i>{% translate "Current" %}</span><span><i></i>{% translate "Unanswered" %}</span></div>
+            <div class="sn-qlegend"><span><i class="is-answered"></i>{% translate "Answered" %}</span><span data-qlegend-current><i class="is-current"></i>{% translate "Current" %}</span><span><i></i>{% translate "Unanswered" %}</span></div>
           </div>
         </section>
         <section class="sn-card sn-exam-card">

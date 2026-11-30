@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from django.apps import apps
 
+from .mobile_auth import revoke_user_mobile_access
+
 #: Models that prove an account owns academic or operational history, with the
 #: field that points at the account. Keep this list next to the delete rules so
 #: a future model with a user foreign key is added in one place.
@@ -56,7 +58,5 @@ def deactivate_account(user) -> bool:
     user.is_active = False
     user.save(update_fields=["is_active"])
     # The same rule the edit form applies when an account becomes inactive.
-    from .mobile_auth import revoke_user_mobile_access
-
     revoke_user_mobile_access(user)
     return True

@@ -22,8 +22,8 @@ x-app-environment: &app-environment
   CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/0}
   CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://redis:6379/0}
   NOTIFICATION_REDELIVERY_INTERVAL_SECONDS: ${NOTIFICATION_REDELIVERY_INTERVAL_SECONDS:-45}
-  WEB_CONCURRENCY: ${WEB_CONCURRENCY:-3}
-  WEB_THREADS: ${WEB_THREADS:-4}
+  WEB_CONCURRENCY: ${WEB_CONCURRENCY:-6}
+  WEB_THREADS: ${WEB_THREADS:-2}
   GUNICORN_TIMEOUT: ${GUNICORN_TIMEOUT:-60}
   GUNICORN_GRACEFUL_TIMEOUT: ${GUNICORN_GRACEFUL_TIMEOUT:-30}
   GUNICORN_KEEPALIVE: ${GUNICORN_KEEPALIVE:-5}
@@ -89,9 +89,9 @@ services:
       - --worker-class
       - gthread
       - --workers
-      - ${WEB_CONCURRENCY:-3}
+      - ${WEB_CONCURRENCY:-6}
       - --threads
-      - ${WEB_THREADS:-4}
+      - ${WEB_THREADS:-2}
       - --timeout
       - ${GUNICORN_TIMEOUT:-60}
       - --graceful-timeout
@@ -135,9 +135,9 @@ services:
       - --worker-class
       - gthread
       - --workers
-      - ${WEB_CONCURRENCY:-3}
+      - ${WEB_CONCURRENCY:-6}
       - --threads
-      - ${WEB_THREADS:-4}
+      - ${WEB_THREADS:-2}
       - --timeout
       - ${GUNICORN_TIMEOUT:-60}
       - --graceful-timeout
@@ -233,8 +233,8 @@ services:
       CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/0}
       CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://redis:6379/0}
       NOTIFICATION_REDELIVERY_INTERVAL_SECONDS: ${NOTIFICATION_REDELIVERY_INTERVAL_SECONDS:-45}
-      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-3}
-      WEB_THREADS: ${WEB_THREADS:-4}
+      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-6}
+      WEB_THREADS: ${WEB_THREADS:-2}
       GUNICORN_TIMEOUT: ${GUNICORN_TIMEOUT:-60}
       GUNICORN_GRACEFUL_TIMEOUT: ${GUNICORN_GRACEFUL_TIMEOUT:-30}
       GUNICORN_KEEPALIVE: ${GUNICORN_KEEPALIVE:-5}

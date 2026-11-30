@@ -7,6 +7,7 @@ import secrets
 from django.core.exceptions import ValidationError
 from django.db.models import Q
 from .models import User, Role, Course, AcademicYear, AcademicYearLevel, AttendancePolicy, CourseOffering, Enrollment, Level, QuizType, PromotionRule, HistoricalAcademicSummary, QUIZ_TYPE_CODES, SignupSettings, PublicationStatus, StudentExperienceOverride, StudentExperienceSettings, QuizSettings, assign_academic_date
+from .login_lockout import is_account_locked
 from .utils.validators import normalize_username, validate_identity_by_type, validate_unique_phone
 from .utils.application_uploads import validate_application_file
 from django.utils.translation import gettext_lazy as _ # Import gettext_lazy
@@ -182,8 +183,6 @@ class UserLoginForm(AuthenticationForm):
 
     def confirm_login_allowed(self, user):
         super().confirm_login_allowed(user)
-        from .login_lockout import is_account_locked
-
         if is_account_locked(user):
             raise ValidationError(
                 _("This account is locked after repeated failed logins. Ask an administrator to unlock it."),

@@ -7,12 +7,20 @@
     const questionWrap = form.querySelector(".sn-question-wrap");
     const questions = Array.from(form.querySelectorAll("[data-question-card]"));
     const navButtons = Array.from(form.querySelectorAll("[data-qnav]"));
+    const navByNumber = new Map(navButtons.map((button) => [Number(button.dataset.qnav), button]));
+    const viewButtons = Array.from(form.querySelectorAll("[data-quiz-view]"));
+    const progressOne = form.querySelector("[data-progress-one]");
+    const progressAll = form.querySelector("[data-progress-all]");
     const progressNode = document.getElementById("current-question");
+    const answeredNode = document.getElementById("answered-count");
     const warningNode = document.getElementById("question-warning");
     const dialog = document.getElementById("unansweredQuestionsFallback");
     const confirmSubmitButton = dialog ? dialog.querySelector("[data-quiz-confirm]") : null;
     const requireAll = form.dataset.requireAll === "1";
+    const VIEW_STORAGE_KEY = "sn-exam-view";
     let current = 1;
+    let viewMode = "all";
+    let answeredCount = 0;
     let confirmedSubmit = false;
     let transitionToken = 0;
 
@@ -45,14 +53,20 @@
 
     function updateQuestionUi(questionCard) {
         const answered = questionIsAnswered(questionCard);
+        const wasAnswered = questionCard.hasAttribute("data-answered");
         const number = Number(questionCard.dataset.question);
-        const nav = navButtons.find((button) => Number(button.dataset.qnav) === number);
+        const nav = navByNumber.get(number);
         if (nav) nav.classList.toggle("is-answered", answered);
         questionCard.toggleAttribute("data-answered", answered);
         questionCard.querySelectorAll(".sn-option").forEach((label) => {
             label.classList.toggle("is-selected", Boolean(label.querySelector('input[type="radio"]')?.checked));
         });
         if (answered && number === current && warningNode) warningNode.hidden = true;
+        if (answered !== wasAnswered) answeredCount += answered ? 1 : -1;
+    }
+
+    function updateAnsweredCount() {
+        if (answeredNode) answeredNode.textContent = String(answeredCount);
     }
 
     function getStickyOffset() {
@@ -68,8 +82,7 @@
         return topBar ? Math.max(0, topBar.getBoundingClientRect().bottom) + 14 : 16;
     }
 
-    function scrollQuestionIntoView() {
-        const target = questionWrap || questions[current - 1];
+    function scrollElementIntoView(target) {
         if (!target || typeof window.scrollTo !== "function") return;
         const targetRect = target.getBoundingClientRect();
         const targetTop = Math.max(0, window.scrollY + targetRect.top - getStickyOffset());
@@ -80,6 +93,16 @@
             top: targetTop,
             behavior: reducedMotion ? "auto" : "smooth",
         });
+    }
+
+    function focusQuestionCard(questionCard) {
+        if (!questionCard || typeof questionCard.focus !== "function") return;
+        if (!questionCard.hasAttribute("tabindex")) questionCard.setAttribute("tabindex", "-1");
+        try {
+            questionCard.focus({ preventScroll: true });
+        } catch (_) {
+            // Older engines without preventScroll should not interrupt smooth scrolling.
+        }
     }
 
     function animateIncomingQuestion(questionCard) {
@@ -130,15 +153,50 @@
             animateIncomingQuestion(incoming);
         }
         if (options.scroll) {
-            scrollQuestionIntoView();
-            if (changed && incoming && typeof incoming.focus === "function") {
-                try {
-                    incoming.focus({ preventScroll: true });
-                } catch (_) {
-                    // Older engines without preventScroll should not interrupt smooth scrolling.
-                }
-            }
+            scrollElementIntoView(questionWrap || incoming);
+            if (changed && incoming) focusQuestionCard(incoming);
         }
+    }
+
+    function storedViewMode() {
+        try {
+            return window.localStorage.getItem(VIEW_STORAGE_KEY) === "one" ? "one" : "all";
+        } catch (error) {
+            return "all";
+        }
+    }
+
+    function storeViewMode(mode) {
+        try {
+            window.localStorage.setItem(VIEW_STORAGE_KEY, mode);
+        } catch (error) {
+            // Storage can be unavailable; the toggle still works for this page.
+        }
+    }
+
+    function applyViewMode(nextMode, options = {}) {
+        viewMode = nextMode === "one" ? "one" : "all";
+        const showAll = viewMode === "all";
+        form.classList.toggle("is-view-all", showAll);
+        viewButtons.forEach((button) => {
+            const active = button.dataset.quizView === viewMode;
+            button.classList.toggle("is-active", active);
+            button.setAttribute("aria-pressed", String(active));
+        });
+        if (progressOne) progressOne.hidden = showAll;
+        if (progressAll) progressAll.hidden = !showAll;
+        if (showAll) {
+            if (warningNode) warningNode.hidden = true;
+            questions.forEach((questionCard) => {
+                questionCard.hidden = false;
+                questionCard.classList.remove("is-entering");
+            });
+            navButtons.forEach((button) => button.classList.remove("is-current"));
+            if (options.scrollToCurrent) scrollElementIntoView(questions[current - 1]);
+        } else {
+            showQuestion(current, false, { scroll: options.scroll });
+        }
+        storeViewMode(viewMode);
     }
 
     function moveOrderItem(button, direction) {
@@ -174,9 +232,12 @@
     }
 
     questions.forEach(updateQuestionUi);
-    showQuestion(1, false);
+    updateAnsweredCount();
+    applyViewMode(storedViewMode());
     form.addEventListener("studentquiz:answerchanged", (event) => {
-        if (event.detail?.questionCard) updateQuestionUi(event.detail.questionCard);
+        if (!event.detail?.questionCard) return;
+        updateQuestionUi(event.detail.questionCard);
+        updateAnsweredCount();
     });
     form.querySelectorAll('[data-action="move-order-up"], [data-action="move-order-down"]')
         .forEach((button) => button.addEventListener("click", (event) => {
@@ -196,7 +257,22 @@
         button.addEventListener("click", () => showQuestion(current + 1, true, { animate: true, scroll: true }));
     });
     navButtons.forEach((button) => {
-        button.addEventListener("click", () => showQuestion(Number(button.dataset.qnav), true, { animate: true, scroll: true }));
+        button.addEventListener("click", () => {
+            const number = Number(button.dataset.qnav);
+            if (viewMode === "all") {
+                current = Math.max(1, Math.min(questions.length, number));
+                scrollElementIntoView(questions[current - 1]);
+                focusQuestionCard(questions[current - 1]);
+                return;
+            }
+            showQuestion(number, true, { animate: true, scroll: true });
+        });
+    });
+    viewButtons.forEach((button) => {
+        button.addEventListener("click", () => {
+            if (button.dataset.quizView === viewMode) return;
+            applyViewMode(button.dataset.quizView, { scroll: true, scrollToCurrent: true });
+        });
     });
     form.querySelector("[data-quiz-submit]")?.addEventListener("click", (event) => {
         event.preventDefault();

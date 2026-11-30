@@ -22,6 +22,9 @@ from django.templatetags.static import static
 from django.utils import timezone, translation
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.utils.translation import gettext as _
+
+from .login_rate_limit import login_rate_limited
+from .login_lockout import clear_login_failures, is_account_locked, register_login_failure
 from django.views.decorators.csrf import csrf_protect, ensure_csrf_cookie
 from .utils.helpers import safe_download_filename
 from django.views.decorators.http import require_GET, require_POST
@@ -54,6 +57,7 @@ from .passkey_auth import (
     revoke_credential,
 )
 from .utils.client_identity import client_ip
+from .utils.network import public_https_endpoint
 from .utils.lesson_access import lesson_is_available
 
 logger = logging.getLogger(__name__)
@@ -386,8 +390,6 @@ def _subscription_payload(value) -> tuple[str, str, str]:
         raise ValueError("Subscription endpoint is invalid.")
     # Resolve the hostname too: a literal-IP check misses DNS names that point
     # at loopback or the private network (e.g. 127.0.0.1.nip.io).
-    from .utils.network import public_https_endpoint
-
     if not public_https_endpoint(endpoint):
         raise ValueError("Subscription endpoint is invalid.")
     p256dh = keys.get("p256dh")
@@ -619,17 +621,29 @@ def passkey_revoke(request):
 class PwaLoginView(LoginView):
     """Password login that also records a fresh-auth window for passkey changes."""
 
-    def form_valid(self, form):
-        from .login_lockout import clear_login_failures
+    def post(self, request, *args, **kwargs):
+        if not request.user.is_authenticated and login_rate_limited(
+            client_ip(request), request.POST.get("username", "")
+        ):
+            logger.warning(
+                "login rate limited",
+                extra={"event": "login_rate_limited", "ip": client_ip(request)},
+            )
+            return self.render_to_response(
+                self.get_context_data(
+                    form=self.get_form_class()(request), rate_limited=True
+                ),
+                status=429,
+            )
+        return super().post(request, *args, **kwargs)
 
+    def form_valid(self, form):
         clear_login_failures(form.get_user())
         response = super().form_valid(form)
         mark_fresh_auth(self.request)
         return response
 
     def form_invalid(self, form):
-        from .login_lockout import is_account_locked, register_login_failure
-
         username = ""
         if hasattr(form, "cleaned_data"):
             username = str(form.cleaned_data.get("username") or "")

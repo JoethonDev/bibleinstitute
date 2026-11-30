@@ -3,7 +3,7 @@ import json
 from datetime import timedelta
 
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Exists, OuterRef, QuerySet
 from django.utils import timezone
 from django.utils.translation import gettext as _
@@ -13,6 +13,37 @@ from .utils.helpers import is_quiz_in_user_window
 
 from .utils.quiz_access import quiz_window, quiz_window_is_open
 from .utils.timezones import ensure_aware
+from . import content_cache
+
+
+def _quiz_question_ids(quiz_id: int) -> list[int]:
+    """Shared question-id set; invalidated by every question write."""
+
+    def load():
+        return list(
+            Question.objects.filter(
+                quiz_id=quiz_id, removed_at__isnull=True
+            ).values_list("pk", flat=True)[:501]
+        )
+
+    return content_cache.get_or_set("quiz-questions", quiz_id, 0, load, timeout=300)
+
+
+def _lock_quiz_for_read(quiz_id: int) -> bool:
+    """Take a shared transaction lock on the quiz schedule row.
+
+    PostgreSQL ``FOR SHARE`` lets many students start/save/submit while an
+    operator schedule update (``FOR UPDATE``) still waits for them. Django's
+    ``select_for_update`` has no shared mode in this version, so the explicit
+    statement is the canonical lock. SQLite has no row locks; the existence
+    check preserves the same code path without pretending to lock.
+    """
+    if connection.vendor != "postgresql":
+        return Quiz.objects.filter(pk=quiz_id).exists()
+    table = Quiz._meta.db_table
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT id FROM %s WHERE id = %%s FOR SHARE" % table, [quiz_id])
+        return cursor.fetchone() is not None
 
 
 def start_quiz_attempt(quiz_id: int, user) -> QuizAnswerSnapshot:
@@ -21,7 +52,8 @@ def start_quiz_attempt(quiz_id: int, user) -> QuizAnswerSnapshot:
         raise PermissionDenied(_("Management users cannot start a student exam attempt."))
     expired_snapshot = False
     with transaction.atomic():
-        quiz = Quiz.objects.select_for_update(of=("self",)).select_related(
+        _lock_quiz_for_read(quiz_id)
+        quiz = Quiz.objects.select_related(
             "course_offering",
         ).filter(pk=quiz_id).first()
         current = timezone.now()
@@ -67,10 +99,16 @@ def start_quiz_attempt(quiz_id: int, user) -> QuizAnswerSnapshot:
     return snapshot
 
 
-def normalize_answers(quiz: Quiz, answers: dict) -> dict[str, str]:
+def normalize_answers(
+    quiz: Quiz, answers: dict, valid_ids: set[int] | None = None
+) -> dict[str, str]:
     if not isinstance(answers, dict) or len(answers) > 500:
         raise ValidationError(_("Invalid quiz answers."))
-    valid = set(Question.objects.filter(quiz=quiz, removed_at__isnull=True).values_list("pk", flat=True)[:501])
+    valid = (
+        set(valid_ids)
+        if valid_ids is not None
+        else set(_quiz_question_ids(quiz.pk))
+    )
     if len(valid) > 500:
         raise ValidationError(_("Invalid quiz answers."))
     result = {}
@@ -129,7 +167,10 @@ def submit_answers(
     *,
     require_complete: bool = False,
 ) -> Grade:
-    quiz = Quiz.objects.select_for_update().get(pk=quiz_id)
+    _lock_quiz_for_read(quiz_id)
+    quiz = Quiz.objects.select_related(
+        "course_offering__academic_year_level__academic_year"
+    ).get(pk=quiz_id)
     grade = Grade.objects.filter(quiz=quiz, user=user).first()
     if grade:
         QuizAnswerSnapshot.objects.filter(quiz=quiz, user=user).delete()
@@ -152,10 +193,14 @@ def submit_answers(
     opening, closing = quiz_window(quiz, user)
     if not quiz_window_is_open(opening, closing, current_time):
         raise PermissionDenied(_("Invalid Request, submission is closed!"))
-    answers = normalize_answers(quiz, answers)
+    questions = list(
+        Question.objects.filter(quiz=quiz, removed_at__isnull=True).order_by("pk")[:501]
+    )
+    answers = normalize_answers(
+        quiz, answers, valid_ids={question.pk for question in questions}
+    )
     if not _has_answered_question(answers):
         raise ValidationError(_("Answer at least one question before submitting this quiz."))
-    questions = list(Question.objects.filter(quiz=quiz, removed_at__isnull=True).order_by("pk")[:501])
     if require_complete and any(
         not _answer_is_present(answers.get(str(question.pk), ""))
         for question in questions
@@ -173,7 +218,8 @@ def submit_answers(
 
 @transaction.atomic
 def save_snapshot(quiz_id: int, user, answers: dict, revision: int) -> QuizAnswerSnapshot | None:
-    quiz = Quiz.objects.select_for_update(of=("self",)).select_related("course_offering").get(pk=quiz_id)
+    _lock_quiz_for_read(quiz_id)
+    quiz = Quiz.objects.select_related("course_offering").get(pk=quiz_id)
     if Grade.objects.filter(quiz=quiz, user=user).exists():
         QuizAnswerSnapshot.objects.filter(quiz=quiz, user=user).delete()
         return None

@@ -23,6 +23,7 @@ from ..models import (
     Enrollment,
     User,
 )
+from .. import content_cache
 
 from ..admin_operations import (
     AdminOperationError,
@@ -388,7 +389,7 @@ def get_student_attendance_context(student, check_date):
         academic_year_level__academic_year__is_active=True,
         academic_year_level__academic_year__starts_on__lte=check_date,
         academic_year_level__academic_year__ends_on__gte=check_date,
-    ).select_related("academic_year_level").order_by(
+    ).select_related("academic_year_level__academic_year").order_by(
         "-academic_year_level__academic_year__ordering", "-enrolled_at"
     ).first()
     if not enrollment:
@@ -486,6 +487,16 @@ def is_expected_date(academic_year_level, check_date):
         return False
     if check_date.weekday() not in academic_year_level.meeting_weekdays:
         return False
-    if AcademicHoliday.objects.filter(academic_year=year, date=check_date).exists():
-        return False
-    return True
+    # The holiday answer is the same for every student of the year; cache it and
+    # invalidate on the holiday row so a scan costs one fewer query.
+    cache_key = "%s:%s" % (year.pk, check_date)
+    is_holiday = content_cache.get_or_set(
+        "attendance-holiday",
+        cache_key,
+        0,
+        lambda: AcademicHoliday.objects.filter(
+            academic_year=year, date=check_date
+        ).exists(),
+        timeout=300,
+    )
+    return not is_holiday

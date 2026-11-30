@@ -8,8 +8,8 @@
  *              columns: [{% for col in columns %}{ name: '{{ col|escapejs }}', visible: true }{% endfor %}],
  *              viewKey: '{{ view|default:'default'|escapejs }}' }"
  *
- * Extracted from table_and_pagination.html so the function is globally available
- * BEFORE Alpine.initTree() is called after an HTMX swap.
+ * Extracted from table_and_pagination.html so the function exists before
+ * Alpine initializes swapped table markup.
  */
 function tableManager() {
     return {

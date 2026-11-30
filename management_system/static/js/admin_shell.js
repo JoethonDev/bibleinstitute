@@ -49,31 +49,27 @@
             if (offcanvas && event.target instanceof Element && offcanvas.contains(event.target)) closeAdminMenu();
         });
         // Page-navigation uniformity: after every HTMX page-region swap the
-        // mobile menu is closed, Alpine settles the new tree, and a subtle
-        // transition runs. Narrow filter/table swaps target other regions and
-        // are intentionally left untouched, so this behavior never depends on
-        // which page issued the navigation request.
+        // mobile menu is closed and a subtle transition runs. Narrow
+        // filter/table swaps target other regions and are intentionally left
+        // untouched, so this behavior never depends on which page issued the
+        // navigation request.
         document.addEventListener('htmx:after:swap', function (event) {
             // HTMX 4 dispatches htmx:after:swap on the triggering element
             // (event.target is the clicked nav link), not the swapped region.
             // The real swapped region lives on the request context, so the
             // old event.target check always bailed and page navigations never
-            // ran closeAdminMenu() or Alpine.initTree() on fresh content.
+            // ran closeAdminMenu() on fresh content.
             var ctx = event.detail && event.detail.ctx;
             var target = (ctx && ctx.target) || event.target;
             if (!target || !(target instanceof Element)) return;
 
             // The chat panel replaces its own root (hx-swap="outerHTML"), so
-            // the pre-swap node is detached. Re-initialise the new root and
-            // pin the thread to the newest message, exactly like a page load.
+            // the pre-swap node is detached. Alpine's mutation observer
+            // initializes the added nodes itself, so only the scroll position
+            // is restored here.
             if (target.id === 'telegram-chat-panel') {
                 var panel = document.getElementById('telegram-chat-panel');
                 if (!panel) return;
-                if (window.Alpine && typeof window.Alpine.initTree === 'function') {
-                    try {
-                        window.Alpine.initTree(panel);
-                    } catch (error) { /* Alpine owns its scope. */ }
-                }
                 var thread = panel.querySelector('#telegram-message-list');
                 if (thread) thread.scrollTop = thread.scrollHeight;
                 return;
@@ -81,31 +77,14 @@
 
             // Page-level swaps are any region that carries the workspace body:
             // sidebar/rail navigations target #display-page, while table, form
-            // and pagination links target #content. Both replace the persistent
-            // OOB sidebar, so both must re-initialize Alpine on it.
+            // and pagination links target #content. Alpine initializes every
+            // inserted node, including the OOB sidebar and mobile navigation;
+            // calling Alpine.initTree() here would double-initialize each
+            // x-data/x-for tree, duplicate its rows and make the second
+            // x-for cleanup throw on the next swap.
             var pageRegionIds = ['display-page', 'page-region', 'content'];
             if (pageRegionIds.indexOf(target.id) === -1) return;
             closeAdminMenu();
-            // Each tree gets its own guard: a throw while initializing the
-            // swapped page must not skip the persistent OOB regions, or the
-            // sidebar toggle loses its Alpine binding after navigation.
-            if (window.Alpine && typeof window.Alpine.initTree === 'function') {
-                try {
-                    window.Alpine.initTree(target);
-                } catch (error) { /* Alpine owns its scope; a missed tree stays as-is. */ }
-                // Page navigation also replaces the persistent sidebar and
-                // mobile navigation through hx-select-oob. Those regions are
-                // new DOM after the swap and carry Alpine bindings, so they
-                // are initialized here instead of rebuilding the shell.
-                var persistent = ['#aw-sidebar-body', '#aw-mobile-nav'];
-                for (var p = 0; p < persistent.length; p++) {
-                    var regionNode = document.querySelector(persistent[p]);
-                    if (!regionNode) continue;
-                    try {
-                        window.Alpine.initTree(regionNode);
-                    } catch (error) { /* A missed region keeps its markup. */ }
-                }
-            }
             // A page swap starts at the top of the page. The document owns the
             // scroll; mainColumn is cleared too in case a future layout scrolls
             // that column instead.
@@ -485,7 +464,8 @@
             if (html === null || sequence !== drawerSequence) return;
             drawerBody.innerHTML = html;
             if (window.htmx && typeof window.htmx.process === 'function') window.htmx.process(drawerBody);
-            if (window.Alpine && typeof window.Alpine.initTree === 'function') window.Alpine.initTree(drawerBody);
+            // Alpine initializes the inserted nodes through its mutation
+            // observer; re-initializing here would double-bind the fragment.
             scanLoadMoreSentinels();
             var focusTarget = drawerBody.querySelector('[autofocus], button, a, input, select, textarea');
             if (focusTarget && typeof focusTarget.focus === 'function') focusTarget.focus();
@@ -507,7 +487,8 @@
             showDrawer();
             drawerBody.innerHTML = options.html || '';
             if (window.htmx && typeof window.htmx.process === 'function') window.htmx.process(drawerBody);
-            if (window.Alpine && typeof window.Alpine.initTree === 'function') window.Alpine.initTree(drawerBody);
+            // Alpine initializes the inserted nodes through its mutation
+            // observer; re-initializing here would double-bind the fragment.
             scanLoadMoreSentinels();
             var focusTarget = drawerBody.querySelector('[autofocus], button, a, input, select, textarea');
             if (focusTarget && typeof focusTarget.focus === 'function') focusTarget.focus();

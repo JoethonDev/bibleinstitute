@@ -66,10 +66,10 @@ while (($#)); do
         --age-key-file) [[ $# -ge 2 ]] || die "--age-key-file requires a value."; AGE_KEY_FILE="$2"; shift 2 ;;
         --target-volume) [[ $# -ge 2 ]] || die "--target-volume requires a value."; TARGET_VOLUME="$2"; shift 2 ;;
         --container-name) [[ $# -ge 2 ]] || die "--container-name requires a value."; CONTAINER_NAME="$2"; shift 2 ;;
-        --reuse-volume) REUSE_VOLUME=1 ;;
-        --cleanup) CLEANUP=1 ;;
-        --keep-work) KEEP_WORK=1 ;;
-        --dry-run) DRY_RUN=1 ;;
+        --reuse-volume) REUSE_VOLUME=1; shift ;;
+        --cleanup) CLEANUP=1; shift ;;
+        --keep-work) KEEP_WORK=1; shift ;;
+        --dry-run) DRY_RUN=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "Unknown option: $1 (use --help)" ;;
     esac

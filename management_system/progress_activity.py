@@ -800,13 +800,19 @@ def apply_progress_heartbeat(
             allow_management=allow_management,
         ):
             raise ProgressHeartbeatError("forbidden", _("Progress is read-only."))
-        progress, _created = LectureProgress.objects.get_or_create(
-            student=user,
-            lesson=session.lesson,
-            part_id=session.part_id,
-            defaults={"merged_ranges": []},
+        progress = (
+            LectureProgress.objects.select_for_update()
+            .filter(student=user, lesson=session.lesson, part_id=session.part_id)
+            .first()
         )
-        progress = LectureProgress.objects.select_for_update().get(pk=progress.pk)
+        if progress is None:
+            progress, _created = LectureProgress.objects.get_or_create(
+                student=user,
+                lesson=session.lesson,
+                part_id=session.part_id,
+                defaults={"merged_ranges": []},
+            )
+            progress = LectureProgress.objects.select_for_update().get(pk=progress.pk)
         locked_session = ViewingSession.objects.select_for_update(of=("self",)).select_related(
             "lesson__course_offering__academic_year_level__academic_year"
         ).get(pk=session.pk)

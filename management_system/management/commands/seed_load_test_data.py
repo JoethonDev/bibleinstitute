@@ -306,7 +306,7 @@ class Command(BaseCommand):
                 links = [
                     {
                         "id": "load-%s-%s-v%d" % (offering.pk, part, number),
-                        "type": "video" if number in (1, 3) else "audio",
+                        "file_type": "video" if number in (1, 3) else "audio",
                         "part_id": "p%d" % (1 if number in (1, 2) else 2),
                         "media_key": "load/%s/%s/part%s-%d.m3u8"
                         % (offering.pk, part, "p1" if number in (1, 2) else "p2", number),

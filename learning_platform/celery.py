@@ -4,6 +4,9 @@ import threading
 
 from celery import Celery
 from celery.signals import worker_ready, worker_shutting_down
+from django.conf import settings
+
+import redis
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "learning_platform.settings")
 
@@ -31,6 +34,8 @@ def recover_quiz_jobs_on_start(**kwargs):
 def start_worker_liveness() -> None:
     """Publish this worker's liveness mark and keep refreshing it."""
     global _liveness_thread
+    # Lazy import: this module loads from ``learning_platform/__init__`` before
+    # the Django app registry exists, so a model import would abort startup.
     from management_system.media_tasks import mark_media_worker_alive
 
     mark_media_worker_alive()
@@ -64,9 +69,6 @@ def _recover_media_jobs_on_start() -> None:
     recovery pass; the pass itself is idempotent and bounded.
     """
     try:
-        import redis
-        from django.conf import settings
-
         guard = redis.Redis.from_url(
             getattr(settings, "CELERY_BROKER_URL", "redis://redis:6379/0"),
             socket_timeout=2,

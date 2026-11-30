@@ -392,7 +392,9 @@ print_plan() {
 ensure_chain_dirs() {
     if [[ "$TARGET_KIND" == "base" ]]; then
         mkdir -p "$CHAIN_DIR"
-        [[ -e "$TARGET_DIR" ]] && die "Target directory already exists: $TARGET_DIR"
+        if [[ -e "$TARGET_DIR" ]]; then
+            die "Target directory already exists: $TARGET_DIR"
+        fi
     else
         mkdir -p "$TARGET_DIR"
     fi

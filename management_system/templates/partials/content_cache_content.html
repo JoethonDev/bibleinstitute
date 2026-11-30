@@ -1,0 +1,131 @@
+{% load i18n %}
+<div id="content" class="aw-dashboard-page">
+    <div class="aw-page-head">
+        <div class="aw-page-head-main">
+            <div class="aw-eyebrow">{{ page_eyebrow }}</div>
+            <h1 class="aw-page-title">{{ page_title }}</h1>
+            <p class="aw-page-description">{{ page_description }}</p>
+            <p class="aw-muted aw-small">{{ page_head_note }}</p>
+        </div>
+        <div class="aw-page-actions">
+            <a class="aw-btn aw-btn--ghost" href="{{ request.get_full_path }}">
+                <svg class="aw-ico" aria-hidden="true"><use href="#i-refresh"></use></svg>
+                <span>{% translate "Refresh" %}</span>
+            </a>
+            <form method="post" action="{% url 'content-cache-invalidate' %}"
+                  onsubmit="return confirm('{% translate "Clear every content cache entry?" %}');">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="clear_all">
+                <button class="aw-btn aw-btn--danger" type="submit">
+                    <svg class="aw-ico" aria-hidden="true"><use href="#i-trash"></use></svg>
+                    <span>{% translate "Clear all content cache" %}</span>
+                </button>
+            </form>
+        </div>
+    </div>
+
+    {% if not cache_available %}
+    <div class="aw-alert aw-alert--danger" role="alert">
+        {% translate "The cache backend is unavailable. No keys were listed and no deletion can run until it returns." %}
+    </div>
+    {% endif %}
+
+    <div class="aw-card">
+        <div class="aw-card-body">
+            <form method="get" class="aw-filter-bar" role="search">
+                <label class="aw-field">
+                    <span class="aw-field-label">{% translate "Topic" %}</span>
+                    <select class="aw-select" name="topic">
+                        <option value="">{% translate "All topics" %}</option>
+                        {% for topic_key, topic_label in topics %}
+                        <option value="{{ topic_key }}"{% if topic_key == selected_topic %} selected{% endif %}>{{ topic_label }}</option>
+                        {% endfor %}
+                    </select>
+                </label>
+                <label class="aw-field">
+                    <span class="aw-field-label">{% translate "Search keys" %}</span>
+                    <input class="aw-input" type="search" name="q" value="{{ query }}" maxlength="100"
+                           placeholder="{% translate "Lesson, quiz, offering..." %}">
+                </label>
+                <div class="aw-form-actions">
+                    <button class="aw-btn aw-btn--primary" type="submit">{% translate "Apply" %}</button>
+                    <a class="aw-btn aw-btn--ghost" href="{% url 'content-cache' %}">{% translate "Reset" %}</a>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <p class="aw-muted aw-small">
+        {% blocktranslate %}Showing up to {{ page_size }} keys per page. Search matches the current page only.{% endblocktranslate %}
+    </p>
+
+    {% if groups %}
+    <form method="post" action="{% url 'content-cache-invalidate' %}">
+        {% csrf_token %}
+        {% for group in groups %}
+        <section class="aw-card">
+            <div class="aw-card-head">
+                <div>
+                    <h2 class="aw-section-title">{{ group.label }}</h2>
+                    <p class="aw-muted aw-small">{% blocktranslate count counter=group.count %}{{ counter }} key{% plural %}{{ counter }} keys{% endblocktranslate %}</p>
+                </div>
+            </div>
+            <div class="aw-table-wrap">
+                <table class="aw-table">
+                    <caption class="visually-hidden">{% translate "Content cache keys" %}</caption>
+                    <thead>
+                        <tr>
+                            <th scope="col" class="aw-cell-check"><span class="visually-hidden">{% translate "Select" %}</span></th>
+                            <th scope="col">{% translate "Key" %}</th>
+                            <th scope="col">{% translate "Contents" %}</th>
+                            <th scope="col">{% translate "Expires in" %}</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for entry in group.entries %}
+                        <tr>
+                            <td class="aw-cell-check">
+                                <input class="aw-check-input" type="checkbox" name="keys" value="{{ entry.raw }}"
+                                       aria-label="{% translate "Select this key" %}">
+                            </td>
+                            <td><code class="aw-break">{{ entry.raw }}</code></td>
+                            <td>{{ entry.label }}</td>
+                            <td>
+                                {% if entry.ttl == -1 %}{% translate "No expiry" %}
+                                {% elif entry.ttl == -2 %}{% translate "Expired" %}
+                                {% else %}{{ entry.ttl }} {% translate "seconds" %}{% endif %}
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </section>
+        {% endfor %}
+        <div class="aw-form-actions">
+            <button class="aw-btn aw-btn--danger" type="submit"
+                    onclick="return confirm('{% translate "Delete the selected content cache entries?" %}');">
+                <svg class="aw-ico" aria-hidden="true"><use href="#i-trash"></use></svg>
+                <span>{% translate "Delete selected" %}</span>
+            </button>
+        </div>
+    </form>
+    {% else %}
+    <div class="aw-card">
+        <div class="aw-card-body aw-empty">
+            <svg class="aw-empty-icon" aria-hidden="true"><use href="#i-server"></use></svg>
+            <p>{% translate "No content cache keys match this filter." %}</p>
+            <p class="aw-muted aw-small">{% translate "Keys appear after a student page reads shared content. Use Refresh after a page is visited." %}</p>
+        </div>
+    </div>
+    {% endif %}
+
+    {% if next_url %}
+    <nav class="aw-table-foot aw-table-foot--spaced" aria-label="{% translate "Content cache pages" %}">
+        <a class="aw-btn aw-btn--outline" href="{{ next_url }}">
+            <span>{% translate "Next page" %}</span>
+            <svg class="aw-ico" aria-hidden="true"><use href="#i-chevron-right"></use></svg>
+        </a>
+    </nav>
+    {% endif %}
+</div>

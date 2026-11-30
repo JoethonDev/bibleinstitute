@@ -18,6 +18,8 @@ from __future__ import annotations
 import io
 import os
 import re
+import subprocess
+import tempfile
 
 from django.core.management import call_command
 from django.core.management.base import BaseCommand, CommandError
@@ -64,9 +66,6 @@ def _field(block: str, field: str) -> str | None:
 
 def _js_blocks() -> list[str]:
     """Extract JavaScript gettext calls; Django's django domain reads JS as Python."""
-    import subprocess
-    import tempfile
-
     files = []
     for base, _, names in os.walk("management_system"):
         if "vendor" in base.replace("\\", "/").split("/"):

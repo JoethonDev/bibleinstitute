@@ -2,7 +2,7 @@
 {% if mode == "exam" %}
 {% for question in questions %}
   {% with counter=forloop.counter0 %}
-    <article class="sn-question" data-question-card data-question="{{ forloop.counter }}"{% if mode == "exam" and not forloop.first %} hidden{% endif %}>
+    <article class="sn-question" data-question-card data-question="{{ forloop.counter }}">
       <input type="hidden" name="questions[{{ counter }}][id]" value="{{ question.id }}">
       <div class="sn-question-head">
         <span class="sn-question-num">{% blocktrans with number=forloop.counter %}Question {{ number }}{% endblocktrans %}</span>

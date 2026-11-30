@@ -9,6 +9,8 @@ missing entry is their refusal condition.
 
 from __future__ import annotations
 
+import time
+
 from django.core.cache.backends.base import DEFAULT_TIMEOUT
 from django.core.cache.backends.redis import RedisCache
 from django.core.cache import cache
@@ -103,6 +105,11 @@ class SafeRedisCache(RedisCache):
             return None
 
 
+_AVAILABILITY_CHECK_SECONDS = 2.0
+_availability_checked_at = 0.0
+_availability_value = False
+
+
 def cache_available() -> bool:
     """Return False when the cache backend cannot be reached.
 
@@ -110,7 +117,14 @@ def cache_available() -> bool:
     read looks like a zero counter, which would remove the limit entirely
     during a Redis outage.
     """
+    global _availability_checked_at, _availability_value
+    now = time.monotonic()
+    if now - _availability_checked_at < _AVAILABILITY_CHECK_SECONDS:
+        return _availability_value
     try:
-        return bool(cache.ping())
+        available = bool(cache.ping())
     except Exception:
-        return False
+        available = False
+    _availability_checked_at = now
+    _availability_value = available
+    return available

@@ -23,6 +23,7 @@ from .models import (
     QuizStudentOpening,
     PushDelivery,
     StudentNotification,
+    TelegramMessage,
     TelegramNotificationDelivery,
     User,
     WebPushDelivery,
@@ -705,8 +706,6 @@ def create_support_reply_notification(outbound) -> bool:
     support conversation itself. Web Push and mobile push both materialize from
     this one row, so no second delivery path is introduced.
     """
-    from .models import TelegramMessage
-
     if not isinstance(outbound, TelegramMessage):
         return False
     if (

@@ -24,6 +24,8 @@ from .utils.timezones import (
 from .utils.search import SearchNormalize
 from .managers import CanonicalUserManager
 from .utils.validators import normalize_username, normalize_phone
+from . import content_cache
+from .student_experience.cache import invalidate_student_experience_mode_cache
 
 # Constants
 MANAGEMENT_ROLES = ["admin", "staff"]
@@ -2602,6 +2604,19 @@ class AcademicHoliday(models.Model):
     def __str__(self):
         return f"{self.name} - {self.date}"
 
+    def save(self, *args, **kwargs):
+        result = super().save(*args, **kwargs)
+        content_cache.invalidate(
+            "attendance-holiday", "%s:%s" % (self.academic_year_id, self.date)
+        )
+        return result
+
+    def delete(self, *args, **kwargs):
+        content_cache.invalidate(
+            "attendance-holiday", "%s:%s" % (self.academic_year_id, self.date)
+        )
+        return super().delete(*args, **kwargs)
+
 
 class AttendancePolicy(models.Model):
     """The single global entrance/exit window used to grade daily attendance."""
@@ -2775,8 +2790,6 @@ class StudentExperienceSettings(models.Model):
 
     def save(self, *args, **kwargs):
         result = super().save(*args, **kwargs)
-        from .student_experience.mode import invalidate_student_experience_mode_cache
-
         transaction.on_commit(invalidate_student_experience_mode_cache)
         return result
 
@@ -3201,7 +3214,17 @@ class Lesson(models.Model):
         super().clean()
     def save(self, *args, **kwargs):
         self.full_clean()
-        return super().save(*args, **kwargs)
+        result = super().save(*args, **kwargs)
+        if self.course_offering_id:
+            content_cache.invalidate("offering-lessons", self.course_offering_id)
+        content_cache.invalidate("lessons", self.pk)
+        return result
+
+    def delete(self, *args, **kwargs):
+        if self.course_offering_id:
+            content_cache.invalidate("offering-lessons", self.course_offering_id)
+        content_cache.invalidate("lessons", self.pk)
+        return super().delete(*args, **kwargs)
 
     def serialize_pagination(self):
         offering = self.course_offering
@@ -3494,6 +3517,17 @@ class Question(models.Model):
 
     def get_config(self):
         return self.config if isinstance(self.config, dict) else {}
+
+    def save(self, *args, **kwargs):
+        result = super().save(*args, **kwargs)
+        content_cache.invalidate("quiz-questions", self.quiz_id)
+        content_cache.invalidate("exam-questions", self.quiz_id)
+        return result
+
+    def delete(self, *args, **kwargs):
+        content_cache.invalidate("quiz-questions", self.quiz_id)
+        content_cache.invalidate("exam-questions", self.quiz_id)
+        return super().delete(*args, **kwargs)
 
     def get_choices_list(self):
         config = self.get_config()
@@ -4121,3 +4155,31 @@ class DirectUploadAuthorization(models.Model):
 
     def __str__(self):
         return f"{self.purpose} ({self.status}) {self.pk}"
+
+
+class LoginRateWindow(models.Model):
+    """Database fallback for login throttling when Redis is unavailable.
+
+    The Redis counters are the hot path. This table is written only during a
+    cache outage so normal logins keep their cost and their limits.
+    """
+
+    class Scope(models.TextChoices):
+        IP = "ip", _("IP address")
+        USERNAME = "username", _("Username")
+
+    scope = models.CharField(max_length=20, choices=Scope.choices)
+    key = models.CharField(max_length=64)
+    window_start = models.DateTimeField()
+    count = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        unique_together = (("scope", "key", "window_start"),)
+        indexes = [
+            models.Index(fields=["window_start"], name="login_rate_window_idx"),
+        ]
+        verbose_name = _("Login rate window")
+        verbose_name_plural = _("Login rate windows")
+
+    def __str__(self):
+        return f"{self.scope}:{self.count}@{self.window_start:%Y-%m-%d %H:%M}"

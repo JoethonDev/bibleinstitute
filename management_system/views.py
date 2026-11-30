@@ -52,6 +52,7 @@ from datetime import date, timedelta
 from functools import wraps
 
 # Internal Imports - Models
+from . import content_cache
 from .models import (
     AcademicHoliday,
     AcademicPayment,
@@ -179,6 +180,7 @@ from .utils.decorators import (
     can_manage_calendar, can_manage_media, can_manage_releases,
 )
 from .utils.client_identity import client_ip
+from .login_rate_limit import login_rate_limited
 from .utils.email import send_application_received, send_application_status_notification
 from .progress_activity import (
     ProgressHeartbeatError,
@@ -678,6 +680,18 @@ class LoginView(views.LoginView):
     def post(self, request, *args, **kwargs):
         if request.user.is_authenticated:
             return redirect(reverse("view-profile"))
+        attempted_username = request.POST.get("username", "")
+        if login_rate_limited(client_ip(request), attempted_username):
+            logger.warning(
+                "web login rate limited",
+                extra={"event": "login_rate_limited"},
+            )
+            return self.render_to_response(
+                self.get_context_data(
+                    form=self.get_form_class()(request), rate_limited=True
+                ),
+                status=429,
+            )
         response =  super().post(request, *args, **kwargs)
         username = request.POST.get("username")
 
@@ -1228,6 +1242,26 @@ def quiz_start(request, offering_id: int, quiz_id: int) -> HttpResponse:
     return redirect("quiz-details", offering_id=offering.pk, quiz_id=quiz.pk)
 
 
+def _exam_question_payloads(quiz_id: int) -> list[dict]:
+    """Cache the serialized questions; per-request shuffle stays outside.
+
+    ``prepare_exam_question`` randomizes ordering/matching options for every
+    request, so only the JSON-decoded serialization is shared. The payloads
+    include the answer key on purpose: it is the shuffle source. The caller
+    strips it from the copy handed to the template.
+    """
+
+    def load():
+        return [
+            question.serialize()
+            for question in Question.objects.filter(
+                quiz_id=quiz_id, removed_at__isnull=True
+            ).order_by("pk")
+        ]
+
+    return content_cache.get_or_set("exam-questions", quiz_id, 0, load, timeout=300)
+
+
 @login_required(login_url=LOGIN_URL)
 def take_exam(request, offering_id, quiz_id, *, allow_management=False):
     preview_requested = request.GET.get("preview") == "1"
@@ -1340,15 +1374,19 @@ def take_exam(request, offering_id, quiz_id, *, allow_management=False):
             )
             # Serialize questions; strip answer data to prevent leakage
             if quiz_mode in {"exam", "preview"}:
-                questions = [q.serialize() for q in query_set]
+                questions = []
+                for payload in _exam_question_payloads(quiz.pk):
+                    question = prepare_exam_question(dict(payload))
+                    for key in (
+                        "answer_payload",
+                        "answer_payload_json",
+                        "config_json",
+                        "correct_answer",
+                        "config",
+                    ):
+                        question.pop(key, None)
+                    questions.append(question)
                 random.shuffle(questions)
-                questions = [prepare_exam_question(q) for q in questions]
-                for q in questions:
-                    q.pop("answer_payload", None)
-                    q.pop("answer_payload_json", None)
-                    q.pop("config_json", None)
-                    q.pop("correct_answer", None)
-                    q.pop("config", None)
             elif quiz_mode == "closed_unsolved":
                 questions = [
                     q.serialize() if answers_released else q.serialize_student()
@@ -3935,14 +3973,12 @@ def media_processing_status(request):
     # trigger keeps a full-page fallback, and this endpoint applies the same
     # actor scoping as the list.
     if request.GET.get("fragment") == "job":
-        from uuid import UUID
-
         # A direct browser hit renders the owning page instead of a bare
         # fragment; only the drawer's fetch carries the HTMX marker.
         if request.headers.get("HX-Request") != "true":
             return redirect("media-processing-status")
         try:
-            job_uuid = UUID(request.GET.get("job", "").strip())
+            job_uuid = uuid.UUID(request.GET.get("job", "").strip())
         except ValueError:
             return HttpResponse(status=404)
         job = MediaProcessingJob.objects.select_related("lesson", "created_by").filter(
@@ -5092,6 +5128,8 @@ def update_quiz(request, quiz_id):
                 # Current New Questions
                 Question.objects.bulk_create(questions_obj)
                 quiz.save()
+                content_cache.invalidate("quiz-questions", quiz.pk)
+                content_cache.invalidate("exam-questions", quiz.pk)
 
             # Regrade after the definition transaction commits: each batch
             # commits on its own instead of holding the Quiz row for the run.
@@ -8845,24 +8883,26 @@ def record_attendance(request, token, action):
             status=409 if already_recorded else 400,
         )
     with transaction.atomic():
-        rec, created = AttendanceRecord.objects.get_or_create(
-            student=user,
-            course_offering=scan_availability.course_offering,
-            attendance_date=today,
-            action=action,
-            defaults={"scanned_by": request.user, "source": AttendanceRecord.Source.SCAN},
-        )
-    if not created:
-        return JsonResponse(
-            {
-                "error": scan_availability.duplicate_reason(action),
-                "code": "already_recorded",
-                "action": action,
-                "student": student_info,
-                "course": course_name,
-            },
-            status=409,
-        )
+        try:
+            rec = AttendanceRecord.objects.create(
+                student=user,
+                course_offering=scan_availability.course_offering,
+                attendance_date=today,
+                action=action,
+                scanned_by=request.user,
+                source=AttendanceRecord.Source.SCAN,
+            )
+        except IntegrityError:
+            return JsonResponse(
+                {
+                    "error": scan_availability.duplicate_reason(action),
+                    "code": "already_recorded",
+                    "action": action,
+                    "student": student_info,
+                    "course": course_name,
+                },
+                status=409,
+            )
     return JsonResponse({
         "status": "recorded",
         "action": action,

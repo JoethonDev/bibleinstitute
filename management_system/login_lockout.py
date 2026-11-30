@@ -15,10 +15,11 @@ from urllib.parse import quote
 
 from django.db import transaction
 from django.urls import reverse
-from django.utils import timezone
+from django.utils import timezone, translation
 from django.utils.translation import gettext as _
 
 from .models import StudentNotification, TelegramAccount, TelegramBotConfig, User
+from .tasks import send_account_lock_alert
 
 logger = logging.getLogger(__name__)
 
@@ -77,8 +78,6 @@ def telegram_unlock_url(user) -> str:
 
 def notify_account_lockout(user) -> None:
     """Create the in-app notice and enqueue the Telegram message."""
-    from django.utils import translation
-
     if getattr(getattr(user, "role", None), "role", None) != "student":
         return
     telegram_url = telegram_unlock_url(user)
@@ -116,8 +115,6 @@ def notify_account_lockout(user) -> None:
     except Exception:  # noqa: BLE001 - the lock is already committed
         logger.exception("could not create the account lock notification")
     if TelegramAccount.objects.filter(user=user, is_active=True).exists():
-        from .tasks import send_account_lock_alert
-
         try:
             send_account_lock_alert.delay(user.pk)
         except Exception:  # noqa: BLE001 - delivery is advisory

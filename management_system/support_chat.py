@@ -32,6 +32,8 @@ from .telegram.attachments import (
     classify_uploaded_file,
     inline_attachment_mime_type,
 )
+from .telegram.support import conversation_for_user
+from .telegram_tasks import delete_web_support_digest, send_web_support_digest
 from .utils.storage_operations import get_r2_client, upload_to_bucket
 
 logger = logging.getLogger(__name__)
@@ -219,8 +221,6 @@ def send_student_message(
     storage passes the already-validated ``attachment_key``/``attachment_spec``
     instead of ``upload``, so no file body reaches Django.
     """
-    from .telegram.support import conversation_for_user
-
     body = (text or "").strip()
     if len(body) > CHAT_TEXT_MAX_LENGTH:
         raise SupportChatError(
@@ -427,8 +427,6 @@ def _enqueue_admin_digest(message_id: int) -> None:
     must never fail the student's send.
     """
     try:
-        from .telegram_tasks import send_web_support_digest
-
         send_web_support_digest.delay(message_id)
     except Exception:
         logger.warning(
@@ -439,8 +437,6 @@ def _enqueue_admin_digest(message_id: int) -> None:
 def _enqueue_support_digest_delete(message_id: int) -> None:
     """Remove the Telegram digest copies after a student hides a message."""
     try:
-        from .telegram_tasks import delete_web_support_digest
-
         delete_web_support_digest.delay(message_id)
     except Exception:
         logger.warning(

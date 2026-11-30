@@ -19,9 +19,11 @@ import os
 import re
 import socket
 from celery.schedules import crontab
+from cryptography.hazmat.primitives import serialization
 from dotenv import load_dotenv
 from django.core.exceptions import ImproperlyConfigured
 from django.urls import reverse_lazy
+from py_vapid import Vapid
 load_dotenv()
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -516,10 +518,7 @@ def _validate_web_push_settings() -> None:
             "WEB_PUSH_VAPID_PUBLIC_KEY must be an uncompressed P-256 public key."
         )
     try:
-        from py_vapid import Vapid
-
         vapid = Vapid.from_string(WEB_PUSH_VAPID_PRIVATE_KEY)
-        from cryptography.hazmat.primitives import serialization
 
         derived_public = vapid.public_key.public_bytes(
             serialization.Encoding.X962,

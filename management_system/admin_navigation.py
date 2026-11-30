@@ -35,6 +35,7 @@ from .utils.decorators import (
     can_view_reports,
     can_view_students,
     can_view_today,
+    is_superuser,
 )
 
 Capability = Callable[[object], bool]
@@ -505,6 +506,14 @@ ADMIN_DOMAINS: tuple[AdminDomain, ...] = (
                 url_name="student-experience-settings",
                 icon="i-settings",
                 capability=can_manage_releases,
+            ),
+            AdminSection(
+                key="content-cache",
+                label=_("Content cache"),
+                url_name="content-cache",
+                icon="i-server",
+                capability=is_superuser,
+                aliases=("content-cache-invalidate",),
             ),
         ),
     ),

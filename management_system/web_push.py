@@ -16,6 +16,7 @@ from django.utils.translation import gettext as _
 from pywebpush import WebPushException, webpush
 
 from .models import Grade, QuizSettings, StudentNotification, WebPushDelivery, WebPushSubscription
+from .utils.network import public_https_endpoint
 
 logger = logging.getLogger(__name__)
 SCAN_LIMIT = 1000
@@ -338,8 +339,6 @@ def _send_one(delivery: WebPushDelivery) -> bool:
             now,
         )
     try:
-        from .utils.network import public_https_endpoint
-
         if not public_https_endpoint(delivery.subscription.endpoint):
             # A DNS failure can be transient; retry under the existing delivery
             # backoff instead of permanently disabling the subscription.

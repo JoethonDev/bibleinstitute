@@ -423,7 +423,8 @@
     } else {
         scan(document);
     }
-    document.addEventListener('htmx:afterSwap', function (event) {
-        scan(event.target || document);
+    document.addEventListener('htmx:after:swap', function (event) {
+        var ctx = event.detail && event.detail.ctx;
+        scan((ctx && ctx.target) || document);
     });
 })();

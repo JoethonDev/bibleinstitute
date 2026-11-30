@@ -1,6 +1,10 @@
 from django.contrib.auth import views as auth_views
 from django.urls import include, path
 from management_system import password_reset as password_reset_views
+from management_system.content_cache_views import (
+    content_cache_invalidate,
+    content_cache_manage,
+)
 from management_system.views import (
     ProfileDetail, CreateUser, DeleteUser, UpdateUser, CreateCourse, DeleteCourse,
     UpdateCourse, DeleteLesson, DeleteQuiz,
@@ -355,6 +359,8 @@ urlpatterns = [
     path('dashboard/signup-settings/', signup_settings, name="signup-settings"),
     path('dashboard/quiz-settings/', quiz_settings, name="quiz-settings"),
     path('dashboard/student-experience/', student_experience_settings, name="student-experience-settings"),
+path('dashboard/content-cache/', content_cache_manage, name="content-cache"),
+path('dashboard/content-cache/invalidate/', content_cache_invalidate, name="content-cache-invalidate"),
     path('dashboard/applications/<int:user_id>/', application_review, name="application-review"),
     path('dashboard/applications/<int:user_id>/document/<str:document_type>/', application_document, name="application-document"),
     path('dashboard/applications/<int:user_id>/delete/', application_delete, name="application-delete"),

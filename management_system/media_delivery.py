@@ -37,6 +37,7 @@ from .models import (
 )
 from .media_gate import MediaGateUnavailable, gated_segment_url, published_tokens
 from .media_segment_keys import MediaAccessError, validate_media_storage_key
+from .media_gate import period_seconds
 from .storage_ownership import is_private_storage_key
 from .utils.file_validator import downloadable_audio_key, validate_downloadable_audio_key
 from .utils.lesson_access import lesson_is_available
@@ -522,8 +523,6 @@ def _gate_manifest_get(cache_key: str) -> str | None:
 
 def _gate_manifest_ttl(session) -> int:
     """Bound the entry by the token window and the session's own expiry."""
-
-    from .media_gate import period_seconds
 
     try:
         period = max(60, int(period_seconds()))

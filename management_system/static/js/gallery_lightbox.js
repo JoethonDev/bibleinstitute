@@ -131,6 +131,9 @@
     }
   }
   document.addEventListener("DOMContentLoaded", function () { bind(document); });
-  document.addEventListener("htmx:after:swap", function (ev) { bind(ev.target || document); });
+  document.addEventListener("htmx:after:swap", function (ev) {
+    var ctx = ev.detail && ev.detail.ctx;
+    bind((ctx && ctx.target) || document);
+  });
   window.galleryLightbox = {openAt: openAt, close: close, step: step};
 })();

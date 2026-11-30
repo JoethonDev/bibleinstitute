@@ -712,7 +712,14 @@ body.sn-student .sn-save-state .sn-ico{ width: 13px; height: 13px; }
 body.sn-student .sn-exam-progress b{ color: var(--sn-ink); }
 body.sn-student .sn-exam-layout{ display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 20px; align-items: start; }
 body.sn-student .sn-exam-main{ min-width: 0; }
-body.sn-student .sn-question-wrap{ position: relative; scroll-margin-top: 156px; overflow-anchor: none; }
+body.sn-student .sn-question-wrap{ display: grid; gap: 16px; position: relative; scroll-margin-top: 156px; overflow-anchor: none; }
+body.sn-student .sn-exam-view{ display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+body.sn-student .sn-exam-view button{ min-height: 40px; padding: 9px 14px; border: 1px solid var(--sn-line); border-radius: 10px; background: var(--sn-paper); color: var(--sn-muted); font-size: .76rem; font-weight: 800; line-height: 1; cursor: pointer; }
+body.sn-student .sn-exam-view button:hover{ border-color: var(--sn-gold); }
+body.sn-student .sn-exam-view button.is-active{ border-color: var(--sn-ink); background: var(--sn-ink); color: #fff; }
+body.sn-student #quiz-form.is-view-all .sn-exam-foot{ justify-content: flex-end; }
+body.sn-student #quiz-form.is-view-all .sn-exam-foot > div:first-child{ display: none; }
+body.sn-student #quiz-form.is-view-all .sn-qlegend [data-qlegend-current]{ display: none; }
 body.sn-student .sn-question{ padding: 24px; border: 1px solid var(--sn-line); border-radius: var(--sn-radius-lg); background: var(--sn-paper); box-shadow: var(--sn-shadow); }
 body.sn-student .sn-question:focus{ outline: none; }
 body.sn-student .sn-question.is-entering{ animation: sn-question-enter .24s cubic-bezier(.22, 1, .36, 1) both; }
@@ -1209,9 +1216,10 @@ body.sn-student .sn-mobile-nav{ display: none; }
     body.sn-student .sn-aside{ display: grid; grid-template-columns: 1fr 1fr; align-items: start; }
     body.sn-student .sn-exam-layout{ display: flex; flex-direction: column; gap: 14px; }
     body.sn-student .sn-exam-main, body.sn-student .sn-exam-side{ display: contents; }
-    body.sn-student .sn-question-wrap{ order: 1; }
+    body.sn-student .sn-question-wrap{ order: 1; width: 100%; }
     body.sn-student .sn-question-warning{ order: 2; }
     body.sn-student .sn-exam-side .sn-exam-card{ width: 100%; margin-inline: auto; }
+    body.sn-student #quiz-form.is-view-all .sn-exam-card--qnav{ display: none; }
     body.sn-student .sn-exam-side .sn-exam-card:first-child{ order: 3; margin-top: 6px; }
     body.sn-student .sn-exam-foot{ order: 4; width: 100%; }
     body.sn-student .sn-exam-foot > div{ width: 100%; }

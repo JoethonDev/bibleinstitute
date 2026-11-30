@@ -21,24 +21,23 @@ from django.utils import translation
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
+import telebot
+
 from .admin_tables import quiz_queryset
-from .models import Quiz, QuizOperationJob
+from .models import Quiz, QuizOperationJob, TelegramAccount, TelegramBotConfig
 from .quiz_attempts import due_snapshots, reconcile_snapshots
 from .quiz_grading import regrade_quiz_submissions
 from .quiz_reminders import schedule_quiz_reminders
+from .telegram.configuration import stored_token
 
 
 @shared_task(ignore_result=True)
 def send_account_lock_alert(user_id: int) -> None:
     """Send one Telegram notice in the student's bot conversation."""
-    from .models import TelegramAccount, TelegramBotConfig
-    from .telegram.configuration import stored_token
-
     account = TelegramAccount.objects.filter(user_id=user_id, is_active=True).first()
     config = TelegramBotConfig.objects.filter(is_active=True).first()
     if account is None or config is None:
         return
-    import telebot
 
     try:
         bot = telebot.TeleBot(stored_token(config), parse_mode=None, threaded=False)

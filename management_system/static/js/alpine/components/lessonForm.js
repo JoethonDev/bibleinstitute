@@ -20,7 +20,7 @@ function lessonForm() {
             this.updateSelectedLectureCount();
             this.reindexParts();
 
-            // Listen for HTMX afterSwap events
+            // Re-index the Drive picker after an HTMX swap inside this editor.
             this.$el.addEventListener('htmx:after:swap', () => {
                 this.initializeDriveFiles();
             });

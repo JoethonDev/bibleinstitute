@@ -49,6 +49,7 @@ from .quiz_access import (
 from .timezones import ensure_aware
 
 from ..quiz_attempts import reconcile_snapshots
+from .. import content_cache
 
 
 
@@ -748,6 +749,36 @@ def student_calendar_data(
     }
 
 
+def _load_offering_lesson_parts(offering_ids: list[int]) -> dict[int, list[dict]]:
+    """Shared-content loader for the offering lesson-parts cache."""
+    lessons = (
+        Lesson.objects.filter(
+            course_offering_id__in=offering_ids,
+            status=PublicationStatus.PUBLISHED,
+        )
+        .filter(lesson_available_filter())
+        .only("id", "course_offering_id", "links")
+        .order_by("course_offering_id", "created_date", "pk")
+    )
+    result = {offering_id: [] for offering_id in offering_ids}
+    for lesson in lessons.iterator(chunk_size=500):
+        parts = []
+        seen = set()
+        for link in parse_lesson_links(lesson.links):
+            if not isinstance(link, dict) or link.get("file_type") not in {"video", "audio"}:
+                continue
+            part_id = link.get("part_id")
+            if not part_id or part_id in seen:
+                continue
+            seen.add(part_id)
+            parts.append(part_id)
+        if parts:
+            result[lesson.course_offering_id].append(
+                {"lesson_id": lesson.pk, "parts": parts}
+            )
+    return result
+
+
 def student_course_progress_data(
     user: User,
     offerings: list,
@@ -779,58 +810,17 @@ def student_course_progress_data(
     }
     if offering_ids:
         if user.study_mode in {"online", "offline"}:
-            lesson_queryset = Lesson.objects.filter(course_offering_id__in=offering_ids)
-            if not include_unpublished:
-                lesson_queryset = lesson_queryset.filter(
-                    status=PublicationStatus.PUBLISHED,
-                ).filter(lesson_available_filter())
-            lessons = lesson_queryset.only(
-                "id", "course_offering_id", "links", "created_date"
-            ).order_by("course_offering_id", "created_date", "pk")
             detail_ids = lesson_detail_ids or set()
             lesson_progress = {}
-            lesson_batch = []
 
-            def consume_lesson_batch(batch: list[Lesson]) -> None:
-                batch_ids = {lesson.pk for lesson in batch}
-                media_parts = {}
-                for lesson in batch:
-                    for link in parse_lesson_links(lesson.links):
-                        if (
-                            not isinstance(link, dict)
-                            or link.get("file_type") not in {"video", "audio"}
-                        ):
-                            continue
-                        part_id = link.get("part_id")
-                        if not part_id:
-                            continue
-                        part_key = (lesson.pk, part_id)
-                        if part_key in media_parts:
-                            continue
-                        media_parts[part_key] = lesson.course_offering_id
-                        progress_by_offering[lesson.course_offering_id]["watchable_parts"] += 1
-                        if lesson.pk in detail_ids:
-                            lesson_metric = lesson_progress.setdefault(
-                                lesson.course_offering_id, {}
-                            ).setdefault(
-                                lesson.pk,
-                                {
-                                    "watched_parts": 0,
-                                    "watchable_parts": 0,
-                                    "watch_percent": 0,
-                                },
-                            )
-                            lesson_metric["watchable_parts"] += 1
+            def lesson_metric(offering_id, lesson_id):
+                return lesson_progress.setdefault(offering_id, {}).setdefault(
+                    lesson_id,
+                    {"watched_parts": 0, "watchable_parts": 0, "watch_percent": 0},
+                )
 
-                if not media_parts:
-                    return
-                progress_rows = LectureProgress.objects.filter(
-                    student=user,
-                    lesson_id__in=batch_ids,
-                ).values(
-                    "lesson_id", "part_id", "merged_ranges", "unique_seconds", "percent"
-                ).iterator(chunk_size=500)
-                for progress in progress_rows:
+            def apply_progress_rows(rows, media_parts):
+                for progress in rows:
                     lesson_id = progress["lesson_id"]
                     part_key = (lesson_id, progress["part_id"])
                     offering_id = media_parts.get(part_key)
@@ -849,26 +839,96 @@ def student_course_progress_data(
                     if percent >= 80:
                         metric["watched_parts"] += 1
                     if lesson_id in detail_ids:
-                        lesson_metric = lesson_progress[offering_id][lesson_id]
-                        lesson_metric["watch_percent"] += percent
+                        detail = lesson_metric(offering_id, lesson_id)
+                        detail["watch_percent"] += percent
                         if percent >= 80:
-                            lesson_metric["watched_parts"] += 1
+                            detail["watched_parts"] += 1
 
-            for lesson in lessons.iterator(chunk_size=PROGRESS_LESSON_BATCH_SIZE):
-                lesson_batch.append(lesson)
-                if len(lesson_batch) == PROGRESS_LESSON_BATCH_SIZE:
+            if not include_unpublished:
+                # Shared content cache: published lesson parts per offering.
+                parts_by_offering = content_cache.offering_lesson_parts(
+                    offering_ids, _load_offering_lesson_parts, timeout=60
+                )
+                media_parts = {}
+                for offering_id, rows in parts_by_offering.items():
+                    if offering_id not in progress_by_offering:
+                        continue
+                    for row in rows if isinstance(rows, list) else []:
+                        if not isinstance(row, dict):
+                            continue
+                        lesson_id = row.get("lesson_id")
+                        parts = row.get("parts")
+                        if not lesson_id or not isinstance(parts, list):
+                            continue
+                        for part_id in parts:
+                            part_key = (lesson_id, part_id)
+                            if part_key in media_parts:
+                                continue
+                            media_parts[part_key] = offering_id
+                            progress_by_offering[offering_id]["watchable_parts"] += 1
+                            if lesson_id in detail_ids:
+                                lesson_metric(offering_id, lesson_id)["watchable_parts"] += 1
+                if media_parts:
+                    progress_rows = LectureProgress.objects.filter(
+                        student=user,
+                        lesson_id__in={key[0] for key in media_parts},
+                    ).values(
+                        "lesson_id", "part_id", "merged_ranges", "unique_seconds", "percent"
+                    ).iterator(chunk_size=500)
+                    apply_progress_rows(progress_rows, media_parts)
+            else:
+                lesson_queryset = Lesson.objects.filter(course_offering_id__in=offering_ids)
+                lessons = lesson_queryset.only(
+                    "id", "course_offering_id", "links", "created_date"
+                ).order_by("course_offering_id", "created_date", "pk")
+                lesson_batch = []
+
+                def consume_lesson_batch(batch: list[Lesson]) -> None:
+                    media_parts = {}
+                    for lesson in batch:
+                        for link in parse_lesson_links(lesson.links):
+                            if (
+                                not isinstance(link, dict)
+                                or link.get("file_type") not in {"video", "audio"}
+                            ):
+                                continue
+                            part_id = link.get("part_id")
+                            if not part_id:
+                                continue
+                            part_key = (lesson.pk, part_id)
+                            if part_key in media_parts:
+                                continue
+                            media_parts[part_key] = lesson.course_offering_id
+                            progress_by_offering[lesson.course_offering_id]["watchable_parts"] += 1
+                            if lesson.pk in detail_ids:
+                                lesson_metric(
+                                    lesson.course_offering_id, lesson.pk
+                                )["watchable_parts"] += 1
+                    if not media_parts:
+                        return
+                    progress_rows = LectureProgress.objects.filter(
+                        student=user,
+                        lesson_id__in={lesson.pk for lesson in batch},
+                    ).values(
+                        "lesson_id", "part_id", "merged_ranges", "unique_seconds", "percent"
+                    ).iterator(chunk_size=500)
+                    apply_progress_rows(progress_rows, media_parts)
+
+                for lesson in lessons.iterator(chunk_size=PROGRESS_LESSON_BATCH_SIZE):
+                    lesson_batch.append(lesson)
+                    if len(lesson_batch) == PROGRESS_LESSON_BATCH_SIZE:
+                        consume_lesson_batch(lesson_batch)
+                        lesson_batch.clear()
+                if lesson_batch:
                     consume_lesson_batch(lesson_batch)
-                    lesson_batch.clear()
-            if lesson_batch:
-                consume_lesson_batch(lesson_batch)
 
             for offering_id, lessons_by_id in lesson_progress.items():
                 progress_by_offering[offering_id]["lesson_progress"] = lessons_by_id
-                for lesson_metric in lessons_by_id.values():
-                    if lesson_metric["watchable_parts"]:
-                        lesson_metric["watch_percent"] = round(
-                            lesson_metric["watch_percent"]
-                            / lesson_metric["watchable_parts"]
+                for lesson_metric_row in lessons_by_id.values():
+                    if lesson_metric_row["watchable_parts"]:
+                        lesson_metric_row["watch_percent"] = round(
+                            lesson_metric_row["watch_percent"]
+                            / lesson_metric_row["watchable_parts"]
                         )
         for metric in progress_by_offering.values():
             seconds = metric.pop("watch_time_seconds", 0)

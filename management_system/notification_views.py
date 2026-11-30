@@ -28,6 +28,7 @@ from .announcements import (
 )
 from .admin_operations import create_admin_operation, enqueue_admin_operation
 from .forms import AnnouncementForm
+from .utils.decorators import can_view_jobs
 from .models import AdminOperationJob, Announcement, StudentNotification, User
 from .models import StudentMode
 from .student_experience.mode import resolve_student_mode
@@ -516,8 +517,6 @@ def _announcement_level_choices() -> list[tuple[str, str]]:
 
 def _result_redirect(request, family, job_id):
     """Send the actor to a status page their capability can open."""
-    from .utils.decorators import can_view_jobs
-
     if can_view_jobs(request.user):
         return redirect("background-job-detail", family=family, job_id=job_id)
     return redirect("notifications-management")

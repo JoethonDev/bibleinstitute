@@ -37,6 +37,11 @@
                     </div>
                     <form method="post">
                         {% csrf_token %}
+                        {% if rate_limited %}
+                        <div class="alert alert-danger" role="alert">
+                            {% translate "Too many login attempts. Wait a minute and try again." %}
+                        </div>
+                        {% endif %}
                         {{ form|crispy }}
                         <div class="d-grid mt-4">
                             <button type="submit" class="sd-btn sd-btn--teal btn-lg w-100">

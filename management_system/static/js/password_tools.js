@@ -62,5 +62,5 @@
     }
 
     document.addEventListener('DOMContentLoaded', scan);
-    document.body.addEventListener('htmx:afterSwap', scan);
+    document.body.addEventListener('htmx:after:swap', scan);
 }());

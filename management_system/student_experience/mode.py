@@ -31,13 +31,6 @@ def is_management_student_view(user) -> bool:
     return role in {"admin", "staff"}
 
 
-def invalidate_student_experience_mode_cache() -> None:
-    try:
-        cache.delete(STUDENT_EXPERIENCE_SETTINGS_CACHE_KEY)
-    except Exception:
-        logger.warning("Could not invalidate the student experience mode cache.")
-
-
 def _global_settings() -> tuple[str, bool]:
     try:
         cached = cache.get(STUDENT_EXPERIENCE_SETTINGS_CACHE_KEY)
