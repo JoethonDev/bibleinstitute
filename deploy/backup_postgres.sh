@@ -29,6 +29,7 @@ DO_INIT=0
 DO_CHECK=0
 DRY_RUN=0
 NO_UPLOAD=0
+NO_ENCRYPT=0
 FORCE=0
 
 usage() {
@@ -47,6 +48,8 @@ Options:
   --check         Validate prerequisites, space and remote access. No backup.
   --dry-run       Print the plan without writing anything.
   --no-upload     Keep the chain local only. For drills; warns loudly.
+  --no-encrypt    Upload the compressed .tar.zst directly without age.
+                  This is the default when BACKUP_AGE_PUBLIC_KEY is empty.
   --force         Allow a second full or incremental on the same day.
   -h, --help      Show this help.
 
@@ -58,7 +61,7 @@ Environment (read from .compose.env, then .env; shell values win):
   BACKUP_R2_BUCKET            default lms-pg-backups
   BACKUP_RCLONE_REMOTE        default r2
   BACKUP_RCLONE_CONFIG        optional rclone config path
-  BACKUP_AGE_PUBLIC_KEY       age recipient (age1...); required to upload
+  BACKUP_AGE_PUBLIC_KEY       optional age recipient; empty means unencrypted upload
   BACKUP_PG_IMAGE             default postgres:18
   BACKUP_TIMEZONE             default Africa/Cairo
   BACKUP_ZSTD_LEVEL           default 19
@@ -68,8 +71,8 @@ Environment (read from .compose.env, then .env; shell values win):
 Layout under BACKUP_ROOT/pg18/chains/<chain_id>/:
   base/                 plain full backup (backup_manifest inside)
   incr_<date>/          plain incremental
-  base.tar.zst.age      encrypted upload artifact
-  incr_<date>.tar.zst.age
+  base.tar.zst          upload artifact (or .tar.zst.age with encryption)
+  incr_<date>.tar.zst
   chain.json            ordered chain metadata and row-count ranges
 USAGE
 }
@@ -83,6 +86,7 @@ while (($#)); do
         --check) DO_CHECK=1 ;;
         --dry-run) DRY_RUN=1 ;;
         --no-upload) NO_UPLOAD=1 ;;
+        --no-encrypt) NO_ENCRYPT=1 ;;
         --force) FORCE=1 ;;
         -h|--help) usage; exit 0 ;;
         *) die "Unknown option: $1 (use --help)" ;;
@@ -111,6 +115,11 @@ RCLONE_REMOTE="$(env_or BACKUP_RCLONE_REMOTE r2)"
 RCLONE_CONFIG="$(env_or BACKUP_RCLONE_CONFIG "")"
 PUSH_URL="$(env_or BACKUP_PUSH_URL "")"
 AGE_PUBLIC_KEY="$(env_or BACKUP_AGE_PUBLIC_KEY "")"
+if [[ -z "$AGE_PUBLIC_KEY" ]]; then
+    NO_ENCRYPT=1
+fi
+ARTIFACT_SUFFIX=".tar.zst"
+[[ "$NO_ENCRYPT" -eq 0 ]] && ARTIFACT_SUFFIX=".tar.zst.age"
 ZSTD_LEVEL="$(env_or BACKUP_ZSTD_LEVEL 19)"
 ZSTD_THREADS="$(env_or BACKUP_ZSTD_THREADS 2)"
 DB_USER="$(env_or POSTGRES_USER lms_user)"
@@ -217,10 +226,14 @@ EOF
 
 require_upload_tools() {
     [[ "$NO_UPLOAD" -eq 1 ]] && return 0
-    require_cmd age
     require_cmd rclone
     require_cmd zstd
-    [[ -n "$AGE_PUBLIC_KEY" ]] || die "BACKUP_AGE_PUBLIC_KEY is empty; set the age recipient or use --no-upload."
+    if [[ "$NO_ENCRYPT" -eq 1 ]]; then
+        warn "Encryption is disabled; backup artifacts are uploaded as plain .tar.zst."
+        return 0
+    fi
+    require_cmd age
+    [[ -n "$AGE_PUBLIC_KEY" ]] || die "BACKUP_AGE_PUBLIC_KEY is empty; set the age recipient or use --no-encrypt."
     [[ "$AGE_PUBLIC_KEY" == age1* ]] || die "BACKUP_AGE_PUBLIC_KEY does not look like an age recipient (age1...)."
 }
 
@@ -293,10 +306,6 @@ do_init() {
         info "Remote bucket reachable."
     else
         warn "No upload configured; the chain will be local only."
-    fi
-    if [[ -z "$AGE_PUBLIC_KEY" ]]; then
-        warn "BACKUP_AGE_PUBLIC_KEY is empty. Generate an age key OFF this server, then set the public key here."
-        warn "  age-keygen -o lms-backup-age.key   (keep the private key offline)"
     fi
     info "Init complete. Next: deploy/backup_postgres.sh --check, then a manual --full run."
 }
@@ -466,7 +475,7 @@ write_base_metadata() {
     local completed_at="$1" manifest_sha="$2" bytes="$3" before="$4" after="$5"
     CHAIN_ID="$CHAIN_ID" PG_VERSION="$PG_VERSION" BACKUP_TZ="$TZ" COMPLETED_AT="$completed_at" \
     MANIFEST_SHA="$manifest_sha" BYTES="$bytes" COUNTS_BEFORE="$before" COUNTS_AFTER="$after" \
-    DB_NAME="$DB_NAME" DB_USER="$DB_USER" \
+    DB_NAME="$DB_NAME" DB_USER="$DB_USER" ARTIFACT_SUFFIX="$ARTIFACT_SUFFIX" \
     "$PYTHON_BIN" - "$CHAIN_JSON" <<'PY'
 import json
 import os
@@ -487,7 +496,7 @@ data = {
         "completed_at": os.environ["COMPLETED_AT"],
         "bytes": int(os.environ["BYTES"]),
         "manifest_sha256": os.environ["MANIFEST_SHA"],
-        "artifact": "",
+        "artifact": "base" + os.environ["ARTIFACT_SUFFIX"],
         "artifact_sha256": "",
         "row_counts_before": json.loads(os.environ["COUNTS_BEFORE"]),
         "row_counts_after": json.loads(os.environ["COUNTS_AFTER"]),
@@ -504,6 +513,7 @@ append_incremental_metadata() {
     local date_key="$1" completed_at="$2" parent_sha="$3" manifest_sha="$4" bytes="$5" before="$6" after="$7"
     DATE_KEY="$date_key" COMPLETED_AT="$completed_at" PARENT_SHA="$parent_sha" \
     MANIFEST_SHA="$manifest_sha" BYTES="$bytes" COUNTS_BEFORE="$before" COUNTS_AFTER="$after" \
+    ARTIFACT_SUFFIX="$ARTIFACT_SUFFIX" \
     "$PYTHON_BIN" - "$CHAIN_JSON" <<'PY'
 import json
 import os
@@ -518,7 +528,7 @@ data.setdefault("incrementals", []).append({
     "parent_manifest_sha256": os.environ["PARENT_SHA"],
     "manifest_sha256": os.environ["MANIFEST_SHA"],
     "bytes": int(os.environ["BYTES"]),
-    "artifact": "",
+    "artifact": "incr_%s%s" % (os.environ["DATE_KEY"], os.environ["ARTIFACT_SUFFIX"]),
     "artifact_sha256": "",
     "row_counts_before": json.loads(os.environ["COUNTS_BEFORE"]),
     "row_counts_after": json.loads(os.environ["COUNTS_AFTER"]),
@@ -570,9 +580,15 @@ PY
 package_dir() {
     local src="$1" out="$2"
     mkdir -p "$(dirname "$out")"
-    tar -C "$src" -cf - . \
-        | zstd -"$ZSTD_LEVEL" -T"$ZSTD_THREADS" -q \
-        | age -r "$AGE_PUBLIC_KEY" -o "$out"
+    if [[ "$out" == *.age ]]; then
+        tar -C "$src" -cf - . \
+            | zstd -"$ZSTD_LEVEL" -T"$ZSTD_THREADS" -q \
+            | age -r "$AGE_PUBLIC_KEY" -o "$out"
+    else
+        tar -C "$src" -cf - . \
+            | zstd -"$ZSTD_LEVEL" -T"$ZSTD_THREADS" -q \
+            > "$out"
+    fi
     ( cd "$(dirname "$out")" && sha256sum "$(basename "$out")" > "$(basename "$out").sha256" )
 }
 
@@ -586,6 +602,14 @@ upload_chain() {
         || die "Could not upload $remote_prefix chain.json."
 
     while IFS='|' read -r kind date_key artifact sha; do
+        if [[ -z "$artifact" ]]; then
+            if [[ "$kind" == "base" ]]; then
+                artifact="base$ARTIFACT_SUFFIX"
+            else
+                artifact="incr_${date_key}$ARTIFACT_SUFFIX"
+            fi
+            set_artifact "$kind" "$date_key" "$artifact" ""
+        fi
         [[ -n "$artifact" ]] || die "chain.json has no artifact for $kind $date_key."
         if [[ "$kind" == "base" ]]; then
             source_dir="$chain_dir/base"

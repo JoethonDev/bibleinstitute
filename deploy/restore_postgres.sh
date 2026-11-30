@@ -41,7 +41,8 @@ Required:
 
 Options:
   --source local|r2|auto  Default auto: local if the chain exists, else R2.
-  --age-key-file FILE     Required for --source r2. Keep the private key offline.
+  --age-key-file FILE     Required only for encrypted (.age) R2 chains.
+                          Keep the private key offline.
   --container-name NAME   Default <target-volume>-pg.
   --reuse-volume          Remove an existing unused target volume first.
   --cleanup               Remove the restored container and volume after checks.
@@ -114,13 +115,15 @@ resolve_source() {
         CHAIN_DIR="$LOCAL_CHAIN"
     else
         require_cmd rclone
-        require_cmd age
-        [[ -n "$AGE_KEY_FILE" ]] || die "--age-key-file is required for --source r2."
-        [[ -r "$AGE_KEY_FILE" ]] || die "Age key file is not readable: $AGE_KEY_FILE"
-        local age_mode
-        age_mode="$(stat -c %a "$AGE_KEY_FILE" 2>/dev/null || echo unknown)"
-        if [[ "$age_mode" != "unknown" && "$age_mode" != "600" && "$age_mode" != "400" ]]; then
-            warn "Age key file mode is $age_mode; 600 is recommended."
+        require_cmd zstd
+        if [[ -n "$AGE_KEY_FILE" ]]; then
+            require_cmd age
+            [[ -r "$AGE_KEY_FILE" ]] || die "Age key file is not readable: $AGE_KEY_FILE"
+            local age_mode
+            age_mode="$(stat -c %a "$AGE_KEY_FILE" 2>/dev/null || echo unknown)"
+            if [[ "$age_mode" != "unknown" && "$age_mode" != "600" && "$age_mode" != "400" ]]; then
+                warn "Age key file mode is $age_mode; 600 is recommended."
+            fi
         fi
         CHAIN_DIR="$WORK_DIR/chain"
     fi
@@ -155,10 +158,17 @@ download_remote_chain() {
             target_dir="$CHAIN_DIR/incr_$date_key"
         fi
         mkdir -p "$target_dir"
-        info "Decrypting and extracting $artifact..."
-        age -d -i "$AGE_KEY_FILE" -o "$WORK_DIR/pieces/$artifact.tar" "$WORK_DIR/pieces/$artifact"
-        tar -xf "$WORK_DIR/pieces/$artifact.tar" -C "$target_dir"
-        rm -f "$WORK_DIR/pieces/$artifact.tar"
+        if [[ "$artifact" == *.age ]]; then
+            [[ -n "$AGE_KEY_FILE" ]] || die "Chain $CHAIN_ID is encrypted; pass --age-key-file."
+            require_cmd age
+            info "Decrypting and extracting $artifact..."
+            age -d -i "$AGE_KEY_FILE" -o "$WORK_DIR/pieces/$artifact.tar" "$WORK_DIR/pieces/$artifact"
+            tar -xf "$WORK_DIR/pieces/$artifact.tar" -C "$target_dir"
+            rm -f "$WORK_DIR/pieces/$artifact.tar"
+        else
+            info "Extracting $artifact..."
+            zstd -dc "$WORK_DIR/pieces/$artifact" | tar -xf - -C "$target_dir"
+        fi
     done < <(json_pieces "$WORK_DIR/chain.json")
     cp "$WORK_DIR/chain.json" "$CHAIN_DIR/chain.json"
 }
