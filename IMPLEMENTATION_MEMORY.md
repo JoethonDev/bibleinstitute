@@ -8,6 +8,12 @@ user could not read `PG_EXPORTER_DSN` and `setup_monitoring_stack.sh` refused
 to start. `write_env_key` now preserves the target file's owner before the
 atomic replace. Existing hosts: `sudo chown deploy:deploy .env .compose.env`.
 
+Follow-up: `compose.monitoring.yml` passed `--config.expand-env`, which
+Alertmanager v0.28.1 does not support, and the generated YAML kept literal
+`${...}` placeholders. Removed the flag; `setup_monitoring_stack.sh` now
+writes the actual values (single-quote YAML escaping for the SMTP password),
+sets the config to 600, and masks secrets in `--dry-run`.
+
 ## Exam reminder spacing and submission review CSS (30 November 2026)
 
 Two UI defects from round-trip verification:

@@ -86,7 +86,6 @@ services:
     command:
       - --config.file=/etc/alertmanager/alertmanager.yml
       - --storage.path=/alertmanager
-      - --config.expand-env
     env_file:
       - ${LMS_RUNTIME_DIR:-./runtime}/monitoring/alertmanager.env
     volumes:
