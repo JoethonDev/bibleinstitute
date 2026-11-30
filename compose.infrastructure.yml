@@ -190,9 +190,10 @@ networks:
     external: true
     name: lms_network
   # Shared with compose.monitoring.yml so Nginx can reach the monitoring
-  # containers by service name. Declared by name (not external) so a fresh
-  # install creates it before the monitoring stack starts.
+  # containers by service name. External: setup_infrastructure.sh creates it
+  # before Nginx starts, and the monitoring stack reuses it.
   lms_monitoring:
+    external: true
     name: lms_monitoring
   # Internal network connecting Dozzle to the socket proxy only. No gateway,
   # no host/public exposure; the socket proxy is never on lms_network.

@@ -196,6 +196,7 @@ services:
 
 networks:
   monitoring:
+    external: true
     name: lms_monitoring
   lms_network:
     external: true

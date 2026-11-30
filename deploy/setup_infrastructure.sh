@@ -170,6 +170,14 @@ else
     info "Created network '$NETWORK_NAME' ($LMS_NETWORK_SUBNET)."
 fi
 
+if docker network inspect lms_monitoring >/dev/null 2>&1; then
+    info "Network 'lms_monitoring' already exists."
+else
+    docker network create lms_monitoring >/dev/null \
+        || die "Failed to create network 'lms_monitoring'"
+    info "Created network 'lms_monitoring'."
+fi
+
 if docker volume inspect "$VOLUME_NAME" >/dev/null 2>&1; then
     info "Volume '$VOLUME_NAME' already exists."
 else
