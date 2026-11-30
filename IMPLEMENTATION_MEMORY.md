@@ -1,5 +1,16 @@
 # Current implementation handoff
 
+## Monitoring subdomains with basic auth (30 November 2026)
+
+`nginx/monitoring.conf` exposes `metrics`, `alerts` and `logs` under
+`bibleinstitute-eg.org` through the shared `lms_monitoring` network. Nginx
+joins that network in `compose.infrastructure.yml`; the monitoring ports stay
+bound to `127.0.0.1` for SSH tunnels. One `auth_basic` file at
+`nginx/auth/monitoring.htpasswd` protects all three hosts, and the existing
+Cloudflare origin guard still applies. DNS records must be proxied and the
+origin certificate must cover the three names. The hash file is gitignored;
+`setup_infrastructure.sh` creates the directory and warns when it is missing.
+
 ## Monitoring env ownership (30 November 2026)
 
 `enable_pg_stats.sh --apply` is run with sudo per the runbook. Its env writer

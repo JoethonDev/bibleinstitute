@@ -22,6 +22,8 @@ docs/ADMIN_UX_AND_ACADEMIC_WORKFLOW_HANDOFF.md
 .env.*
 !.env.example
 .compose.env
+# Monitoring basic-auth hash (generated on the host, never committed)
+nginx/auth/
 *.log
 *.pot
 *.pyc

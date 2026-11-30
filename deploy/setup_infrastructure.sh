@@ -214,6 +214,10 @@ KEY_FILE="$TLS_DIR/privkey.pem"
 if [[ -r "$CERT_FILE" && -r "$KEY_FILE" ]]; then
     info "TLS certificates found. Preparing Nginx runtime state..."
     mkdir -p -m 700 "$RUNTIME_DIR"
+    mkdir -p "$REPO_DIR/nginx/auth"
+    if [[ ! -f "$REPO_DIR/nginx/auth/monitoring.htpasswd" ]]; then
+        warn "Monitoring basic auth is not configured; create nginx/auth/monitoring.htpasswd."
+    fi
     ensure_cloudflare_ranges
     write_monitoring_server_config
     info "Generated Nginx monitoring host for https://${MONITORING_DOMAIN}/."
