@@ -1,5 +1,13 @@
 # Current implementation handoff
 
+## Monitoring env ownership (30 November 2026)
+
+`enable_pg_stats.sh --apply` is run with sudo per the runbook. Its env writer
+replaced `.env` and `.compose.env` with root-owned 600 files, so the deploy
+user could not read `PG_EXPORTER_DSN` and `setup_monitoring_stack.sh` refused
+to start. `write_env_key` now preserves the target file's owner before the
+atomic replace. Existing hosts: `sudo chown deploy:deploy .env .compose.env`.
+
 ## Exam reminder spacing and submission review CSS (30 November 2026)
 
 Two UI defects from round-trip verification:
