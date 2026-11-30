@@ -57,7 +57,7 @@ server {
     http2 on;
     server_name ${MONITORING_DOMAIN};
 
-    include /etc/nginx/runtime/nginx-cloudflare.conf;
+    if (\$origin_allowed = 0) { return 403; }
 
     access_log /dev/stdout lms_json;
 

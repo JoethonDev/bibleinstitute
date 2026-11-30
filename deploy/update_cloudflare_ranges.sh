@@ -5,9 +5,9 @@
 #
 # This never calls the Cloudflare API and never changes a Cloudflare setting.
 # It only fetches the two public text lists and rewrites the runtime Nginx
-# include used by nginx/default.conf:
-#   set_real_ip_from ...   (trusted client identity)
-#   allow ... / deny all   (origin access)
+# include used by nginx/nginx.conf (http context):
+#   set_real_ip_from ...        (trusted client identity)
+#   geo $realip_remote_addr ... (origin access, tested on the original peer)
 #
 # The runtime file is replaced atomically. A failed fetch or invalid list
 # leaves the last good file untouched.
@@ -119,7 +119,9 @@ OUTPUT="$(mktemp)"
 BACKUP=""
 cleanup() {
     rm -f "$INPUT" "$OUTPUT"
-    [[ -n "$BACKUP" && -f "$BACKUP" ]] && rm -f "$BACKUP"
+    if [[ -n "$BACKUP" && -f "$BACKUP" ]]; then
+        rm -f "$BACKUP"
+    fi
 }
 trap cleanup EXIT
 
@@ -164,17 +166,18 @@ lines = [
 for network in ipv4 + ipv6:
     lines.append("set_real_ip_from %s;" % network)
 lines += ["", "real_ip_header CF-Connecting-IP;", "real_ip_recursive on;", ""]
+lines.append("geo $realip_remote_addr $origin_allowed {")
+lines.append("    default 0;")
 for network in ipv4 + ipv6:
-    lines.append("allow %s;" % network)
+    lines.append("    %s 1;" % network)
 lines += [
     "",
-    "allow 127.0.0.1;",
-    "allow ::1;",
-    "allow 10.0.0.0/8;",
-    "allow 172.16.0.0/12;",
-    "allow 192.168.0.0/16;",
-    "",
-    "deny all;",
+    "    127.0.0.1 1;",
+    "    ::1 1;",
+    "    10.0.0.0/8 1;",
+    "    172.16.0.0/12 1;",
+    "    192.168.0.0/16 1;",
+    "}",
     "",
 ]
 with open(sys.argv[2], "w", encoding="utf-8", newline="\n") as handle:

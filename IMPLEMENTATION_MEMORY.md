@@ -1,5 +1,32 @@
 # Current implementation handoff
 
+## Nginx Cloudflare origin guard (30 November 2026)
+
+Incident: after the `nginx.conf`/`default.conf` refresh, every Cloudflare
+visitor received 403 `access forbidden by rule`. The runtime include enabled
+`real_ip_header CF-Connecting-IP`, so `$remote_addr` became the visitor; the
+`allow <cloudflare ranges> / deny all` list then tested that visitor address
+and denied it. Direct clients were denied as intended, but proxied clients
+were denied too.
+
+Fix: the runtime include is now http-context and keeps real_ip for logs and
+limits, but origin access uses `geo $realip_remote_addr $origin_allowed`.
+Every server block tests `if ($origin_allowed = 0) { return 403; }`, so the
+guard checks the original peer while `$remote_addr` stays the visitor.
+`nginx/nginx.conf` includes the runtime file at http level; `nginx/default.conf`
+and the monitoring template use the guard. `deploy/update_cloudflare_ranges.sh`
+generates the new shape; its cleanup trap no longer exits 1 on a missing
+backup.
+
+Verified: `nginx -t` with the new config; a trusted peer plus spoofed
+`CF-Connecting-IP` returns 301 (not 403); a peer outside the geo list returns
+403; the generator dry-run exits 0.
+
+Rollout on an existing host: pull, migrate any monitoring block that still
+includes `nginx-cloudflare.conf`, install `nginx/cloudflare-ranges.conf` as
+`runtime/nginx-cloudflare.conf`, `nginx -t` + reload, then rerun the app
+deploy. The weekly `lms-cf-ranges.timer` now regenerates the same shape.
+
 ## Student exam all-questions view (30 November 2026)
 
 Scope: new student theme only (`student_next/quiz.html`). The exam now opens
