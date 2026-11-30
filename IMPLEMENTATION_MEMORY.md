@@ -1,5 +1,38 @@
 # Current implementation handoff
 
+## Exam reminder spacing and submission review CSS (30 November 2026)
+
+Two UI defects from round-trip verification:
+
+- The student "Exam reminders" card on My learning has no page CSS. Added
+  `.sn-reminder-card` padding/margin and explicit eyebrow/h2/p margins in
+  `student_next.css`; the copy is no longer flush with the card edge.
+- HTMX navigation to an admin quiz submission showed the graded answer review
+  unstyled until a refresh. `quiz_review.css` was linked only in
+  `submission_detail.html`'s `{% block style %}`; an HTMX swap never reloads
+  `<head>`. The stylesheet now loads from `admin_panel.html` with the other
+  shell modules, and the child block/link was removed. No other admin template
+  uses `{% block style %}`.
+
+Changed files: `management_system/static/css/student_next.css`,
+`management_system/templates/admin_panel.html`,
+`management_system/templates/submission_detail.html`. No view, model,
+migration, or translated-string change.
+
+Verification: `manage.py check` clean; `audit_text_encoding` passed (1132
+files); a Playwright fixture using the real `student_next.css` measured 20 px
+top / 21 px inline card padding, 4 px eyebrow-heading, 5 px heading-copy and
+12 px copy-button gaps at 1400 px and 390 px; a second fixture using the real
+`admin_workspace.css` + `quiz_review.css` measured the review card at
+`padding: 15px 16px`, `border: 1px`, grade input `84px` and styled pills; a
+template check asserted one shell `quiz_review.css` link, no page-level block,
+and `hx-select="#page-region"` on the submission navigation trigger.
+
+Risk: the real HTMX swap was not exercised in a browser because no local
+PostgreSQL/app stack was running; the fix is verified at the template-load and
+stylesheet-render level. Next safe step: with Docker up, open a submission from
+the submissions table and confirm no refresh is needed.
+
 ## Nginx Cloudflare origin guard (30 November 2026)
 
 Incident: after the `nginx.conf`/`default.conf` refresh, every Cloudflare

@@ -312,7 +312,10 @@ route modules for exact names/payloads.
 - Admin static CSS: `static/css/admin_workspace.css` loads last on admin pages
   only and owns the `aw-*` tokens/components under the `body.aw-admin` theme
   owner (including overlays); `app_admin.css` keeps the legacy `ad-*` layer for
-  pages not yet converted. Shared `aw_*` partials provide avatar, status pill,
+  pages not yet converted. Stylesheets needed by an HTMX-navigable admin page
+  load from `admin_panel.html`, never from a child `{% block style %}`: a swap
+  never reloads `<head>`, so a page-level link only exists after a refresh.
+  `quiz_review.css` follows this rule for the submission detail. Shared `aw_*` partials provide avatar, status pill,
   page head, filter bar, empty state and the icon sprite. `.aw-workspace`
   (a.k.a. `#display-page`) fills the main column (`flex: 1 1 auto`), so a short
   page owns the area below its content instead of leaving a bare canvas band;

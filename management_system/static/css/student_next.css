@@ -1680,6 +1680,14 @@ body.sn-student .sn-quiz-shortcut > .sn-ico{ width: 16px; height: 16px; color: v
 }
 
 /* --------------------------------------------------------------------------
+   My learning - exam reminder
+   -------------------------------------------------------------------------- */
+body.sn-student .sn-reminder-card{ margin-bottom: 20px; padding: 16px 20px; }
+body.sn-student .sn-reminder-copy .sn-eyebrow{ margin-bottom: 4px; }
+body.sn-student .sn-reminder-copy h2{ margin: 0; font-family: var(--sn-display); font-size: 1.35rem; line-height: 1.2; }
+body.sn-student .sn-reminder-copy p{ margin: 5px 0 12px; color: var(--sn-muted); font-size: .82rem; }
+
+/* --------------------------------------------------------------------------
    My quizzes - grouped course index
    -------------------------------------------------------------------------- */
 body.sn-student .sn-quiz-groups{ display: flex; flex-direction: column; gap: 12px; }
