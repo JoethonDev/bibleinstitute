@@ -33,7 +33,11 @@ query performance are release requirements.
 The implementation target is:
 
 - Django 5.1.
-- PostgreSQL in Docker for local launch and verification.
+- Run the local application, PostgreSQL, Redis, Celery, Nginx and other project
+  runtime services in Docker. Run project checks that require those runtimes in
+  the matching container environment; do not connect them to existing or real
+  data volumes. Host-specific SSH, systemd and TLS checks belong on a disposable
+  Linux VM when the approved phase requires them.
 - Up to 10,000 students.
 - Approximately 350 lessons and 100 quizzes per academic year across three
   levels.
@@ -400,11 +404,13 @@ Strictly parse selection booleans/IDs, signed actor/view/scope and request/file
 limits before mutation. Storage keys and job/artifact IDs are not authorization;
 check both source and destination, including private application documents.
 
-Support both Cloudflare-proxied and direct VPS traffic. Accept forwarded client
-identity only from explicitly trusted ingress peers; overwrite the canonical
-identity toward Django and validate internal proxy trust there. Direct callers
-cannot spoof identity with CF/XFF/X-Real-IP headers. Keep one shared validated
-client-identity rule for existing limits and diagnostics.
+Public port 80/443 ingress is Cloudflare-only: Nginx allows the published
+Cloudflare ranges plus loopback/private health checks and refuses other direct
+clients. Accept forwarded client identity only from explicitly trusted ingress
+peers; overwrite the canonical identity toward Django and validate internal
+proxy trust there. Direct callers cannot spoof identity with CF/XFF/X-Real-IP
+headers. Keep one shared validated client-identity rule for existing limits
+and diagnostics.
 
 Browser sessions renew a 7-day lifetime at most once every rolling 24 hours.
 The accepted effective inactivity window is approximately 6-7 days. Ordinary

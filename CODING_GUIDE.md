@@ -180,9 +180,10 @@ existing copy units all-or-nothing. Do not change these because a task is async.
   invent zero/fail scores or rewrite promoted historical snapshots.
 - Check storage source and destination ownership; job IDs, key names and signed
   selections are not substitutes for actor/resource authorization.
-- Support Cloudflare and direct VPS traffic through validated ingress trust.
-  Never trust arbitrary CF/XFF/X-Real-IP headers. Use the same validated client
-  identity for existing limiters and diagnostics.
+- Public 80/443 ingress is Cloudflare-only: Nginx allows the published
+  Cloudflare ranges plus loopback/private health checks and refuses other direct
+  clients. Never trust arbitrary CF/XFF/X-Real-IP headers. Use the same
+  validated client identity for existing limiters and diagnostics.
 - Arabic defaults despite English browser/device settings. Explicit English
   persists per browser/device, with existing language mechanisms and no new
   account preference field. Keep translated errors, RTL/LTR and job/API language
@@ -204,6 +205,12 @@ existing copy units all-or-nothing. Do not change these because a task is async.
 No new unit suite or test_*.py modules. Approved test removal belongs to T01;
 retain focused audit, ORM, HTTP, browser, worker and migration verification.
 Do not disguise a replacement unit suite under a smoke filename.
+
+Run local application and supporting service runtimes (PostgreSQL, Redis,
+Celery, Nginx and related services) in Docker. Run checks that need these
+services in their matching container environment using an isolated disposable
+target. Do not attach validation to existing or real data volumes. Host-specific
+SSH, systemd and TLS checks use a disposable Linux VM when required by the phase.
 
 Choose the smallest meaningful checks, then integrate the complete change:
 

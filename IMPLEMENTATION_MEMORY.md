@@ -1,5 +1,2294 @@
 # Current implementation handoff
 
+## Student exam all-questions view (30 November 2026)
+
+Scope: new student theme only (`student_next/quiz.html`). The exam now opens
+with every question visible on one scrolling page. A two-button "All questions"
+/ "One at a time" switch above the first question changes the layout without a
+reload; the choice is remembered per browser in `localStorage` key
+`sn-exam-view` (default `all`). One-at-a-time keeps the existing single-card
+flow. Only students in exam mode see this; preview/review pages are unchanged.
+
+Behaviour:
+
+- All view: all cards visible, Previous/Next hidden, header shows
+  "Answered X of Y", the numbered card stays on desktop as a jump list and is
+  fully hidden at <=900 px; the card's "Current" legend entry is hidden too.
+- One view: existing behaviour (single card, pager, "Question X of Y",
+  numbered card and Current state).
+- Clicking a number in all view scrolls to and focuses that question; switching
+  to one view opens the last number selected. Submit, autosave, snapshot
+  restore and the all-answer validation are unchanged.
+- Removed the server-side `hidden` from non-first question cards so the default
+  all-question page works without JavaScript; the form starts with
+  `is-view-all` so the CSS matches the default before the deferred script runs.
+
+Review follow-up (security/performance/mobile layout):
+
+- No new server endpoint, data or trust boundary. Every question card was
+  already in the exam DOM (hidden after the first), so the all view discloses
+  nothing new. The stored value is normalized to `all`/`one`; localStorage
+  access is guarded, and no new HTML/URL sink was introduced.
+- The answered counter and number lookup are now incremental: O(n) on load,
+  O(1) per answer and per nav update, instead of rescanning all cards on every
+  keystroke. This matters at the `MAX_QUESTIONS` limit of 200.
+- The toggle is 40 px tall, wraps, and uses the existing global
+  `:focus-visible` outline. Screenshot review caught the mobile flex-shrink
+  regression from the new grid wrapper; `.sn-question-wrap` now takes
+  `width: 100%` at <=900 px so cards fill the column in both directions.
+- A 200-question, 4x-CPU-throttled mobile benchmark measured 0.505 s total
+  task / 0.239 s layout (typical 20-question quizzes are about a tenth of
+  that). A `content-visibility: auto` experiment cut it to 0.203 s / 0.090 s
+  but made far programmatic scroll jumps land up to 6,195 px off, so it was
+  not adopted.
+
+Changed files: `management_system/templates/student_next/quiz.html`,
+`management_system/templates/student_next/partials/quiz_questions.html`,
+`management_system/static/js/student_next/quiz.js`,
+`management_system/static/css/student_next.css`, Arabic catalog
+`locale/ar/LC_MESSAGES/django.{po,mo}`. No view, model or migration change.
+
+Verification:
+
+- Playwright/Chromium against the real `student_next.css`, `quiz.js` and
+  `quiz_runtime.js` on a minimal exam page: 33/33 checks covering default all,
+  answered header, restored snapshot answers, pager visibility, toggle and
+  persistence across reload, numbered-card jump/current handoff, mobile card
+  hidden in all and visible in one, and zero page errors.
+- Narrow-layout checks at 360 px and 390 px, English and Arabic RTL: 27/27
+  checks for no horizontal overflow, full-width question cards, 40 px toggle
+  targets, all/one question visibility, hidden/visible numbered card, visible
+  submit, no page errors. Desktop, mobile English and mobile Arabic screenshots
+  were inspected against the theme.
+- `manage.py check` clean; `makemigrations --check --dry-run` no changes;
+  both templates compile; `node --check` clean; CSS braces balanced;
+  `msgfmt -c` clean; catalog 0 fuzzy/0 untranslated; `audit_text_encoding`
+  1,174 files; `git diff --check` clean apart from the existing line-ending
+  warning.
+- `refresh_arabic_catalog` ran twice with a stable PO hash. New labels:
+  "All questions" = "كل الأسئلة", "One at a time" = "سؤال واحد في كل مرة",
+  "Question view" = "عرض الأسئلة". The refresh also filled four fuzzy entries
+  from the uncommitted content-cache/login-rate work and "IP address".
+
+Known risks: the refresh retains 19 question-mark msgstr entries in the
+uncommitted content-cache UI; they predate this change and were left untouched.
+A stored one-at-a-time choice can briefly show all cards before the deferred
+script applies on a slow device. At the 200-question maximum, the all view
+still lays out and paints every card on mobile; virtualization or
+`content-visibility` was rejected because it broke far scroll jumps.
+
+Next safe step: review the working-tree diff and, when deploying, run
+`collectstatic` (the derived asset version changes) and one real student exam
+on desktop and mobile.
+
+## Exam-page cache and top-of-file imports (28 November 2026)
+
+Scope: the last measured optimization target (the quiz GET page that pushed the
+150-lecture + 150-exam mixed run to a 10.1 s p99) plus the repository rule that
+application imports stay at the top of the module.
+
+Exam page:
+
+- `management_system/views.py` gained `_exam_question_payloads(quiz_id)`, which
+  caches `Question.serialize()` results per quiz under the content-cache topic
+  `exam-questions` (300 s). `take_exam` copies each payload, runs
+  `prepare_exam_question` on the copy (per-request item shuffle), strips the
+  five answer fields and shuffles the question order, so behaviour and answer
+  secrecy are unchanged.
+- Invalidation reuses the existing hooks: `Question.save/delete` and the quiz
+  question-removal action delete `exam-questions` as well as `quiz-questions`;
+  `content_cache.TOPICS` lists the new family so the superadmin page can clear
+  it.
+- Warm-cache measurement inside the load app container (20-question quiz, real
+  ORM path): 11 statements, zero `management_system_question` SELECTs, 24.2 ms
+  wall, 37 ms in-view, 19 ms template render. The first hit per Gunicorn
+  process compiles the legacy exam templates (2.5 s cold); subsequent hits are
+  the warm numbers.
+- A defect introduced while inserting the helper was caught by the first
+  profile: the edit split `@login_required` from `take_exam` and attached it to
+  the helper. The decorator is restored on `take_exam`; the profile now
+  returns 200 for a real student.
+
+Import hygiene (user instruction: no imports inside functions):
+
+- Hoisted to module top: `content_cache` in `models.py`/`views.py`,
+  `invalidate_student_experience_mode_cache` via the new
+  `student_experience/cache.py` (models cannot import `mode.py` directly
+  without a cycle), `login_lockout` helpers in `pwa_views.py`, `forms.py`,
+  `utils.network` in `pwa_views.py`/`web_push.py`, `can_view_jobs` in
+  `notification_views.py`, `TelegramMessage` in `student_notifications.py`,
+  `telegram.support`/`telegram_tasks` in `support_chat.py`,
+  `TelegramAccount`/`TelegramBotConfig`/`stored_token`/`telebot` in `tasks.py`,
+  `tasks.send_account_lock_alert`/`translation` in `login_lockout.py`,
+  `revoke_user_mobile_access` in `account_deletion.py`, `media_gate.period_seconds`
+  in `media_delivery.py`, `uuid` in `views.py` (the media drawer fragment used a
+  function-local `UUID`), `subprocess`/`tempfile` in the Arabic catalog command,
+  `redis`/`settings` in `learning_platform/celery.py`, and `Vapid`/`serialization`
+  in `learning_platform/settings.py`.
+- Remaining lazy imports, by design: the three `management_system` imports in
+  `learning_platform/celery.py` signal handlers (the module loads from
+  `learning_platform/__init__.py` before the Django app registry exists), and
+  the standalone `deploy/` and `load_tests/` scripts that import Django after
+  setting `sys.path`/`django.setup()`.
+- Verification: AST sweep over `management_system/` and `learning_platform/`
+  reports only those three; `manage.py check` clean; Ruff
+  F401/F811/F821/F841 clean on every touched module; the app container boots
+  and serves `/healthz/` 200.
+
+Load fixture state: the disposable stack is up as 6 workers x 2 threads with
+PostgreSQL/Redis/Celery/beat/nginx. `load_tests/k6/quiz-users.json` holds 440
+fresh level-2/3 users (excluding already-submitted ones) and
+`load_tests/k6/cookies.json` holds 746 app-created sessions.
+
+The k6 harness now has `KPI=strict` (aggregate p99 < 1500 ms, p95 < 1000 ms,
+every route p99 < 1500 ms, zero failed requests, 100% checks) and a
+`student_lifecycle` scenario covering courses, course, lesson, quiz hub, quiz
+attempt on the first iteration, notifications, calendar and profile. The final
+acceptance is two sequential 5-minute runs: 150 browse + 150 exam, then 300
+lifecycle VUs.
+
+Mixed-run results are recorded in `docs/pending/OPTIMIZATION_REPORT_2026-11-28.html`.
+The single consolidated final document is
+`docs/pending/FINAL_OPTIMIZATION_RESULT_2026-11-28.html` (configuration, proven
+numbers, the two 5-minute acceptance definitions and their invalid status).
+The 5-minute acceptance runs completed with **native k6** on the host (2 CPUs,
+4 GB monitor; the generator no longer ran inside the 8 GB Docker VM):
+browse 150 VUs 111.4 rps / p99 27.6 ms / 0 failed; quiz 150 VUs p99 202.8 ms /
+0 failed / 1,350 checks; lifecycle 300 VUs 1,048 rps / p99 1,017 ms / 0 failed /
+177,672 checks, every read route p99 < 1,400 ms. The lifecycle quiz-write routes
+measured p99 2.3-2.5 s, but the app log (2 s threshold) recorded no slow quiz
+handler, so that tail is the 2-CPU k6 generator. The engine failures were the
+8 GB WSL VM OOM-killing the k6 container (kernel OOM log). The stack is stopped;
+the `lms_load_pg` volume is kept. Results are in
+`docs/pending/FINAL_OPTIMIZATION_RESULT_2026-11-28.html`.
+
+## HTMX double Alpine initialization crash (28 November 2026)
+
+Reported: `Uncaught TypeError: Cannot convert undefined or null to object` in
+Alpine 3.13.3 when navigating the admin by HTMX (for example to a quiz
+submission); a full refresh of the same URL worked.
+
+Cause: Alpine 3.13.3 registers `initTree` as an on-added-nodes hook, so every
+node HTMX inserts (page region, OOB sidebar/mobile nav, Telegram panel, drawer
+body) is initialized once by Alpine's mutation observer. `admin_shell.js` and
+`student_next/shell.js` then called `Alpine.initTree()` on the same content.
+Each `x-for` initialization registers its own cleanup, so a double-initialized
+table column picker registered two cleanups and rendered its rows twice; on the
+next swap the second cleanup ran `Object.values(el._x_lookup)` after the first
+had deleted it and threw. Browser Back/Forward also restored duplicated rows.
+
+Fix: removed every redundant manual `Alpine.initTree()` call. `admin_shell.js`
+keeps `closeAdminMenu`, focus/scroll/animation and the chat-panel scroll; the
+drawer keeps `htmx.process` (HTMX attributes) and Alpine's observer binds the
+Alpine directives. `student_next/shell.js` keeps only the dismissed-alert
+restore on swap. No template, view, model or migration change.
+
+Verification: Playwright/Chromium harness with the real vendored htmx 4.0.0 and
+Alpine 3.13.3, the real `<meta htmx-config>` (`morphIgnore` `data-`, `x-`, `@`,
+`:`), the real `admin_shell.js`, an OOB sidebar and a column-picker `x-for`.
+HEAD: two component inits per render, four rendered column rows, two
+`Cannot convert undefined or null to object` page errors across forward/Back.
+Fixed: one init per render, two rows, no console/page errors, list and sidebar
+Alpine bindings still work after swaps, and Back/Forward restore correctly.
+`node --check` both files; `audit_text_encoding` 1158 files; `git diff --check`
+clean.
+
+Same-class follow-up fixes found by the repo-wide sweep:
+
+- `direct_upload.js` and `password_tools.js` listened for `htmx:afterSwap`, the
+  htmx 2/3 event name. htmx 4 only dispatches `htmx:after:swap`, so forms
+  inserted by an HTMX navigation never received the direct uploader or the
+  password generator. Both now listen for `htmx:after:swap`.
+- `direct_upload.js` and `gallery_lightbox.js` read `event.target`, which in
+  htmx 4 is the clicked source element, not the swapped region. Both now use
+  `event.detail.ctx.target` with a document fallback, so swapped upload forms,
+  password forms and gallery cells are enhanced.
+- Stale comments that named the removed `Alpine.initTree()` and the old
+  `afterSwap` event were corrected (`tableManager.js`, `lessonForm.js`).
+
+Audited and left unchanged because they already guard or use the htmx 4
+contract: the other `htmx:after:swap` handlers (`academic_setup`, `applications`,
+`application_analytics`, `city_select`, `country_select`, `media_status`,
+`scanner`, `student_banner`, `telegram_chat_pagination`, `calendar_day_sheet`,
+`lesson_media`) either use `ctx.target`, rebind idempotently through
+`data-*`-bound flags, or scan globally; every Alpine component/store registers
+inside `alpine:init`; `backgroundJobsMonitor` and `progressTracker` work as
+global function `x-data` references (verified in Alpine 3.13.3); no manual
+`Alpine.initTree()` call remains.
+
+Follow-up verification: Playwright/Chromium with real htmx 4, an HTMX
+navigation injecting an upload form, a password form and a gallery cell. HEAD:
+none bound (`directUploadBound`/`passwordTools`/`galleryBound` absent, lightbox
+stays closed). Fixed: all three bound, the password tool widget renders, and
+the lightbox opens with media. `node --check` on all changed scripts;
+`audit_text_encoding` 1162 files; `git diff --check` only the repository's
+existing line-ending warnings.
+
+Risk: browser-verified against the vendored runtimes but not against the
+running instance (no database in this environment). Deploy requires
+`collectstatic`; the derived `STATIC_ASSET_VERSION` changes with the file
+mtime, so clients pick up the new scripts.
+
+## Infrastructure programme tooling (28 November 2026)
+
+Status: Phases 2, 3, 4, 5, 7, 8 and the Phase 6/9 harness are implemented in
+the working tree (commit `591cfe3` plus this unit's uncommitted files). Phase 1
+(TLS renewal) was rejected by the user because certificates come from
+Cloudflare. Phase 10 Task 4 is deferred. No production host, provider, database
+or migration was touched; nothing is pushed.
+
+Added, all local/operator-run:
+
+- Phase 2: `deploy/pg_backup_lib.sh`, `backup_postgres.sh`,
+  `restore_postgres.sh`, `install_backup_timer.sh`. Weekly full + daily
+  incremental K2 chains, age encryption, two local and two remote chains,
+  restore drill, and sanitized status metrics to `BACKUP_PUSH_URL`. Chain
+  mechanics were proved on a real `postgres:18` container: full -> incremental
+  -> `pg_combinebackup` -> `pg_verifybackup` -> start -> 5500 rows.
+- Phase 3: `nginx/nginx.conf`, rewritten `default.conf` + `proxy_params.conf`,
+  `cloudflare-ranges.conf` and `update_cloudflare_ranges.sh`. Cloudflare-only
+  ingress with loopback health allowance, JSON logs, request id, rate limits,
+  upstream keepalive with `resolve`, 60 s timeouts and the 30 MB body cap.
+  `nginx -t` passes in `nginx:1.27.5-alpine`; the live range list is 15 IPv4 +
+  7 IPv6.
+- Phase 4: `compose.monitoring.yml`, `monitoring/alloy/config.alloy`,
+  `monitoring/vmalert/alerts.yml`, `deploy/enable_pg_stats.sh`,
+  `deploy/setup_monitoring_stack.sh`. VictoriaMetrics/VictoriaLogs/vmalert/
+  Alertmanager/Alloy/exporters/cAdvisor, loopback-only UIs, one alert route from
+  available email/Telegram credentials. Alloy `validate` passes.
+- Phase 5: approved CPU/memory shares and limits in both compose files; Postgres
+  at 2.5 CPU/1024 shares/512M shm.
+- Phase 7: read-only `management_system/management/commands/check_edge_rules.py`
+  compares the live transform/firewall entrypoints with the committed pair.
+- Phase 8: `upload_limit_rows()` in `direct_uploads.py` is the one server-owned
+  upload table, rendered on Media -> Upload files with nine purposes; four
+  Arabic catalog entries compiled.
+- Phase 6/9 harness, this unit: `load_tests/preflight.py` (env/marker guard, no
+  Django import), `load_tests/compose.load.yml` (disposable PG18 + Redis + an
+  `app` matrix profile built from this repo), `load_tests/.env.example`,
+  `load_tests/init/01-marker.sql`, `load_tests/k6/{config.js,lib/auth.js,
+  scenarios.js,README.md}`, `load_tests/run_matrix.py` (workers x threads cells,
+  k6 in `grafana/k6:0.57.0`, health gate, data reconcile, hashed report),
+  `load_tests/reconcile_load_data.py` (persisted-data oracle) and
+  `load_tests/smoke/phase09_query_audit.py` (EXPLAIN ANALYZE + repeated-SQL
+  audit). `.gitignore` excludes `load_tests/.env`, `users.json` and reports.
+
+Verification performed in this unit:
+
+- Built `lms-load-app:local` from the current tree and ran the load stack.
+- `load_tests/preflight.py`: passes with the marker
+  (`lms-load-disposable:v1`, 2026-11-28 09:18:02+00) and refuses a missing
+  `--confirm-disposable`, a `lms`/`postgres` database and user, a non-allowlisted
+  host, a production domain or secret, and provider keys.
+- Seeder on the compose stack: 250 offerings, 2000 lessons, 2250 quizzes, 65000
+  questions, 100 students, sample offerings/quizzes/lessons per level, committed
+  gate token pair. `reconcile_load_data.py` clean (102 users, 275 enrollments,
+  15 grades, 300 answers, 60 progress rows, zero violations).
+- Matrix smoke cell w3-t4, 3 VUs, 15 s: k6 passed, p95 11.8 ms, 5.8 req/s,
+  reconcile clean. This validates the runner, network alias, CSRF/session path
+  and the oracle, not capacity.
+- `phase09_query_audit.py --counts` on the seeded DB: all EXPLAIN paths under
+  0.3 ms; student pages return 200 with 13 (courses), 7 (course), 8 (lesson) and
+  14 (quiz) statements and zero normalized statements repeated four or more
+  times. The guard also refused a non-`lms_load_*` database in a real run.
+
+Heavy run (28 November 2026, same 4-vCPU stack, no Docker limit change,
+native Windows k6, 100,002 students):
+
+- Calibration at 3 x 4: 20/50/100/150/200 VUs passed gold (45.6 to 380 RPS,
+  p95 16 to 355 ms); 300 VUs kept 391 RPS but p95 rose to 1.83 s (gold fail).
+- Ten-cell matrix at 200 VUs: 4 workers x 2 threads won at 408.4 RPS, p95
+  208 ms, p99 1.45 s. 6 x 2 reached 402.6 RPS; 2 x 8 failed gold at p95 1.23 s.
+- Peak at 250 VUs, 4 x 2: 437 RPS, p95 825 ms, p99 2.26 s; one repeat missed a
+  gold route gate, so 250 is past the knee.
+- Quiz at 50 VUs (targeted active pool): 500/500 checks, p95 117 ms, p99 1.55 s;
+  three quiz runs added 138 grades and 2,760 answers; reconcile zero violations.
+- Media and heartbeat-abuse scenarios have no valid numbers: no local HLS
+  fixture, so start-session and heartbeat never ran. The harness now gates on
+  failed checks (a previous media run passed with 33,300 failed checks) and
+  sleeps on fixture failure instead of hot-looping.
+- Query audit at 100k: courses 13, course 7, lesson 8, quiz 11 statements, no
+  repeated SQL; `online_attendance_batch` is the expensive report query at
+  57.8 ms / 4,389 shared buffers.
+- Report: `docs/pending/LOAD_TEST_REPORT_2026-11-28.html` (ignored), with three
+  measured sequence diagrams, calibration/matrix/peak tables, the sweet spot and
+  the Phase 9/10 pain-point list.
+
+Decisions and invariants: load targets must be `lms_load_*` on an allowlisted
+local host with the harness marker; Secure cookies are off only because the
+harness is plain HTTP loopback; k6's exit status is the gate; the reconcile
+oracle is independent of the request path; failed cells and failed repeats are
+kept in the report.
+
+Remaining: the VPS re-measurement of the winning cell (4 x 2) and Phases 2/3/4/7
+execution (backup, ingress, monitoring, edge check), the local HLS fixture for
+the media/heartbeat-abuse scenarios, PG/k6 telemetry per matrix cell, the
+fresh-VM recovery drill, and Phase 10 operator evidence (48 h and real
+provider/device checks). No claim of programme completion while those are open.
+
+Next safe step: run the 4 x 2 cell at 200 VUs on the VPS, record PG connections,
+CPU and the p99 tail, then execute the Phase 2/3/4 checklist there. Do not
+change the 3 x 4 production default from PC numbers alone.
+
+## Final independent reviews applied (27 November 2026)
+
+Four independent read-only reviews covered the whole implementation:
+authorisation/security (applied earlier), academic/data correctness,
+jobs/performance/APIs, and UI/i18n/deploy/maintainability. Every confirmed
+finding is fixed in the working tree; nothing is staged, committed, pushed or
+deployed.
+
+Academic/data fixes:
+
+- Partial-failure promotion repeats the failed courses at the source level in
+  the destination year (`_failed_destination_offerings`) while the normal
+  enrollment still advances. Preloaded offering facts are reused; only missing
+  courses are queried.
+- Promotion re-reads the active year under `lock_academic_transition`; if it
+  changed after chunk facts were loaded, the facts are reloaded so destination
+  scopes, payments and offerings match the fresh year.
+- `build_course_context` accepts `lesson_detail_ids`; the lesson page passes
+  the current lesson, so lessons after page 1 show real progress. Offline
+  students get per-lesson progress, while their course ring still prefers
+  attendance.
+- Attendance `scanned`/`complete`/`incomplete` membership uses the complete
+  entrance/exit pair; display-only source/action filters no longer change it.
+- `unpack_quiz_form` ignores a posted `total_grade` and always computes it from
+  the question grades.
+
+UI/i18n/deploy fixes:
+
+- `DeleteCourse`, `DeleteLesson` and `DeleteQuiz` return the existing 409
+  message on `ProtectedError` for DELETE as well as POST.
+- Staff no longer see delete/deactivate controls, the bulk delete bar or the
+  View Submissions button; they follow `caps.delete_content`/`caps.grade`.
+- Academic setup write buttons, modals, activate/edit/delete and weekday forms
+  follow `caps.manage_academic_setup`; the calendar Add Holiday/Meeting modals
+  follow `can_manage_holidays`/`can_edit_meetings`.
+- The rail logo links to the actor's first permitted section. The install-app
+  page shows the student offline library only to students through
+  `has_active_role(request.user, ("student",))`.
+- Notification history is reachable by Admin and Staff through the
+  announcements capability; Background jobs stays Super-Admin-only.
+- `refresh_arabic_catalog` now passes `locale=["ar"]`, dedupes by
+  `(msgctxt, msgid)` before msgmerge, preserves the reviewed translation of an
+  unchanged key, extracts JavaScript `gettext` strings with xgettext (Django
+  reads JS as Python in the django domain), skips `.min.js` bundles, and keeps
+  single-`%` runtime twins of `%%` template labels without the python-format
+  flag. It no longer restores arbitrary catalog entries by substring (the old
+  `function` resurrection path), does not approve fuzzy guesses (new fuzzy
+  entries stay flagged for review; the command stops with `CommandError` until
+  they are translated), parses escaped quotes inside PO strings,
+  keeps the header stable and writes normalized blocks (byte-idempotent). The
+  missing JavaScript and Python strings are translated. The catalog is 3607
+  entries, 0 fuzzy, 0 untranslated, no duplicate msgids, `msgfmt -c` clean; a
+  fresh extraction matches it exactly and two runs are byte-identical. The
+  junk `locale/a` and `locale/r` directories from the old `locale="ar"` call
+  are deleted.
+
+Jobs/performance/API fixes:
+
+- Media cleanup recovery matches `public_id`, not pk, when it dispatches a
+  recovered cleanup.
+- Lesson link reads share the one `parse_lesson_links` cluster.
+- Gallery zip entries stream to bounded temp files instead of buffering each
+  entry.
+- Browser push scan/claim honours `subscription.enabled_at`.
+- Media recovery consults the worker liveness key before waiting out the
+  heartbeat grace.
+- Direct-upload finalize publishes inside the storage-lock transaction and
+  deletes its final object when the status write fails; staging deletion runs
+  on commit.
+
+Residual gaps closed after the reports:
+
+- Manifest rename is now copy -> record rewrite -> delete. `R2Manager`
+  `copy_m3u8_with_segments` copies every child and the rewritten manifest and
+  returns the old children; `delete_m3u8_originals` removes them only after
+  `_execute_file_rename` has rewritten references and committed the deleting
+  cursor. A crash mid-copy resumes idempotently, and a failed reference write
+  keeps the old files. `batch4_jobs.py` now has three manifest-order checks
+  (49/49).
+- Direct-upload finalize reserves the exact `final_key` in a committed
+  transaction before publishing, holds the capability row across the publish,
+  reuses the reserved key on retry, and deletes a previously reserved final
+  object on cancel, expiry and purge. A hard crash leaves a PENDING row naming
+  the object, so the sweep can remove it and a retry publishes exactly once.
+  A concurrent terminal failure does not delete a shared reserved key; the
+  FAILED row keeps it tracked for the bounded purge, and the purge deletes
+  objects before rows so an empty pending sweep cannot strand bytes. A
+  concurrent finalize that loses the reservation re-checks FINALIZED and
+  returns the winner's key. `phase08_direct_uploads.py` cases 11a-11e prove the
+  crash, sweep, retry, purge-only and failed-delete paths; the phase08 smoke
+  passes 16/16 and signup upload 8/8 on a fresh disposable database.
+- The Arabic catalog command now keys entries by `(msgctxt, msgid)`, preserves
+  contextual translations, extracts `msgctxt` blocks, deletes the stale `.mo`
+  before compiling, and passes `locale=["ar"]` to `compilemessages` (the
+  string form iterated to junk locales). The `Offline`/`Completed` ambiguity
+  is resolved by context: plain `Offline` is "حضوري", student navigation is
+  "دون اتصال", progress `Completed` is "مكتمل". Catalog: 3607 entries, 0
+  duplicates, 0 fuzzy/untranslated; a fresh post-fix extraction matches it
+  exactly (0 missing, 0 extra).
+- Protected course/lesson/quiz delete uses one `ProtectedDeleteMixin` for both
+  Django paths (POST `form_valid` and DELETE) and returns the existing 409.
+  `FormBase.form_valid` now writes the success message only after the operation
+  succeeds, so a refused POST leaves no false toast; delete classes also carry
+  the `delete` action label. `protected_academic_delete.py` exercises both
+  methods and the message storage and passes 12/12 on a disposable
+  `protected_delete` database.
+- Lesson and quiz dashboards now return the existing 400 contract
+  (`No active academic year is configured.`) when no year is active instead
+  of raising `DoesNotExist` and returning 500.
+
+Verification on the disposable PostgreSQL/Redis at leaf `0144`: 12 durable
+smokes - Batch 1 34/34, 2 29/29, 3 23/23, 4 49/49, 5 14/14, 6 20/20,
+7 24/24, 8 123/123, 9 21/21, 9-review 11/11, 10 36/36, 11 33/33 (417 checks).
+Protected delete 12/12 on its own disposable database. Phase 8 direct upload
+16/16 and signup upload 8/8 on a fresh disposable database. Review probes:
+academic UI 29/29; UI controls 9/9; storage race 24/24; manifest order 67
+assertions; business 35/36 where the only failure is the superseded
+"source-level offering does not unblock" assertion - promotion now succeeds as
+intended; cleanup recovery 1/1. `manage.py check` clean;
+`makemigrations --check` no changes; 989-file encoding audit; 235/235
+templates; Ruff F-checks; `msgfmt -c`; no fuzzy/untranslated or duplicate
+msgids; the Django 5.1.4 target image passes `check` and
+`makemigrations --check`; `git diff --check` has only line-ending warnings.
+No new migration is required by these fixes; the release set stays `0135`-
+`0144`.
+
+Post-fix independent review verdicts:
+
+- Storage/upload review: found the purge-only byte leak and the concurrent
+  finalize "expired" race; both are fixed. Final recheck: no new defect;
+  race probe 24/24, manifest-order probe 67 assertions, phase08 direct upload
+  16/16.
+- Auth/UI/academic review: found the false success toast on a refused
+  protected POST; fixed. Final recheck: no new protected-delete defect;
+  protected delete 12/12, role route matrix 123/123, UI probes 29/29 and 9/9,
+  partial-failure probe 38/38, business probe 35/36 (one superseded assertion).
+- Catalog/i18n review: found fuzzy approval, `.min.js` resurrection, escaped
+  quote parsing and non-idempotent writes; all fixed. Final recheck: no new
+  defect; fresh extraction matches exactly, two runs are byte-identical,
+  3607 entries, 0 duplicates/fuzzy/untranslated, all 114 JavaScript strings
+  resolve in Arabic, quoted/minified/fuzzy probes behave correctly.
+- The final full suite remains 417 checks green; protected delete 12/12 and
+  phase08 direct upload 16/16 on their disposable databases. No reviewer left
+  a confirmed finding open.
+
+Next safe step: release-window checks (apply `0135`-`0144`, rerun
+`deploy/setup_env.sh`, `collectstatic`, blue/green deploy), then confirm the
+media-gate drift check and one real student/lesson/quiz path. Live providers,
+a real browser pass and production-scale `EXPLAIN` remain unverified.
+
+## Whole fix plan complete (27 November 2026)
+
+All 152 approved findings in `docs/current/FULL_APP_FIX_PLAN_2026-11-26.html`
+are implemented across Batches 1-11, each smoke-verified and each carrying an
+independent read-only review with applied review fixes. The four
+declined findings (SEC-01, SEC-11, SEC-14, JOB-13) remain declined. No
+migration was applied outside the disposable PostgreSQL at
+`127.0.0.1:15435` (leaf `0144`).
+
+Verification: 12 durable smokes on that disposable database - Batch 1 34/34,
+2 29/29, 3 23/23, 4 49/49, 5 14/14, 6 20/20, 7 24/24, 8 123/123, 9 21/21,
+9-review 11/11, 10 36/36, 11 33/33 (417 checks). `manage.py check` clean;
+`makemigrations --check` no changes; 989-file encoding audit clean; Arabic
+catalog compiles with no fuzzy/untranslated entries; 235 templates compile;
+all six stylesheets parse with balanced braces; Ruff F-checks, Node syntax
+checks and `git diff --check` clean. Nothing is staged, committed, pushed or
+deployed.
+
+Release window: apply migrations `0135`-`0144`, rerun `deploy/setup_env.sh`
+(the per-service worker env files and `POSTGRES_PASSWORD` are required), run
+`collectstatic`, deploy blue/green, then confirm the media-gate drift check
+and one real student/lesson/quiz/notification path. Live provider calls, a
+real browser pass and production-scale `EXPLAIN` remain unverified here.
+The Part 1 role matrix is now enforced by one capability map
+(`utils/decorators.py`) and checked by an HTTP route matrix for all five roles.
+`management_system/management/commands/refresh_arabic_catalog.py` keeps the
+JS, percent and `msgctxt` catalog entries on future refreshes. Both single-file
+and m3u8 manifest renames copy, rewrite references and only then delete the old
+object, so a reference failure never points at deleted bytes. `manage.py check`
+and the Batch 8 route matrix also pass inside the Django 5.1.4 target image.
+Known documentation drift: `docs/reference/MODULE_MAP.md` is generated and may
+still list removed helpers; regenerate it when the reference docs are rebuilt.
+
+## Batch 11 - maintainability (27 November 2026)
+
+Status: 14 of 14 implemented, independently reviewed and smoke-verified.
+Plan: `docs/current/FULL_APP_FIX_PLAN_2026-11-26.html`.
+
+Review fixes (same unit): `iter_lesson_links` keeps the raw JSON index for the
+lesson page and the mobile media payload, so a malformed entry earlier in the
+list cannot shift later valid parts; content QA inspects the raw list and can
+flag non-mapping entries again; the single-submission CSV uses the shared
+filename sanitizer; the mobile course payload reports `management` for
+admin/staff instead of `exceptional`; the now-unused `check_role_permission`
+helper is deleted; the evaluation-export filename uses the one sanitizer; and a
+calendar comment names the current header builder.
+
+- MAINT-01: `utils.helpers.parse_lesson_links(raw)` is the one display-path
+  reader of `Lesson.links`; it returns only mapping entries and never raises on
+  an empty, non-list or malformed payload. The student lesson page (the
+  unguarded `json.loads`), HLS segment parsing, progress part names, student
+  data, content QA, Telegram lesson/notification links and the media read paths
+  all use it. Cleanup and reference-rewrite paths keep their explicit
+  fail-closed parsing because reading a bad row as "no links" there could
+  delete or rewrite media that is still referenced.
+- MAINT-02: one `_cancel_pending_deliveries` backs both lesson and quiz
+  cancellation and now also skips queued `WebPushDelivery` rows, so
+  unpublishing leaves no browser-push delivery queued forever.
+- MAINT-03: `academic_access.offering_access_annotations` +
+  `offering_access_kind` are the one access vocabulary
+  (management/current/historical/targeted/exceptional) for the legacy courses
+  page, the new learning shell and the student/mobile course payload. A
+  completed enrollment in the active year is "historical" in every shell now;
+  the legacy pill branch treats targeted like exceptional (unchanged visual).
+- MAINT-05: `AdminPermissionView`, `render_dashboard` and the decorators never
+  fetch the request user by username; they use `request.user`.
+- MAINT-07: `quiz_grading.regrade_submission(grade, corrections)` owns the
+  manual-correction write and the "sum of non-removed submission grades"
+  total; `submission_user` keeps its locks/validation and calls it.
+- MAINT-08: `media_processing.media_jobs_visible_to` filters with the same
+  `job_is_visible_to` rule; the status list, jobs list and drawer lookup use
+  the shared predicate.
+- MAINT-09: `render_dashboard`'s docstring is the first statement and its
+  duplicate management gate is gone (callers keep `capability_required`).
+- MAINT-10: both context processors log their fallback with an event and still
+  degrade to the empty result.
+- MAINT-11: `calendar_grid.weekday_header_labels(firstweekday)` is the one
+  header builder; admin uses Monday-first, the student shell Sunday-first with
+  the same `firstweekday` as its grid, so labels cannot drift from columns.
+- MAINT-12: `urls.py` imports the 154 view callables it routes explicitly
+  instead of `from management_system.views import *`.
+- MAINT-13: closed by the approved plan ("keep the four lint-edited migrations
+  as they are"); no further rewrite.
+- MAINT-14: `job_monitor.progress_percent`/`progress_label` replace the three
+  copy-pasted percent rules and three label copies in the projections.
+- MAINT-15: `utils.helpers.safe_download_filename` is the ASCII filename
+  segment for CSV/XLSX/PDF exports and the PWA document name; the two private
+  sanitizers (`csv_export`, `pwa_views`) are deleted.
+- MAINT-16: the student quiz window labels use the canonical
+  `utils.timezones.format_human_datetime`, matching the quiz index and
+  notifications.
+
+Verification: `load_tests/smoke/batch11_maintainability.py` 33/33 (source
+contracts for every item plus runtime: parser edge cases and raw-index
+alignment, Monday/Sunday header order, ASCII filename rules,
+current/historical/targeted/management access kinds through real ORM
+annotations, a legacy `/courses/` render showing the canonical `Historical`
+label, the manual-correction total, and the mobile/web malformed-links
+indexes). All earlier smokes green on the same disposable database
+(Batch 1 34/34, 2 29/29, 3 23/23, 4 45/45, 5 14/14, 6 20/20, 7 24/24, 8 5/5,
+9 21/21, 9-review 11/11, 10 35/35). `manage.py check` clean; no migration drift;
+988-file encoding audit clean; 235 templates compile; `git diff --check`
+clean. No migration.
+
+Changed files: `academic_access.py`, `student_notifications.py`,
+`calendar_grid.py`, `job_monitor.py`, `media_processing.py`, `quiz_grading.py`,
+`context_processors.py`, `views.py`, `urls.py`, `pwa_views.py`,
+`content_qa.py`, `evaluation_export.py`, `utils/decorators.py`,
+`student_experience/{learning,lesson,quiz,calendar}.py`,
+`utils/{helpers,csv_export,student_data}.py`, `utils/hls_parser.py`,
+`utils/r2_references.py` (read path), `telegram_tasks.py`,
+`telegram/notifications.py`, `grade_matrix.py`, `report_export.py`,
+`templates/course_view.html`,
+`templates/partials/calendar_month_grid.html`, `project_memory.md`, and the
+smoke `load_tests/smoke/batch11_maintainability.py`.
+
+Next safe step: release-window checks (apply migrations `0138`-`0144`, rerun
+`deploy/setup_env.sh`, collectstatic, blue/green deploy) and live provider
+verification; the whole fix plan is implemented.
+
+## Batch 10 - dead code (27 November 2026)
+
+Status: 19 of 19 implemented, independently reviewed and smoke-verified.
+Plan: `docs/current/FULL_APP_FIX_PLAN_2026-11-26.html`.
+
+Review fixes (same unit): the first catalog pass was reverted after the review
+proved it had dropped 60 JavaScript `gettext` strings and six template labels
+containing `%` (Django extracts those as `%%`); the catalog was rebuilt from the
+HEAD set with a source-presence filter (4457 -> 3790 entries), every used
+string verified at runtime in Arabic, and the doubled-`%%` labels mapped back to
+their runtime single-`%` form. The CSS pass had been based on the deployed
+image's older stylesheet, which predated the quiz hub; the 47-line quiz-hub
+block (groups, rows, shortcuts and their two media queries) was restored from
+HEAD, and a whole-HEAD live-selector audit now reports zero missing live rules
+in all four stylesheets. The app-release validation branch again returns before
+the upload check, and a page-two next quiz now carries its detail URL.
+
+- DEAD-01: the Arabic catalog was rebuilt from the HEAD set and pruned with a
+  source-presence filter over every template, script and Python module
+  (4457 -> 3790 active msgids, 667 dead entries removed), 16 fuzzy/stale
+  entries were translated, and `django.mo` was recompiled.
+  `msgattrib --untranslated` and `--only-fuzzy` are empty; `msgfmt -c` passes;
+  the JS and `%` labels resolve in Arabic at runtime. A future catalog refresh
+  must extract the JavaScript strings and map Django's doubled `%%` template
+  labels back to their single-`%` runtime form; a plain
+  `makemessages -e html,py,js` drops both classes again.
+- DEAD-02/03/04/05: 409 top-level rules were removed from the four app
+  stylesheets after a reference scan over every template, script and Python
+  module (and the local prototype, which stays intact). Selector lists were
+  trimmed per selector, never per rule; a rule-by-rule check confirms every
+  surviving rule has exactly its live selectors and identical declarations.
+  `app_admin.css` 1763 -> 607 lines, `student_next.css` 1779 -> 1699 (the
+  47-line quiz-hub block was restored after review), `app.css` 2223 -> 1825,
+  `app_student.css` 2478 -> 2103. No dynamic class family (`--`/`__`) or
+  prototype class was removed, and no live HEAD selector is missing from any
+  of the four files.
+- DEAD-06/07: the orphan `student_proposal.css` and `templates/index.html` were
+  deleted (no Python, template, URL or asset reference).
+- DEAD-09/10/11/12/13/14/15/16/17/18/19: removed the ignored
+  `report_enrollments(course_offering_id)` parameter (and its call arguments),
+  `login_required_with_permission`, `progress_merge.merge_ranges`,
+  `helpers.format_file_size`, `storage_operations.get_file_metadata`,
+  `QuizTypeForm`, `SESSION_APPLICANT_METADATA_KEY`,
+  `purpose_limits_for_template`, the two dead media enqueue helpers, five dead
+  limit/flag constants, both Telegram role tables and the two dead settings
+  (`WEB_PUSH_MAX_ATTEMPTS`, `MEDIA_SUCCESSFUL_JOB_RETENTION_DAYS`) with their
+  `.env.example`/Compose lines.
+- DEAD-20: removed the dead command-palette `rerender()`, the unused
+  `extra_head`/`page_class` blocks in the student shell (no child overrides
+  them), six unused `Role`/`Course`/`PromotionFormula`/`Question` helpers, the
+  unused `actor` parameter of `_pending_applications_queue`, the unused
+  `quiz_types` parameter of the evaluation export schema, and one duplicate
+  redirect in the app-release view.
+
+Verification: `load_tests/smoke/batch10_dead.py` 35/35 (symbol and file
+absence, stylesheet balance and dead-rule removal, Arabic typography retained,
+catalog clean, templates compile). Batch 1-9 smokes all green on the same
+disposable database (Batch 1 34/34, 2 29/29, 3 23/23, 4 45/45, 5 14/14,
+6 20/20, 7 24/24, 8 5/5, 9 21/21 and the 11/11 Batch 9 review smoke).
+`manage.py check` clean; no migration drift; 991-file encoding audit clean;
+`node --check command_palette.js`; 235 templates compile; all six stylesheets
+parse with zero errors; `git diff --check` clean. No migration.
+
+Changed files: `management_system/views.py`, `portal_views.py`,
+`admin_today.py`, `evaluation_export.py`, `models.py`, `forms.py`,
+`utils/decorators.py`, `utils/helpers.py`, `utils/reports.py`,
+`utils/progress_merge.py`, `utils/storage_operations.py`,
+`direct_uploads.py`, `direct_upload_views.py`, `legacy_user_import.py`,
+`web_push.py`, `media_gate.py`, `media_tasks.py`, `telegram/policy.py`,
+`telegram/support.py`, `learning_platform/settings.py`, `.env.example`,
+`compose.application.yml`, `static/js/command_palette.js`,
+`static/css/app_admin.css`, `app.css`, `app_student.css`, `student_next.css`,
+`templates/student_next/base.html`, the deleted `static/css/student_proposal.css`
+and `templates/index.html`, Arabic catalog, and the smoke
+`load_tests/smoke/batch10_dead.py`.
+
+Next safe step: apply the independent review findings, then start Batch 11
+(maintainability).
+
+## Batch 4 - notifications, Telegram and background jobs (27 November 2026)
+
+Status: 25 of 25 implemented, independently reviewed and smoke-verified.
+Plan: `docs/current/FULL_APP_FIX_PLAN_2026-11-26.html`.
+
+Review fixes (same unit, after two independent reviews): media recovery uses
+the real `last_heartbeat_at`/`finished_at` columns (the model has no
+`updated_at`); the attachment claim stamps its heartbeat so the beat cannot
+double-claim it, and the retry gate reads it; the gallery retry imports its
+lease; the audio stages share the media budget and the budget is a
+`MEDIA_JOB_BUDGET_SECONDS` setting that derives the Celery annotations; the
+publication recovery waits for every sibling file and the retry task returns
+waiting; the web regrade callers no longer hold the Quiz row for the run; the
+redelivery job counts and cancels `WebPushDelivery` rows, resend-all includes
+subscriptions enabled later, and broadcast `UNKNOWN` counts as unconfirmed;
+the Telegram claim respects `push_expires_at`; support deletion survives an
+undecryptable bot token; the broadcast claim heartbeat is refreshed while
+sending; abandoned webhook claims are closed after an hour and a recorded
+delivery failure no longer spends retries.
+
+Fixed:
+
+- JOB-01: `recover_stale_gallery_jobs` requeues stale PROCESSING and lost
+  QUEUED rows every 5 minutes; the retry view accepts a processing job past the
+  1-hour lease.
+- JOB-02: a single large video is validated, hashed in chunks and uploaded with
+  `upload_file` from the temp file; it is no longer read into `raw` plus
+  `BytesIO`.
+- JOB-03: media recovery filters staleness/cooldown in SQL, so dispatched rows
+  leave the window and rows past the first 100 are examined.
+- JOB-04: `retry_media_attachment` is `acks_late`/`reject_on_worker_lost`; the
+  claim and the admin retry gate accept a PENDING row whose
+  `last_heartbeat_at` is older than the 300-second
+  `ATTACHMENT_RETRY_LEASE_SECONDS`, the claim stamps a fresh heartbeat, and the
+  media beat recovery re-enqueues a stranded attachment retry.
+- JOB-05: the media beat recovery re-enqueues `publication_pending` automation
+  jobs past the 60-second grace; a failed publication still moves to
+  `publish_failed`, so the branch cannot loop forever.
+- JOB-06: the web-push dispatcher takes a 30-minute cache lock and returns early
+  when a run is in flight.
+- JOB-07: one `MEDIA_JOB_BUDGET_SECONDS` (default 4 h, env-configurable)
+  wall-clock budget covers every adaptive re-encode and every audio/video
+  attempt; each FFmpeg timeout (including the audio intermediate and MP3) is
+  capped by the remaining budget, the cancellation check raises at the
+  deadline, and `CELERY_TASK_ANNOTATIONS` derives the task soft/hard limits
+  from the same setting.
+- JOB-08: a stale broadcast SENDING row becomes the new terminal `UNKNOWN`
+  status instead of being requeued, so a lost SENT write cannot resend the
+  message; `failed_count` reports it as unconfirmed and failed-only redelivery
+  still reaches it. Migration `0143`.
+- JOB-09: `rotate_token` catches `SoftTimeLimitExceeded`; a timeout after the
+  provider push republishes the committed pair so the edge cannot stay on a
+  rolled-back token pair.
+- JOB-10: the reminder scheduler carries a 20-second elapsed budget into each
+  quiz's student loop; idempotency keys make the next tick continue.
+- JOB-11: quiz regrade commits per 100-question batch, locks only that batch's
+  definition rows (never the Quiz row for the whole regrade), and updates the
+  Grade totals in a final statement.
+- JOB-12: the viewing-session cleanup chain stops after 20 slices, then waits
+  for the daily beat.
+- JOB-14: due scheduled announcements use the same recovery grace as the
+  immediate branch.
+- NOT-01: Telegram materialization requires `push_expires_at > now` and a
+  7-day maximum age, so a newly linked account gets no historical backlog.
+- NOT-02: the webhook enqueues any unprocessed row (including a duplicate
+  retry) and a 60-second beat task recovers rows committed without a worker.
+- NOT-03: failed-only redelivery plans `WebPushDelivery` rows only for
+  subscriptions whose root delivery failed (resend-all plans all eligible
+  subscriptions), queued web deliveries block a duplicate, and the generic
+  web-push materializer excludes manual redelivery copies.
+- NOT-04: a broadcast recipient retry counts the delivery rows already written
+  (text first, then each attachment) and resumes after them, so an attachment
+  failure no longer resends the text or a delivered attachment.
+- NOT-05: an inactive bot pauses before claiming, so delivery attempts are not
+  consumed and rows stay queued.
+- NOT-06: support-message deletion groups copies by the `TelegramMessage`
+  sending bot and deletes with each bot; the active bot is only the legacy
+  fallback for rows without a recorded config.
+- NOT-07: the in-app support chat has a per-account 20/minute send limit and
+  coalesces Telegram admin digests above 3/minute; the limiter fails open on a
+  cache outage so support stays reachable.
+- NOT-08: processed webhook payloads are scrubbed and rows older than 30 days
+  are purged by a daily task.
+- NOT-09: browser push TTL follows `push_expires_at` (capped at 24 hours).
+- NOT-10: already correct - materialization and claim both bound by
+  `subscription.enabled_at`; verified, no change.
+- NOT-11: web-push scan and claim require an active application status.
+- NOT-12: a new-shell notification toast submits the existing open form so the
+  item is marked read.
+
+Verification: `load_tests/smoke/batch4_jobs.py` 45/45 (gallery recovery and
+streaming, a real media-recovery run and Telegram-claim query against the
+disposable database, media SQL/heartbeat recovery, attachment/publication
+recovery, media wall-clock budget and settings annotations, broadcast UNKNOWN
+and lease refresh, gate timeout reconcile, reminder budget, per-batch regrade,
+Telegram backlog/webhook recovery and abandoned-claim close, inactive-bot
+pause, Telegram expiry bound, web-push single-flight/TTL/application-status/
+enabled_at bounds/manual-copy exclusion and redelivery accounting, broadcast
+resume, per-bot deletion guard, cleanup chain bound, announcement grace, toast
+form submit, payload scrub/purge, and a real cache limiter run). Batch 1 smoke
+34/34, Batch 2 29/29, Batch 3 23/23 on the same disposable database.
+`manage.py check` clean; no migration drift; 981-file encoding audit clean;
+Node syntax check clean. Migration `0143_broadcast_recipient_unknown` applied
+to the disposable PostgreSQL (leaf 0143; not applied outside it).
+
+Changed files: `gallery_tasks.py`, `gallery_views.py`, `media_tasks.py`,
+`media_processing.py`, `media_gate.py`, `telegram/notifications.py`,
+`telegram/broadcasts.py`, `telegram_views.py`, `telegram_tasks.py`,
+`web_push.py`, `web_push_tasks.py`, `notification_redelivery.py`,
+`support_chat.py`, `support_chat_views.py`, `attendance_tasks.py`,
+`announcements.py`, `quiz_grading.py`, `quiz_reminders.py`, `models.py`,
+`views.py`, `migrations/0143_broadcast_recipient_unknown.py`,
+`student_next/notification_center.js`, Arabic catalog, `learning_platform/settings.py`,
+`.env.example`, and the smoke `load_tests/smoke/batch4_jobs.py`.
+
+Next safe step: start Batch 5 (API contracts).
+
+## Batch 9 - page contracts (27 November 2026)
+
+Status: 11 of 11 implemented, independently reviewed and smoke-verified.
+Plan: `docs/current/FULL_APP_FIX_PLAN_2026-11-26.html`.
+
+Review fixes (same unit, after the independent review):
+
+- PAGE-06: lesson Previous/Next and "Lesson N of M" now come from the full
+  ordered outline (`created_date`, `pk`) with bounded `LIMIT 1`/`COUNT`
+  queries, so lessons past the first 20 keep both neighbours and their
+  position. The lesson-wide next quiz walks the remaining quiz pages instead
+  of reading page 1 only, and each paged row carries its detail URL. The
+  duplicated hero-progress guard was removed.
+- PAGE-08: the selected calendar scope uses the same per-language
+  `name_ar`/`name_en`/ordering fallback as the scope options.
+- PAGE-10: failed academic-year drafts store every value with `getlist` and
+  are rebuilt as a `QueryDict`, so a multi-level year is not silently reduced
+  to one level on the next save. The edit draft is popped once at page build
+  and the year list opens on the page holding that year, so the failed values
+  render once instead of reappearing later as current data.
+- PAGE-07: the legacy calendar scope form posts an absolute `YYYY-M` month, so
+  switching scope no longer jumps to the same month of a different year.
+- PAGE-10: the app-release validation branch returns before the upload check,
+  so an empty version name can no longer publish a release.
+
+- PAGE-01: the shared filter bar carries the active publication-status tab as a
+  hidden field, so a search stays inside the selected tab.
+- PAGE-02: academic setup ignores non-numeric/oversized `scope` and
+  `academic_year` values and validates the copy redirect target.
+- PAGE-03: the promotion Students chip counts the normal full-year roster, the
+  same population the preview and attendance matrix use.
+- PAGE-04: the attendance Scanned KPI uses the exact capped meeting pairs plus
+  the selected source/action filters.
+- PAGE-05: Continue orders by the newest `LectureWatchSession.last_active_at`
+  instead of the newest progress row id.
+- PAGE-06: the course outline pages lessons and quizzes 20 at a time with
+  visible pagers, and never claims completion while another page exists.
+- PAGE-07: the legacy calendar uses `enrollment_scope`; `scope` now means the
+  AcademicYearLevel in both shells.
+- PAGE-08: the new calendar uses the level `display_name` fallback.
+- PAGE-09: the calendar description no longer promises deadlines it does not
+  render.
+- PAGE-10: failed app-release, academic-year create/edit and attendance-policy
+  forms keep the submitted values through a one-use session draft.
+- PAGE-11: the HTMX course filter context carries
+  `is_management_student_view`, so admins do not see the student-only link.
+
+Verification: `load_tests/smoke/batch9_pages.py` 21/21 (all changed templates
+compile, the new labels resolve, and every contract is asserted) and the
+rollback-only runtime smoke `load_tests/smoke/batch9_review.py` 11/11 (25-lesson
+navigation at lessons 2/20/25, the calendar label fallback, the two-level year
+create draft, a failed edit landing on its own page and never resurfacing, and
+the absolute legacy month). Batch 1-8 smokes green on the same disposable
+database. `manage.py check` clean; no migration drift; 986-file encoding audit
+clean. No migration.
+
+Changed files: `views.py`, `portal_views.py`, `student_experience/course.py`,
+`student_experience/lesson.py`, `utils/student_data.py`,
+`templates/partials/components/aw_filter_bar.html`,
+`templates/partials/promotion_evaluation_content.html`,
+`templates/partials/app_release_form_fields.html`,
+`templates/partials/quiz_form_content.html`,
+`templates/student_next/partials/course_workspace.html`,
+`templates/student_calendar.html`,
+`templates/student_next/calendar.html`, `static/css/student_next.css`, Arabic
+catalog, and the smokes `load_tests/smoke/batch9_pages.py` and
+`load_tests/smoke/batch9_review.py`.
+
+Next safe step: Batch 10 (dead code); completed above.
+
+## Batch 8 - roles and permissions (27 November 2026)
+
+Status: 1 of 1 implemented, independently reviewed and smoke-verified. Plan:
+`docs/current/FULL_APP_FIX_PLAN_2026-11-26.html`.
+
+Review fixes (same unit): the last private admin-string gate (Telegram
+self-unlink) and the user-edit admin-field restriction use `is_admin`; an
+announcement whose creator is no longer an active admin is cancelled before
+the population fan-out (matching broadcasts/redelivery) instead of sending.
+
+- MAINT-04: every private `role.role == "admin"` gate now calls the one
+  canonical `is_admin` (active + authenticated + admin) or
+  `can_manage_academic_setup`: announcements, Telegram broadcasts, support
+  deletion, notification withdrawal/redelivery, promotion formulas and saves,
+  enrollment state, academic copy, the Telegram unlink control, and media-job
+  visibility. Each module keeps its own exception type. Teacher stays removed
+  and existing Staff accounts stay Staff.
+- Enforced matrix (implemented in this unit after the role review): one
+  capability map in `utils/decorators.py` drives views, navigation and durable
+  jobs. Admin: Today, Students, Applications, Courses, Lessons, Quizzes,
+  Attendance, Calendar, Gallery, Announcements/Telegram, Users and roles;
+  Academic setup write; Reports/Promotion/Payments; no Media/R2, Background
+  jobs, App releases or Audit. Staff: Today, Students, Applications, Courses,
+  Lessons, Quizzes, Attendance (scan and correct), Calendar (including
+  holidays), Gallery, Announcements/Telegram; read-only Academic setup,
+  Courses and Lessons; no grading, Reports/Promotion/Payments, Users/roles,
+  Media/R2, Background jobs or App releases. Moderator: Attendance scanning
+  and read-only Academic setup, Courses, Lessons and Calendar. Student: own
+  active-enrollment scope. Media/R2, Background jobs and App releases/settings
+  are Super Admin-only. Existing Staff accounts stay Staff; Teacher stays
+  removed.
+- Application/Students split: Staff may decide applications and edit student
+  records, but user creation, roles, account security and contact PII
+  (phone/confessor/church) stay Admin-only; the edit form removes those fields
+  for Staff. A role change plus an application-status change in one save is
+  refused with a clear message instead of hitting the student-only guard.
+
+Verification: `load_tests/smoke/batch8_roles.py` 115/115 (capability matrix for
+Admin/Staff/Moderator/Super Admin, module gates, a real HTTP route matrix over
+18 routes for five roles, media-job visibility, the Telegram unlink and
+user-form gates, and an announcement from a deactivated admin cancelled without
+fan-out). Batch 1 34/34, Batch 2 29/29, Batch 3 23/23, Batch 4 45/45,
+Batch 5 14/14, Batch 6 20/20, Batch 7 24/24. The same route matrix and
+`manage.py check`/`makemigrations --check` pass inside the Django 5.1.4 target
+image against the disposable database.
+
+Changed files: `announcements.py`, `telegram_views.py`, `views.py`,
+`academic_enrollment.py`, `academic_formula.py`,
+`academic_evaluation.py`, `telegram/broadcasts.py`,
+`telegram/support.py`, `notification_withdrawal.py`,
+`notification_redelivery.py`, `academic_copy.py`, `media_processing.py`,
+`views.py`, and the smoke `load_tests/smoke/batch8_roles.py`.
+
+Next safe step: start Batch 9 (page contracts).
+
+## Batch 7 - UI, localization and accessibility (27 November 2026)
+
+Status: 12 of 12 implemented, independently reviewed and smoke-verified.
+Plan: `docs/current/FULL_APP_FIX_PLAN_2026-11-26.html`.
+
+Review fixes (same unit): page-region focus is skipped for input/change/keyup
+swaps so live filters keep the caret; Escape returns focus to the column-picker
+trigger; sortable headers are real `<button>` elements inside a plain `<th>`,
+so `aria-sort` is exposed on a columnheader (the keydown handler is gone); the
+quiz-import preview also prefixes the `answer_<n>` id family; the import
+summary renders "No limit" for a zero duration.
+
+- UI-01: both exam shells branch on the attempt duration; duration 0 renders a
+  no-limit sentence instead of "0 minutes".
+- UI-02: sortable headers carry `aria-sort` (ascending/descending/none) and a
+  delegated Enter/Space handler triggers the HTMX sort, so they work without a
+  mouse.
+- UI-03: the drawer focus trap queries the whole drawer, so the close button is
+  reachable and Shift+Tab wraps inside the dialog.
+- UI-04: the quiz-import preview prefixes every question id/`for` with
+  `preview-`, so it cannot duplicate the editor inputs; a normal editor render
+  keeps unprefixed ids.
+- UI-05: the legacy matching select has an accessible name that includes the
+  left-hand item.
+- UI-06: both matching review tables have visually hidden column headers.
+- UI-07: the column picker is a labelled `group` instead of a `menu`, and focus
+  moves to its first checkbox.
+- UI-08: Student 360 uses the notification type's display label and picks the
+  title by the page language.
+- UI-09: "Page not found." was added to the Arabic catalog and compiled.
+- UI-10: offline-library save errors use the existing translated `T` table for
+  both languages.
+- UI-11: the lesson media-type select and the promotion scope field have
+  accessible names.
+- UI-12: `#page-region` is programmatically focusable and focused after a page
+  swap (not table/filter swaps), with no distracting outline.
+
+Verification: `load_tests/smoke/batch7_ui.py` 24/24 (all ten changed templates
+compile, the new Arabic labels resolve, and every markup/JS contract is
+asserted). Batch 1 34/34, Batch 2 29/29, Batch 3 23/23, Batch 4 45/45, Batch 5
+14/14, Batch 6 16/16. `manage.py check` clean; no migration drift; 984-file
+encoding audit clean; `node --check` on the changed scripts.
+
+Changed files: `templates/display_quiz.html`, `student_next/quiz.html`,
+`partials/table_and_pagination.html`, `partials/quiz_import_result.html`,
+`questions_rendering.html`, `partials/student_overview_content.html`,
+`partials/lesson_editor_content.html`,
+`partials/promotion_evaluation_content.html`, `partials/page_region.html`,
+`admin_panel.html`, `static/js/admin_shell.js`,
+`static/pwa/offline-library.js`, `static/css/admin_workspace.css`, Arabic
+catalog, and the smoke `load_tests/smoke/batch7_ui.py`.
+
+Next safe step: apply the independent review findings, then start Batch 8
+(roles).
+
+## Batch 6 - performance (27 November 2026)
+
+Status: 13 of 13 implemented, independently reviewed and smoke-verified.
+Plan: `docs/current/FULL_APP_FIX_PLAN_2026-11-26.html`.
+
+Review fixes (same unit): the 90-day jobs window is injected only when neither
+`since` nor `until` is supplied (an until-only filter and a cleared field now
+work); attendance keeps the newest 60 meetings and a future academic year opens
+on its first 90 days; the legacy course header counts the full section instead
+of the page; the notification page cache keys the clamped page number; the
+unused Telegram message-count query is removed and the row shows the sorted
+`last_message_at`; the matrix export reports the row count it actually writes.
+
+- PERF-02: the quiz dashboard counts submissions and active questions with two
+  independent `Coalesce(Subquery(...), 0)` counts instead of joining both child
+  relations before a `COUNT(DISTINCT)`.
+- PERF-03: the grouped notification-history page cache stores the evaluated page
+  rows for 60 seconds per filter/page/language (approved alternative); the
+  paginator still reports the true group count, so page 2+ and filters work.
+- PERF-04: `Submission` gained the partial `submission_ungraded_idx` on
+  `is_graded=False` (migration `0144`).
+- PERF-05: attendance opens on the last 90 days (clamped to the academic year)
+  and caps the matrix at 60 meetings, with a translated "showing X of Y" hint;
+  the record scope still uses the exact capped meeting pairs.
+- PERF-06: the Telegram inbox orders by the indexed `last_message_at` and
+  computes `message_count` for the page's conversations in one grouped query
+  instead of aggregating every message before sorting.
+- PERF-07: background jobs and notification history default to a 90-day
+  `since` window; an explicit date (including a cleared field) still wins.
+- PERF-08: the combined report caches the published lesson/part denominator for
+  300 seconds and replaces the 350-branch OR with one `lesson_id__in` +
+  `part_id__in` superset query, pairing exact parts in Python.
+- PERF-09: the grades-matrix XLSX is now a durable `GRADES_MATRIX_EXPORT` job
+  on the admin queue with a private artifact and the existing status/download
+  include; the view is POST-only and the page submits a CSRF form.
+- PERF-10: the payments matrix counts are cached for 60 seconds per scope and
+  normalized search.
+- PERF-11: the levels dashboard uses four independent Subquery counts instead
+  of multiplying year links, offerings, courses and enrollments.
+- PERF-12: `TelegramMessage.text` gained a normalized trigram GIN index
+  (`tg_message_text_trgm_idx`, migration `0144`) and the inbox search uses the
+  canonical `normalized_contains` lookup.
+- PERF-13: the legacy My-courses page paginates 20 offerings before building
+  course progress, with a Bootstrap pager.
+- PERF-14: the redelivery attempt list is capped at 12 rows with a documented
+  `shortcut:` (approved alternative; each row still carries the per-recipient
+  annotations).
+
+Verification: `load_tests/smoke/batch6_performance.py` 20/20 (the three new
+indexes exist in PostgreSQL, the query shapes, the report cache helper run, the
+matrix conflict key normalization, the templates, the date-window edge cases
+and the documented cap). Batch 1 34/34, Batch 2 29/29, Batch 3 23/23, Batch 4
+45/45, Batch 5 14/14. `manage.py check` clean; no migration drift; 984-file
+encoding audit clean; Arabic catalog compiled with the new labels. Migration
+`0144_batch6_performance` applied to the disposable PostgreSQL; the trigram
+index is created with the same `lms_arabic_search_normalize` expression as the
+existing search indexes.
+
+Changed files: `views.py`, `telegram_views.py`, `job_monitor_views.py`,
+`progress_activity.py`, `grade_matrix.py`, `admin_operations.py`,
+`admin_operation_tasks.py`, `attendance_matrix.py`, `models.py`,
+`utils/decorators.py` (Batch 5 review), `templates/course_view.html`,
+`templates/partials/attendance_management_content.html`,
+`templates/partials/grade_matrix_content.html`, Arabic catalog,
+`migrations/0144_batch6_performance.py`, and the smoke
+`load_tests/smoke/batch6_performance.py`.
+
+Next safe step: apply the independent review findings, then start Batch 7
+(UI, localization and accessibility).
+
+## Batch 5 - API and page contracts (27 November 2026)
+
+Status: 5 of 5 closed and independently reviewed. Plan:
+`docs/current/FULL_APP_FIX_PLAN_2026-11-26.html`.
+
+Review fixes (same unit): `Coalesce` is imported from
+`django.db.models.functions` (the first import made the app unimportable);
+`is_api_path` is one shared test used by `api_login_required` and the JSON error
+handler, so `/ar/api/...` also receives JSON; `start_viewing_session` and
+`media_gate_refresh` use the API login gate; create-folder normalizes the
+trailing slash once and validates/creates the same key.
+
+- API-04: offline-library validation loads the accessible offerings and the
+  published lessons in two `IN` queries instead of two SELECTs per saved item;
+  the 100-item cap, de-duplication and `lesson_is_available` check stay.
+- API-05: `utils.decorators.api_login_required` answers an unauthenticated API
+  path with `401 {"error": {"code": "authentication_required", ...}}` and keeps
+  the login redirect for browser pages; `capability_required` uses it, so the
+  R2 list and admin-operation status pollers no longer follow an HTML login
+  redirect.
+- API-06: already correct in the current tree - `is_scope_graduate` returns
+  True for management and `gallery_has_access` is the one predicate used by the
+  album list, detail and mobile paths; no change.
+- API-08: gallery job status and retry resolve through
+  `_gallery_job_for_actor` (the actor's graduation scopes for management,
+  otherwise the creator) and return 404 for an out-of-scope or foreign job.
+- API-09: R2 create-folder requires
+  `R2Manager._is_safe_object_key(folder_path.rstrip("/"))` before
+  `guarded_storage_write`, so unsafe markers cannot be created.
+
+Verification: `load_tests/smoke/batch5_api.py` 14/14 (JSON 401 for both API
+paths, the localized API envelope, the media endpoint gates, the browser
+redirect, the gallery access predicate, scoped/foreign gallery jobs, the
+safe-key rule, and one bulk offering + one bulk lesson query for 100 offline
+items). Batch 1 34/34, Batch 2 29/29, Batch 3 23/23, Batch 4 45/45 on the same
+disposable database. `manage.py check` clean; no migration drift; 981-file
+encoding audit clean. No migration was added.
+
+Known limit: `gallery_item_delete` is routed under `/api/gallery/...` but
+redirects; an anonymous post now gets the JSON 401 instead of a login redirect.
+It is the only redirect-shaped API route and is management-only, so this is
+accepted.
+
+Changed files: `pwa_views.py`, `utils/decorators.py`, `error_views.py`,
+`gallery_views.py`, `views.py`, and the smoke `load_tests/smoke/batch5_api.py`.
+
+Next safe step: start Batch 6 (performance).
+
+## Batch 3 - academic and data integrity (27 November 2026)
+
+Status: 25 of 25 implemented; independent review applied. Plan:
+`docs/current/FULL_APP_FIX_PLAN_2026-11-26.html`.
+
+Review fixes (same unit): the payable target now includes both the prior level
+(repeat) and the next level (promotion); bulk acceptance uses the canonical
+scope setter per user; the CSV report validates its scope and offering like the
+HTML/XLSX paths; the intake duplicate rule applies only to upload-family keys so
+the manual edit form still corrects records; the overall formula threshold uses
+the quantized score; the folder-rename reference flag is persisted in the job
+cursor so a resumed attempt cannot roll back after a rewrite; bulk application
+locking selects `role` with the user; the unused chunk course-result query and
+the duplicate UNEVALUABLE check were removed; historical promotion refuses an
+active-year source; the aggregate course list renders `final_status`; withdrawal
+computes the upper pk before the pending count; APK delete refuses to drop the
+row when storage is not configured.
+
+- BUS-01: the payable scope now derives from the highest prior-year normal
+  level whether that enrollment is still ACTIVE (year just activated) or
+  COMPLETED; completed scopes are excluded. The promotion destination is
+  offered again.
+- BUS-02: Applications list, tab counts, bulk selection, expected-status map
+  and both single/bulk status writers are constrained to `role=student`; a
+  non-student target is rejected. Activation no longer rewrites an arbitrary
+  account's role.
+- BUS-03/BUS-16/BUS-17: the aggregate failed/unevaluable counts use
+  `final_status` (overrides now affect the aggregate), an UNEVALUABLE aggregate
+  is refused before promotion, and pass/fail uses the same quantized percent
+  shown in the UI.
+- BUS-04: each student's promotion rechecks formula completeness after the
+  transition lock and reloads the locked course results instead of trusting
+  stale chunk facts.
+- BUS-05: activation uses `set_user_normal_enrollment_scope` (deactivates
+  siblings) and a COMPLETED enrollment cannot be reopened.
+- BUS-06: source/action filters are display-only; grading, totals and score use
+  the complete entrance/exit pair.
+- BUS-07: a custom `download_id` is accepted when it passes the canonical
+  downloadable-audio validation (folder and extension), not only when it equals
+  the manifest sibling.
+- BUS-08/BUS-10: report scope/offering ids and progress offering/lesson ids are
+  validated; bad report pairs return 400 instead of mixing scopes or raising.
+- BUS-09: a lesson rename no longer bumps the publication version or
+  re-announces; offering/opening changes and publication transitions still do.
+- BUS-12 was already labeled "Progress in this view"; no change needed.
+- BUS-13: quiz question totals exclude archived (`removed_at`) questions.
+- BUS-14: archived-year online attendance windows end at the academic year's
+  `ends_on`, not at now.
+- BUS-15: single-result promotion locks only its own row
+  (`select_for_update(of=("self",))`).
+- DATA-02: historical intake rejects the active academic year as a
+  previous-studies source and refuses to complete an ACTIVE enrollment.
+- DATA-03: last-level exceptional materialization dedupes
+  (student, offering) keys before bulk_create.
+- DATA-04: a second row for the same student and source scope in the same
+  intake file is rejected instead of silently overwriting.
+- DATA-05: message withdrawal freezes `upper_pk` at confirmation, so later
+  redelivery/publication rows are not withdrawn.
+- DATA-06: resending a closed exam keeps a valid future push expiry and
+  withdraws push for the copy; the inbox copy remains.
+- DATA-07: folder rename rewrites record references after verification and
+  before deleting originals; a later delete failure leaves extra old files but
+  never broken links. It does not roll back after the rewrite.
+- DATA-08: APK deletion removes the object first and keeps the row on failure;
+  the last release's object is removed too, while a shared key is preserved.
+- DATA-09: intake row handling catches `Enrollment.DoesNotExist` and
+  `IntegrityError` and finishes PARTIAL with row errors.
+- DATA-10: migration 0035's reverse clears the FK fields but keeps Level rows,
+  so admin-entered names are not deleted.
+
+Verification: `load_tests/smoke/batch3_academic.py` 23/23 (payment destination,
+application role guard, attendance full-pair score with a filtered display,
+report 400s, progress invalid parameter, plus source assertions for promotion,
+intake, storage order, redelivery, download keys, lesson rename, quiz counts,
+archived windows and migration 0035). Batch 1 smoke 34/34 and Batch 2 smoke
+29/29 still pass on the same disposable database. `manage.py check`, no
+migration drift, `compileall`, and the 978-file encoding audit are green.
+
+Changed files: `management_system/payments.py`,
+`academic_enrollment.py`, `academic_evaluation.py`, `attendance_matrix.py`,
+`historical_intake.py`, `views.py`, `media_delivery.py`,
+`notification_withdrawal.py`, `notification_views.py`,
+`notification_redelivery.py`, `storage_jobs.py`, `portal_views.py`,
+`utils/reports.py`, `migrations/0035_backfill_levels.py`, and the durable smoke
+`load_tests/smoke/batch3_academic.py`.
+
+Known limits: the file-rename job (not the cited folder-rename finding) still
+deletes the old object inside the manager before rewriting references; a DB
+failure there leaves stale links and only a warning. `UserUpdateForm` saving a
+role change and an application-status change in one request can still hit the
+student-only status guard after the role changed; split the save or handle it in
+the Batch 8 role work. The promotion, storage-rename, redelivery and APK paths
+are source-asserted rather than exercised end to end; no live provider or
+blue/green deploy was run. The disposable PostgreSQL 18 and Redis containers are
+still up on 127.0.0.1:15435/16379 for the next batch.
+
+Next safe step: Batch 4 (notifications, Telegram and background jobs, 25
+findings).
+
+## Batch 2 - security and credentials (26 November 2026)
+
+Status: 9 of 9 closed. Plan:
+`docs/current/FULL_APP_FIX_PLAN_2026-11-26.html`.
+
+- RUN-13 (Batch 1) is fully closed. `deploy/setup_env.sh` writes four
+  per-service files (`.env.celery`, `.env.beat`, `.env.media`, `.env.admin`)
+  from the full `.env` using a deny-list, so a newly added key lands in every
+  worker until classified. Media, admin and beat lose the VAPID pair and
+  `WEB_PUSH_ENABLED`, the Expo token, the Cloudflare token, SMTP credentials
+  and the automation key; beat also loses R2 credentials. Compose attaches the
+  matching file to each worker and keeps the full `.env` for the web slots.
+  `.dockerignore` now excludes `.env.*`, the deploy refuses to start without
+  the four files, and `setup_infrastructure.sh` gives the same clear rerun
+  message.
+- SEC-02 closed: `SignupForm.clean()` and `SignupDetailsForm.clean_password`
+  call Django's configured `validate_password`, so self-service signup and
+  profile changes reject short/common/numeric/similar passwords. Admin paths
+  keep the approved "any length" rule. `password_tools.js` adds a generator
+  (letters+digits or letters+digits+symbols) to password fields in the signup
+  and profile forms, never the login form; loaded by all three shells.
+- SEC-04 closed: User gained `failed_login_count` and `locked_until`
+  (migration `0142`). Five failures lock the account for 30 minutes; the login
+  form refuses a locked account before authentication, a successful login
+  clears the counters, and an admin unlock button on the user page clears the
+  lock (POST `user-unlock`, logged with the actor). The student gets an in-app
+  "Account locked" notice with a Request unlock action (Telegram deep link
+  when a bot is configured, otherwise support) and a Telegram message in the
+  linked bot conversation. The Telegram send is a new autodiscovered task,
+  `management_system.tasks.send_account_lock_alert`.
+- SEC-06 closed: Nginx caps every request body at 30 MB instead of 2 GiB
+  (direct uploads still go straight to R2), and signup has a per-IP cache
+  throttle of 10/hour that fails open so registration survives a Redis outage.
+- SEC-07 closed: anonymous direct-upload capabilities now count per session
+  (8) and per IP (30/hour); the cap is checked before any capability is minted,
+  the anonymous path fails closed when the cache is unavailable, and the
+  hourly sweep purges terminal rows older than 7 days in bounded batches.
+- SEC-08 closed: one shared `public_https_endpoint()` resolves the hostname at
+  registration and again before each push send, rejecting private, loopback,
+  link-local, multicast, reserved and unspecified addresses. A transient
+  resolution failure retries the delivery instead of disabling the
+  subscription.
+- SEC-09 closed by the approved decision: Staff keeps holiday editing, and the
+  final role matrix records it; no code change.
+- SEC-10 closed: `user_profile` exposes `can_view_contact_pii` only to an
+  admin. Staff no longer sees phone, confessor name/phone or church on the
+  page, and the Students search scope no longer matches phone or identity
+  number for non-admins (`user_scope.include_contact`).
+- SEC-12 closed: `palette_results` takes the actor and applies the same
+  creator scope as the media page; no actor returns no media results.
+- SEC-13 closed: `start_viewing_session` is POST-only and
+  `progressTracker.js` sends the CSRF token; the Phase 7 contract smoke now
+  issues a POST.
+
+Verification: `load_tests/smoke/batch2_security.py` 29/29 (weak signup/profile
+passwords rejected, strong accepted; staff PII hidden and admin visible; staff
+contact search disabled; palette media scoping; GET 405 and CSRF 403; 30 MB
+cap; IP counter and fail-closed upload path; expired-row purge; DNS rejection;
+generator wiring; five failures lock, locked login refused, admin unlock,
+login restored; lock notice created). Batch 1 smoke still 34/34; the Phase 7
+contract smoke passes; `nginx -t` passes with the 30 MB cap; `manage.py check`,
+no migration drift (0142 is the leaf), `compileall`, both JS syntax checks,
+both deploy scripts, and the 978-file encoding audit are green.
+
+Known limits: the Telegram lock message was not sent live (no bot token in the
+test environment); the password generator was syntax-checked, not clicked in a
+browser; the lock expires after 30 minutes even without an admin, which is a
+deliberate availability safety valve; an in-flight push with a transient DNS
+failure retries under the delivery backoff.
+
+Next safe step: Batch 3 (academic correctness and data integrity, 25 findings).
+New untracked files: `management_system/login_lockout.py`,
+`management_system/utils/network.py`,
+`management_system/static/js/password_tools.js`,
+`management_system/static/css/password_tools.css`,
+`management_system/migrations/0142_user_failed_login_count_user_locked_until.py`,
+`load_tests/smoke/batch2_security.py`.
+
+## Batch 1 - release blockers and deploy safety (26 November 2026)
+
+Requested: start fixing every approved Part 1 (role model) and Part 2 (152
+findings) item, with subagent review and a timed checkpoint. Started
+18:39:52; Batch 1 first green run 18:57. Plan:
+`docs/current/FULL_APP_FIX_PLAN_2026-11-26.html`.
+
+Batch 1 status: 17 of 18 findings closed; RUN-13 is partial by the approved
+decision ("split env per service after the key map is approved"); RUN-04/05/15
+are implemented but only source-verified because no blue/green deploy was run.
+
+Closed:
+
+- RUN-01: the Docker build now passes `DJANGO_ALLOWED_HOSTS=build.invalid`
+  beside the build secret. The image built successfully from the current tree.
+- RUN-02: unprefixed `/healthz/` route; both Compose web healthchecks and the
+  deploy smoke target it. The deploy smoke default now uses
+  `DJANGO_SITE_DOMAIN` so TLS and Host both match the certificate.
+- RUN-03: `/healthz/` runs `SELECT 1` plus a cache round-trip and returns 503
+  with a detail-free body on failure. Verified 200 normally and 503 with Redis
+  pointed at a dead port.
+- RUN-04: the deploy takes `pg_dump -Fc` before `migrate`, refuses an empty or
+  unreadable archive, and stores it under `runtime/backups/`. The dump and
+  `pg_restore -l` command shape was verified on the disposable PostgreSQL
+  (463 KB archive).
+- RUN-05: the deploy captures the four worker image IDs before the build and
+  retags/recreates them on every post-start failure path. Not exercised in a
+  live deploy.
+- RUN-06: both web healthchecks use `start_interval: 5s`; the deploy loop
+  reports the real interval. Compose config resolves.
+- RUN-07: `warn()` is defined in `deploy/setup_infrastructure.sh`.
+- RUN-08: `management_system/cache.py` adds `SafeRedisCache`; a Redis outage
+  returns a miss/no-op instead of raising. `IGNORE_EXCEPTIONS` was rejected
+  because it is a django-redis option, not a Django `RedisCache` option (it
+  crashed the connection pool in the first run). Passkey and signed-URL
+  callers still fail closed on a missing entry.
+- RUN-09: `CELERY_BROKER_TRANSPORT_OPTIONS["visibility_timeout"]` is
+  `MEDIA_JOB_TIMEOUT_SECONDS + 1800` (9000 s).
+- RUN-10: the static map carries the full Cache-Control policy, `expires 7d`
+  is gone, and HSTS is repeated inside the location. `nginx -t` passes.
+- RUN-11: the deploy preflight requires `DJANGO_TRUST_X_FORWARDED_PROTO=true`.
+- RUN-12: `setup_env.sh` prompts and writes the SMTP settings. Settings default
+  to the console backend only with DEBUG; production defaults to SMTP and an
+  explicit console backend raises `ImproperlyConfigured` (verified). The
+  default From address follows `DJANGO_SITE_DOMAIN`.
+- RUN-14: the Dockerfile builds wheels in a builder stage, runtime keeps only
+  `libpq5`, and the final image runs as uid/gid 10001. Verified in the built
+  image: `id` is 10001, `collectstatic` path is writable, `gcc` absent, ffmpeg
+  present in the media target. The deploy repairs static and media volume
+  ownership before collectstatic.
+- RUN-15: the deploy requires the default Celery worker to answer
+  `active_queues()` for the `celery` queue, and beat to have a zero restart
+  count plus a live broker connection.
+- RUN-16: the port-80 redirect uses the fixed canonical host
+  `bibleinstitute-eg.org` via `$server_name`; `$host` is never reflected.
+- PERF-01: a level or offering view now reports SQL totals
+  (records/students/completed) and lists no raw rows; rows are listed only
+  after narrowing to a lesson or a student, ordered by the
+  `(student_id, lesson_id, part_id)` fact keys. On a 10,003-row fixture the
+  old joined-name sort read 20,151 buffers and took 10.0 ms; the fact-key
+  sort read 151 buffers and took 2.7 ms, and the level view now runs no row
+  sort at all.
+- DATA-01: the Students row action and bulk action deactivate and keep every
+  academic record; the actor is never deactivated. Application delete
+  deactivates an account that owns history and still deletes a never-used
+  applicant. A superuser gets a JSON archive and can erase only after typing
+  the exact username within 10 minutes; a wrong username does not consume the
+  archive marker, and a protected history row returns a message instead of a
+  500. Verified with 26/26 smoke checks.
+
+Changed files: `Dockerfile`, `compose.application.yml`,
+`compose.infrastructure.yml`, `nginx/default.conf`, `deploy/setup_env.sh`,
+`deploy/setup_infrastructure.sh`, `deploy/blue_green_deploy.sh`,
+`learning_platform/settings.py`, `learning_platform/urls.py`,
+`management_system/views.py`, `management_system/admin_tables.py`,
+`management_system/urls.py`, `management_system/account_deletion.py` (new),
+`management_system/cache.py` (new),
+`management_system/templates/partials/user_detail_content.html`,
+`management_system/templates/partials/tables/user_rows.html`,
+`management_system/templates/partials/table_and_pagination.html`,
+`management_system/templates/partials/progress_dashboard_content.html`,
+`management_system/static/js/alpine/components/tableManager.js`,
+`locale/ar/LC_MESSAGES/django.po`/`.mo`, and the durable smoke
+`load_tests/smoke/batch1_accounts_health.py` (new). No model or migration
+change.
+
+Verification (disposable PostgreSQL 18 `lms-batch1-pg` on 127.0.0.1:15435,
+Redis 7.4 `lms-batch1-redis`, full chain through leaf `0141`; containers
+removed after the run):
+
+- `load_tests/smoke/batch1_accounts_health.py` 26/26: health 200 and no-store;
+  single and bulk deactivation keep history; self-deactivation refused;
+  application delete deactivates a history account and still deletes a
+  bare applicant; archive is superuser-only; archive JSON; wrong username
+  refused without consuming the marker; right username erases; the erase card
+  renders only for a superuser; level view reports totals with no row sort;
+  lesson view lists fact-key-ordered rows; cache backend and broker timeout
+  settings present.
+- Image build succeeded (`lms-batch1-check`); runtime uid 10001; no gcc;
+  ffmpeg present; `docker build --check` clean.
+- `nginx -t` passes with a disposable cert and the runtime includes.
+- `docker compose config --quiet` passes for both Compose files (with a test
+  `POSTGRES_PASSWORD`).
+- `bash -n` passes for the three changed deploy scripts.
+- `manage.py check` 0 issues; `makemigrations --check --dry-run` no changes;
+  `compileall`; `node --check` on the table component; encoding audit 972
+  files; Arabic catalog compiled and the new labels resolve.
+
+Decisions and invariants: app-level delete never removes an account or its
+academic history; only a superuser erase does, after an archive and a typed
+username; bulk user deactivation skips the actor; the level progress view
+reports totals instead of paginating an unbounded set; cache degradation may
+return a miss but never changes an authorization decision; the health endpoint
+exposes only ok/unavailable.
+
+Known limits: no live blue/green deploy, so the backup, worker rollback and
+health-wait paths are source-verified only; host Django is 5.2.17, not the
+5.1.4 target, so the disposable run is behavior evidence, not target-runtime
+proof; RUN-13 still attaches the full `.env` to the workers, and the approved
+per-service key-map split is the remaining part (PostgreSQL no longer receives
+it); existing deployments must rerun `deploy/setup_env.sh` so `.compose.env`
+contains `POSTGRES_PASSWORD` (the deploy preflight now refuses without it); the
+superuser archive includes the student's history rows, which is intentional for
+that role.
+
+The interactive Part 2 HTML is left as the historical question record: its
+decision cards quote the original Teacher options. The authoritative role
+model is Part 1 of the fix plan and the entry above (Teacher removed; Staff is
+the middle role with Gallery read/write).
+
+Review fixes (same unit, 19:00-19:05). Two read-only review agents checked
+application/security logic and deploy/runtime behavior; the confirmed findings
+were fixed in place:
+
+- Authentication limiters no longer fail open on a cache outage. `cache.py`
+  exposes `ping()`/`cache_available()`; mobile login and biometric limits return
+  limited, OTP returns a translated 503, and the media-gate refresh returns 503
+  instead of a 500 (`None > 60`). PWA subscribe and Expo provider throttles
+  degrade safely instead of raising.
+- One deactivation rule: `deactivate_account` revokes mobile access; the bulk
+  user path now updates in SQL and calls the existing bulk revoke.
+- `_user_storage_keys` is the single document/Telegram key collector shared by
+  application delete and superuser erase; erase now deletes those objects after
+  commit and consumes the archive marker only after a successful delete.
+- `HISTORY_SOURCES` gained `LectureWatchSession`, `QuizStudentOpening` and
+  `QuizAnswerSnapshot`, so those accounts are archived/deactivated too.
+- Django admin `UserAdmin` delete is disabled; the workspace erase is the only
+  hard-delete door. Archive and erase now use `login_required`, so anonymous
+  browser hits redirect instead of 403.
+- Deploy: worker images are also restored on the two Nginx failure paths;
+  `HEALTH_RETRIES=9` (45 s with `start_interval: 5s`); pre-migration dumps keep
+  the last 5; `POSTGRES_PASSWORD` is checked in `.compose.env` itself, not the
+  `.env` fallback; the generated monitoring vhost has its own port-80 redirect.
+- Progress totals are cached for 5 minutes (the exact count still scans the
+  filtered set once); the fact-key comment no longer claims the unique index
+  serves the level join.
+
+Verification after the review fixes: the smoke is 34/34 (adds cache fail-closed
+for login/biometric/OTP, anonymous archive redirect, Django admin delete off,
+erase storage cleanup with a real key, inactive-row refresh). `manage.py check`,
+no migration drift, `compileall`, `node --check`, `bash -n`, both Compose configs
+and the 972-file encoding audit are green. New untracked files that must be
+added when committing: `management_system/account_deletion.py`,
+`management_system/cache.py`, `load_tests/smoke/batch1_accounts_health.py`.
+Nothing was staged (repository rule).
+
+Deploy review follow-up (19:06-19:15). The deploy reviewer found one silent
+release bug and several safe-to-fix gaps; all confirmed items were fixed:
+
+- `COMPOSE_ENV_FILE` was assigned after `resolve_runtime_dir()` already used it
+  under `set -u`, so a host with an absolute `LMS_RUNTIME_DIR` silently deployed
+  into `./runtime` (nothing switched, success reported). The assignment now sits
+  before the first `read_env_setting` call; a probe printed
+  `/tmp/lms-custom-runtime` from `.compose.env` and `./runtime` without it.
+- Health wait is 13x5 s (65 s), so it observes the first post-start-period
+  probe; `restore_prior_worker_images` is now also called on the missing-target
+  CID, admin/media missing, and malformed-upstream die paths; a failed pg_dump
+  removes its partial file; the redundant `.env` password preflight line was
+  removed (the `.compose.env` check is authoritative).
+- `media-worker` gained `REDIS_CACHE_URL`, matching the anchor environment.
+- `setup_infrastructure.sh` now gives the clear "rerun setup_env.sh" message
+  instead of the raw Compose interpolation error; `setup_env.sh` warns when the
+  SMTP username or password is blank.
+- `mobile_otp` also refuses when `incr` returns None, not only when the cache
+  probe is down.
+
+Accepted/documented: the port-80 canonical host is `bibleinstitute-eg.org` by
+design (a staging or renamed host must edit `nginx/default.conf`); the health
+gate intentionally fails while Redis is down, so a Redis blip blocks a release;
+a bare `docker compose up` on a root-owned existing static volume degrades
+collectstatic to a warning (the deploy repairs it); the media-worker per-service
+env split (RUN-13) remains the approved key-map deferral.
+
+Next safe step: Batch 2 (SEC-02, SEC-04, SEC-06, SEC-07, SEC-08, SEC-09,
+SEC-10, SEC-12, SEC-13) after the deploy review returns.
+
+## Whole-application review (26 November 2026)
+
+Requested: a fresh-context swarm review of the whole application (not the
+uncommitted diff), in three batches of four agents, with each finding confirmed
+by the primary, and one HTML report. Report:
+[docs/current/FULL_APP_REVIEW_2026-11-26.html](docs/current/FULL_APP_REVIEW_2026-11-26.html)
+(local, gitignored). This is a review only: no finding below was fixed in this
+unit.
+
+Result: 156 confirmed findings - 5 blockers, 26 high, 77 medium, 48 low.
+Seven mobile-API findings (SEC-03, SEC-05, API-01, API-02, API-03, API-07,
+MAINT-06) were removed from the report at the user's direction because the
+mobile API is deprecated and will be removed; their saved decisions and notes
+remain in the browser/export and no web finding was removed. Twelve read-only
+agents covered security, business correctness, performance, dead code,
+runtime/deploy, jobs, frontend/i18n/a11y, notifications, data integrity,
+maintainability, APIs and page contracts. The primary re-read every finding
+against the current tree and narrowed several dead-code claims (live
+`quiz-actions-cell`, `gg-manage-img`, `lesson-editor__drive`; `structured_data`
+is a live block) and merged duplicates.
+
+Blockers (release-stopping):
+
+- The Docker build runs `manage.py` with `DEBUG=false` and no
+  `DJANGO_ALLOWED_HOSTS`, so the new settings guard aborts image builds
+  (`Dockerfile:27`, `settings.py:132-135`).
+- Every URL is language-prefixed, so `/` is a 404 while the Compose healthcheck
+  and deploy smoke probe `/` (`urls.py:41-52`, `compose.application.yml:102`).
+- Historical-intake accounts are created active with the shared password
+  `123456789` (`historical_intake.py:624-637`).
+- Progress dashboard paginates a whole-level 3-join set with no window and no
+  usable index (`views.py:8999-9046`).
+- Bulk/Single student delete cascades every academic record (grades,
+  attendance, progress, payments) with no history guard
+  (`admin_tables.py:396-403`, CASCADE FKs in models.py).
+
+High-signal high findings include: the payment-scope regression from the
+previous unit (a student whose prior-year enrollment is still ACTIVE is offered
+no payable destination scope), application activate/decline accepting any
+account and rewriting its role, course overrides not reaching the aggregate,
+bulk promotion using stale facts, attendance filters changing scores, the
+unbounded attendance year and notification-history aggregate, no browser login
+throttle, workers/beat not rolled back, and Telegram/Web Push duplicate and
+lost-message paths.
+
+Verification: report rebuilt from the confirmed data (156 cards), HTML parsed
+with zero unclosed tags, encoding audit passes (965 files; the report is ASCII +
+Arabic only), and the card/stat counts match. The report uses a larger reading
+scale (17px body, 20px finding titles), an eye-comfort light/dark theme, a
+recommended fix order, worked examples, a per-blocker/high example, a second
+"Alternative" recommendation on every finding, a free-text "Your solution / note"
+box per finding, per-finding Approve/Decline decisions stored only in the
+browser (localStorage), an export button that downloads the decisions and notes
+as JSON, and decision-based filtering.
+
+Next safe step: fix the five blockers first, then the 26 high findings, before
+any deploy. The report is filterable by severity, area and decision.
+
+Decision export (26 November 2026): `docs/current/full-app-review-decisions-v1.json`
+has 152 approved and 4 declined (SEC-01, SEC-11, SEC-14, JOB-13) with 24 notes.
+Part 2 is one consolidated file, `..._PART2.html`: eight tabs (Summary,
+24 decisions, Recommended, 1. Permissions, 2. Your matrix, Plan, 4 declined,
+Export), all 24 notes as decisions ordered blocker to low (note, worked example,
+three options, a proposed rule written from the note, recommended option
+pre-selected), then the role matrix in the user's Read/Write/Own vocabulary. The
+Recommended tab shows the rule the user dictated (Super Admin full; Admin RW on
+Applications, Academic setup, Courses, Lessons, Submissions, Attendance,
+Calendar, Promotion, Reports, Payments, Gallery, Announcements, Users, Students;
+Moderator R on courses/lessons/academic setup and RW on attendance for scanning;
+Student Own on nine student areas). Teacher was then removed by the user's
+answers; Staff is the middle role and gained Gallery RW. Part 1 is 240
+R/W/O checkboxes per role and area plus the six scope questions; Part 2 is 80
+selects (None/Read/Write/Read+Write/Own) seeded from the same rule, with a matrix
+note and reset-to-instruction. Phone shows the table with horizontal scroll and
+a hint; the card layout was discarded at the user's request. Permissions and
+assignment store under `permVersion` 2, are exported with the decisions, and the
+review report's saved decisions and notes are untouched. It replaces the earlier
+split matrix/questions files, which were deleted. No application code or
+migration was changed by this review or Part 2.
+
+Full fix plan (26 November 2026): `docs/current/FULL_APP_FIX_PLAN_2026-11-26.html`
+(53 KB, local). Part 1 is the final permission model: Super Admin full; Admin RW
+on 16 areas and none on Media/R2, Background jobs, App releases, Audit; Staff RW
+on Today, Students, Applications, Courses, Lessons, Quizzes, Attendance, Calendar,
+Gallery, Announcements and R on Academic setup; Moderator RW Attendance and R on
+Academic setup, Courses, Lessons, Calendar; Student Own on nine areas; Teacher
+removed, no assignment table. Part 2 maps all 152 approved findings into 11
+batches with exit checks (1 release blockers, 2 security, 3 academic/data,
+4 notifications/jobs, 5 API contracts, 6 performance, 7 UI/i18n, 8 roles, 9 page
+contracts, 10 dead code, 11 maintainability) and records the 24 Part 2 decisions
+inside their batches. 4 declined items stay declined. The plan changes no
+application code; the next unit starts batch 1.
+
+## All accepted findings fixed (25 November 2026)
+
+Requested: fix every still-open accepted finding, then run three validation
+subagents. This batch closes the remaining 47, so the register is 72 accepted /
+72 fixed / 0 partial / 0 still open (16 declined unchanged).
+
+Data and schema (migration `0138_protect_media_bot_and_phone`, depends on 0137):
+
+- `TelegramNotificationDelivery.bot_config` and
+  `TelegramBroadcastDeliveryMessage.bot_config` record the sending bot; the
+  withdrawal and broadcast-deletion paths build that bot (active bot only as a
+  legacy fallback), so bot rotation no longer breaks deletion.
+- `TelegramWebhookUpdate.processing_started_at` claims an update before any
+  provider call; a retry returns immediately and a failure still records
+  terminal `processed_at`, so an autoretry never replays a reply.
+- `User.phone_normalized` is derived in `User.save()` from the canonical
+  `normalize_phone` and indexed; the migration backfills existing phones and
+  Telegram phone linking filters that column instead of scanning every account.
+- `user_name_order_idx` on (last_name, first_name, username).
+- Dropped three redundant indexes: `academic_payment_student_idx`,
+  `promo_formula_scope_idx`, `lecture_watch_day_date_idx`.
+- Migration `0139_notification_group_key` adds `StudentNotification.group_key`
+  (sha256 of the message identity) and its index; `0140_backfill_notification_group_key`
+  hashes existing rows in committed batches (`atomic = False`);
+  `models.student_notification_group_key` is filled on save and at the four
+  bulk fan-out sites (announcements, redelivery, reminders, event scheduling).
+  The identity lives once in models (`NOTIFICATION_GROUP_FIELDS`,
+  `notification_message_identity`): titles are excluded so a rename does not
+  split a message, and a support reply adds its own idempotency key so
+  generic-bodied replies stay separate. `notification_history_groups` groups on
+  the indexed column; the recipient drawer fetches plain rows and attaches
+  channel counts with two grouped queries.
+- Migration `0141_canonical_level_names` materializes the existing "Level N"
+  fallback for unnamed levels instead of leaving silent empty strings.
+
+Correctness/security fixes in this batch:
+
+- OPEN-07/08 were already done in the previous unit (aggregate override,
+  PROTECT + translated 409).
+- Promotion, year activation and snapshot reconciliation: one transaction-level
+  advisory lock (`lock_academic_transition`) before any row lock removes the
+  year/promotion deadlock; the daily reconcile task stops after a 30-second
+  per-invocation budget.
+- Withdrawal: already-DELETED Telegram rows are never updated again and resume
+  keeps the persisted totals/Telegram counters (`execute_notification_withdrawal`).
+- Broadcast claim: the stale SENDING reset and the recipient claim share one
+  `select_for_update(skip_locked)` transaction; promotion destination creation
+  catches the unique-constraint race.
+- Telegram: stale SENDING digests become `UNKNOWN` and are never re-sent; digest
+  resolution persists the appended "Answered by" text; gallery claim accepts a
+  stale PROCESSING lease, refreshes `updated_at` during a zip, requeues before
+  an autoretry and has an admin Retry action.
+- Settings/deploy: `DJANGO_DEBUG=true`, wildcard `DJANGO_ALLOWED_HOSTS` and
+  `GUNICORN_TIMEOUT>60` are refused by `deploy/blue_green_deploy.sh`; settings
+  refuse wildcard ALLOWED_HOSTS when DEBUG is false; password reset uses
+  `DJANGO_SITE_DOMAIN`/a configured host, never the request Host.
+- Mobile profile PATCH requires the current password; `is_admin` (active,
+  authenticated, admin role) is the one admin predicate used by capability
+  helpers and durable executors; automation auth failure now fails closed.
+- Uploads: direct-upload finalize does the download/validate/publish with no row
+  lock and takes the storage-path lock before the authorization row; APK
+  validation requires `AndroidManifest.xml` + `classes*.dex`; gallery originals
+  publish the MIME decoded by Pillow and videos must carry an ISO `ftyp` box;
+  gallery signed URLs default to one hour (24 h cap) and cache no longer
+  outlives the signature.
+- UI: admin drawer/lightbox/Bootstrap modals share a pin counter, restore
+  scroll and focus, and trap Tab; the student gallery and PDF fullscreen use
+  the same snap-and-restore; the student lightbox sits above the toast stacks;
+  the quiz deadline auto-submit flushes the snapshot before `requestSubmit`.
+- Cleanup: one `parse_bool` rule (JSON strict vs HTML text), one `to_centiseconds`
+  conversion, explicit model imports in `views.py` instead of `import *`, the
+  unused `FileValidator` facade and 19 dead top-level functions deleted, and
+  the five Ruff leftovers plus the E731 lambda fixed.
+
+Reviewer follow-up (same unit, performance review):
+
+- Fixed a live 500 the aggregate rewrite introduced: payment/attendance tab
+  counts now read `.get(level.pk, 0)`, so a level with no matching students no
+  longer raises KeyError.
+- The notification drawer fetches its 25 rows with no GROUP BY and attaches
+  channel counts with two grouped queries; `notification_history_queryset`
+  keeps the bounded annotation only for the per-recipient job list and the
+  materializing check. The grouped page's count is now a distinct `group_key`
+  count (Paginator wrapper) instead of a second full aggregate; a status filter
+  still uses the grouped count.
+- The drawer and withdrawal candidate lookup filter by `group_key` (legacy rows
+  fall back to the identity tuple), so the new index is used.
+- `refresh_pending_quiz_event_snapshots` recomputes and bulk-updates
+  `group_key`, so a single-row save after a quiz-text refresh cannot split the
+  message.
+- Withdrawal reuses one bot cache for the whole job instead of building a bot
+  per recipient; the gallery lease is 3600 s so a long single-file transfer
+  cannot be reclaimed; an HTMX page swap force-releases a modal pin.
+- `deploy/entrypoint.sh` keeps collectstatic but a failure is a warning, so a
+  static-volume problem cannot fail the slot health gate; migration 0139 sets
+  `atomic = False` so the backfill commits per batch.
+
+Reviewer follow-up (security/compliance review):
+
+- Withdrawing with no channel ticked is rejected instead of silently meaning
+  every channel; the button label says "from the selected channels".
+- Exam-reminder idempotency keys use the hour value, not the list position, so
+  editing the configured offsets cannot mark the wrong reminder as sent; the
+  three offset validation messages are translated.
+- The deploy preflight now reads `COMPOSE_ENV_FILE` (the file Compose
+  interpolates) before `.env` and strips inline comments.
+- The message identity is one definition in models.py (see above); a title
+  edit no longer splits a group, and a support reply is separated by its
+  idempotency key.
+- `send_support_digest` treats UNKNOWN as terminal, so a later call cannot
+  revive and re-send a lost-response digest.
+- Migrations split: `0139` schema, `0140` backfill (`atomic = False`), `0141`
+  level names; a failed backfill can be re-run.
+- Gallery keys are deterministic per uploaded bytes, so a retried job
+  overwrites and deduplicates instead of creating duplicate album items.
+- Failed and in-flight finalize re-checks the authorization status before
+  publishing; the stale comment is corrected.
+- `has_active_role` is shared by the role helpers and gallery management;
+  password-reset links refuse a scheme-less domain and its docstring matches
+  the code; two remaining inline centisecond conversions use the canonical
+  helper; copy flags default to False when unchecked.
+
+Verification (disposable PostgreSQL 18 `lms-protect-pg`, Redis 7.4, fresh
+databases migrated through leaf `0141`):
+
+- `notification_grouping_withdrawal.py` 36/36 (one row per message after the
+  group_key move, channel withdrawals, job resume counters).
+- `quiz_reminders.py` 44/44.
+- `protected_academic_delete.py` 7/7, `promotion_override.py` 8/8.
+- `finding_regressions.py` 19/19 (new): parse_bool contracts, group-key
+  stability and support separation, deterministic gallery keys, normalized-phone
+  matching and ambiguity, completed-level payment exclusion, decoded image MIME,
+  video magic rejection, APK structure.
+- `manage.py check` 0 issues; `makemigrations --check` no changes; Arabic
+  `msgfmt -c` clean; encoding audit 963 files; 236 templates compile;
+  `compileall`; Ruff F401/F841/F811/F821/E731 clean; `git diff --check` clean.
+
+Known limits: no live Telegram/Cloudflare/R2/provider call was made; the
+at-most-once webhook claim accepts that a crash before the provider call loses
+that update's reply rather than replaying it; direct-upload finalize can publish
+two objects when two callers race and the loser deletes its own copy; the
+notification group count still runs the paginator count plus the page
+aggregate, now over an indexed hash column instead of text grouping. Browser
+painting of the pin/focus changes and real concurrency races were not measured.
+The local `.env` still sets `GUNICORN_TIMEOUT=1800` and `DJANGO_DEBUG=True` for
+development; the deploy script rejects both in production.
+
+Next safe step: apply `0138`-`0140` in the release window, then spot-check a
+grouped notification row, Telegram withdrawal with a rotated bot, a phone-linked
+Telegram account, and one gallery upload through the admin page.
+
+## Media storage keys, concurrent renames and privacy shield (25 November 2026)
+
+Requested: force the level segment of academic media keys to English, allow
+independent renames when they are not the same item or related, fix the
+overlapping R2 folder cards, and prevent screenshots (web best-effort).
+
+Implemented:
+
+- `media_processing.canonical_academic_media_folder` resolves the first segment
+  of a folder whose second segment is `Academic Year - ...` to the matching
+  `Level.name_en`; a blank English name falls back to `Level <ordering>`. The
+  course and lesson segments stay Arabic. Unknown Arabic level names are
+  rejected, unknown English/custom folders are kept. Both `media_job_create` and
+  `automation_api._canonical_folder` use it. Existing R2 keys are not rewritten
+  (explicit user decision); new jobs store the English level.
+- `storage_coordination.assert_media_outputs_available` checks only the active
+  media job's own manifest/audio/PDF/download/segment base paths. A rename of a
+  different file in the same media folder is allowed; the job's own base, its
+  segment folders and an enclosing folder are blocked. `enqueue_storage_rename`
+  disables the broad media-folder check and uses this precise rule, so
+  independent rename jobs queue side by side.
+- R2 folder cards: the label is a shrinking, wrapping flex item and the folder
+  icon/menu no longer shrink, preventing long names such as "Downloadable
+  Files" from painting over the icon.
+- Web screenshot deterrence: `media_privacy.css`, `media_privacy.js` and
+  `partials/media_privacy_shield.html` hide media while the page is unfocused or
+  in a background tab, block the media context menu/drag and hide media when
+  printing. Loaded in the new shell, the legacy shell and the offline library.
+  A browser cannot block the operating-system screenshot tool; true prevention
+  requires the native mobile app (`expo-screen-capture`), which was not changed.
+
+Changed files: `management_system/media_processing.py`, `automation_api.py`,
+`views.py`, `storage_coordination.py`, `storage_jobs.py`,
+`static/css/admin_workspace.css`, `static/css/media_privacy.css` (new),
+`static/js/media_privacy.js` (new),
+`templates/partials/media_privacy_shield.html` (new),
+`student_next/base.html`, `base.html`, `pwa/offline_library.html`, Arabic
+catalog, `project_memory.md`, this file, and the durable smokes
+`load_tests/smoke/media_level_key.py` and
+`load_tests/smoke/storage_rename_concurrency.py`.
+
+Verification:
+
+- `media_level_key.py` 6/6: Arabic level -> English, blank English -> Level 4,
+  English kept, unknown English kept, non-academic untouched, unknown Arabic
+  rejected.
+- `storage_rename_concurrency.py` 5/5: a different file can be renamed during a
+  media job; a second independent rename queues; the job's own base and an
+  enclosing folder are blocked; a sibling folder is allowed.
+- `node --check` on the privacy script; templates load; CSS braces 1044/1044;
+  `msgfmt -c`; `manage.py check`, `makemigrations --check`, encoding audit,
+  `compileall`, Ruff and `git diff --check` are green (the three `views.py`
+  F401/F841 lines are the pre-existing OPEN-87 leftovers).
+
+Known limits: no browser/Playwright available, so the R2 card overlap and the
+privacy shield were not visually measured; the web shield deters but does not
+stop OS screenshots. Existing Arabic-level keys remain until a separate storage
+rewrite is authorized. The register still has 25 fixed, 0 partial and 47 open;
+next are OPEN-08 and OPEN-07.
+
+## Partial findings closed (25 November 2026)
+
+Requested: fix all ten findings that were still partial after validation, and
+explain "still open". "Still open" means the validation confirmed the defect is
+present in the current code; it is not the decisions-file `accepted` flag.
+After this batch: 72 accepted, 25 fixed, 0 partial, 47 still open.
+
+Fixed in this batch:
+
+- OPEN-03/04/05: `storage_ownership.PRIVATE_STORAGE_PREFIXES` is one canonical
+  private union shared by the generic storage browser and `media_gate`
+  (`PRIVATE_MEDIA_PREFIXES` derives from it). It covers applications,
+  admin-operations, galleries, Raw Files, gallery-staging, direct-upload
+  staging/final, Telegram Support/Broadcast, app-releases, historical-intake and
+  legacy-imports. Every private prefix is admin-only in the generic browser;
+  `admin-operations/` is denied to every browser role; transitions stay in the
+  same private namespace (applications keep the same student owner).
+- OPEN-12: `web_push._send_one` re-reads `web_push_withdrawn_at` and
+  `cancelled_at` after the claim instead of trusting the cached notification.
+- OPEN-15/54/55: the Arabic catalog was re-extracted and translated. `msgfmt`
+  reports 4386 translated messages with no untranslated or fuzzy entries; the
+  named admin/upload labels resolve in Arabic. The prior catalog did not contain
+  the newer media-gate, direct-upload, session-cleanup and admin labels.
+- OPEN-17: `SECURE_PROXY_SSL_HEADER` is set only when
+  `DJANGO_TRUST_X_FORWARDED_PROTO` is explicitly true. `.env.example` and
+  `deploy/setup_env.sh` carry the flag; direct deployments stay safe.
+- OPEN-51: `start_quiz_attempt`, `submit_answers`, `save_snapshot` and
+  `reconcile_snapshots` all take the Quiz row lock, closing the start/submit
+  snapshot race.
+- OPEN-66: `CORS_ALLOW_ALL_ORIGINS` is controlled only by
+  `DJANGO_CORS_ALLOW_ALL_ORIGINS`; DEBUG alone no longer enables it.
+- OPEN-73: `REMEDIATION_CHECKLIST.md` records the 0131 accepted-loss gate with a
+  pre-apply row count and archive step.
+- OPEN-82: `render_dashboard` no longer emits the duplicate per-page INFO line;
+  the monitoring vhost writes `access_log /dev/stdout lms_safe`.
+- OPEN-83: nine dead `aw-*` selectors were removed and the smoke now calls
+  `_online_attendance_outcome`; the `online_attendance_score_for_lesson` wrapper
+  is gone.
+
+Changed files: `management_system/storage_ownership.py`, `media_gate.py`,
+`web_push.py`, `quiz_attempts.py`, `progress_activity.py`,
+`utils/helpers.py`, `learning_platform/settings.py`, `.env.example`,
+`deploy/setup_env.sh`, `deploy/setup_infrastructure.sh`,
+`management_system/static/css/admin_workspace.css`,
+`load_tests/smoke/phase08_attendance_cleanup.py`,
+`load_tests/smoke/notification_grouping_withdrawal.py`,
+`load_tests/smoke/storage_prefix_union.py` (new), Arabic catalog,
+`docs/current/REMEDIATION_CHECKLIST.md`, the decisions JSON/HTML, the validation
+report, `project_memory.md` and this file. No migration was added.
+
+Verification:
+
+- `storage_prefix_union.py` 18/18: union completeness, gate parity, encoded
+  private keys, admin/staff/student management, namespace transitions, list
+  filtering.
+- `notification_grouping_withdrawal.py` 36/36, including the new post-claim
+  withdrawal recheck.
+- `phase08_attendance_cleanup.py` passes with the canonical
+  `_online_attendance_outcome`; `phase07_gate --contract-only` passes.
+- Settings checks: proxy header `None` by default and the tuple when the flag is
+  true; CORS allow-all false with DEBUG on and false flag, true with the
+  explicit flag.
+- `msgfmt -c` and `compilemessages -l ar`: 4386 translated, no untranslated or
+  fuzzy entries; named labels verified via `gettext`.
+- `manage.py check`, `makemigrations --check` (no changes), encoding audit 949
+  files, `compileall`, Ruff and `git diff --check` clean; CSS braces 1041/1041.
+- `question_removal.py` 29/29, `quiz_reminders.py` 44/44, `media_key_boundary.py`
+  17/17 and `phase08_direct_uploads.py` (including cases 8 and 10) remain green.
+
+Known limits: the storage browser is now stricter for staff; dedicated gallery,
+app-release, support and intake flows keep their own capabilities. The live
+Cloudflare rule must be republished because the private prefix list grew (the
+drift check will report it). Existing deployments must add
+`DJANGO_TRUST_X_FORWARDED_PROTO=True` where Nginx terminates TLS, otherwise
+Django stops trusting the forwarded scheme. `bash -n` for the two deploy
+scripts could not run in this session (`/bin/bash` is unavailable); the edits
+are heredoc/one-line shell changes and were reviewed, but the shell syntax gate
+is open. No browser or concurrency runtime was run; the quiz lock change is
+source-reviewed, not raced.
+
+Next safe step: OPEN-08 (PROTECT/409) and OPEN-07 (aggregate override), then the
+Telegram idempotency and remaining concurrency findings in the validation
+report.
+
+## Open findings validation and priority fix batch (25 November 2026)
+
+Requested: re-validate the 71 accepted findings against the current tree, mark
+the ones already fixed, and continue with the next findings.
+
+Validation: six read-only batches covered all accepted findings. Result after
+this batch: 72 accepted, 12 fixed, 10 partial, 50 still open. The full per-ID
+status and evidence are in `docs/current/OPEN_FINDINGS_VALIDATION_2026-11-25.md`
+(local, gitignored). `docs/current/open-findings-decisions.json` now carries
+`fixed`/`fixed_evidence` for OPEN-06, 11, 14, 29, 31, 46, 69, 70, 76, 77, 78 and
+88; the HTML decision page seeds the same fixed markers and counts them.
+
+Fixed in this batch:
+
+- OPEN-29: `attendance_tasks.reconcile_daily_attendance` now reconciles
+  yesterday and today, so a late entrance or a missed worker run is repaired;
+  the operation stays idempotent and bounded to two days.
+- OPEN-46: `views.attendance_correction` validates every field before writing,
+  runs inside `transaction.atomic()` with a `select_for_update(of=("self",))`
+  re-read, and catches `IntegrityError`. Invalid action/date/unscheduled/
+  duplicate requests no longer fall through to `save()`.
+- OPEN-11: every named unscoped lock now uses `select_for_update(of=("self",))`:
+  the 2-second heartbeat `ViewingSession`, aggregate `EvaluationResult` and
+  `Enrollment` locks, the destination `AcademicYearLevel`, historical-intake
+  offerings, images, and Telegram conversations. Related shared Lesson/
+  Offering/Year rows are no longer locked by these statements.
+- OPEN-69: `expire_abandoned_direct_uploads` locks the stale PENDING rows with
+  `skip_locked`, commits `EXPIRED`, and only then deletes staged bytes. A crash
+  can leak bytes but cannot leave a PENDING row pointing at deleted bytes.
+- OPEN-77/78/76: `validate_media_storage_key` runs at `resolve_media_link` and
+  rejects absolute paths, backslashes, NUL/control characters, query/fragment
+  markers, dot components and URLs before boto3. `normalize_segment_key`
+  rejects a leading slash instead of stripping it. HLS manifest reads are capped
+  at 2 MiB in both the heartbeat parser and the gate playlist builder, and
+  `download_from_bucket` accepts a `max_bytes` cap that refuses the object
+  before reading it.
+- OPEN-06: direct-upload finalize accepts `expected_document_type` and compares
+  it with the capability metadata before publishing and before the FINALIZED
+  short-circuit. Authorize-time metadata now wins over later caller metadata,
+  so the document type and applicant binding cannot be rewritten. A wrong field
+  returns `document_type_mismatch` without burning the capability;
+  `finalize_application_documents` passes the field it is finalizing.
+- Previously fixed and now marked: OPEN-14, OPEN-31, OPEN-70, OPEN-88.
+
+Changed files: `management_system/attendance_tasks.py`, `views.py`,
+`progress_activity.py`, `academic_enrollment.py`, `academic_evaluation.py`,
+`historical_intake.py`, `telegram/support.py`, `media_segment_keys.py`,
+`media_delivery.py`, `utils/hls_parser.py`, `utils/storage_operations.py`,
+`direct_uploads.py`, `utils/application_uploads.py`, Arabic catalog,
+`load_tests/smoke/attendance_correction.py` (new),
+`load_tests/smoke/media_key_boundary.py` (new),
+`load_tests/smoke/phase08_direct_uploads.py`, the decisions JSON/HTML,
+`docs/current/OPEN_FINDINGS_VALIDATION_2026-11-25.md`, `project_memory.md` and
+this file. No migration was added in this batch.
+
+Verification:
+
+- `load_tests/smoke/attendance_correction.py` 10/10: invalid action/date/
+  out-of-year/unscheduled/duplicate requests leave the row unchanged; a valid
+  correction writes once; yesterday's reconciliation is repaired while two days
+  ago is not; the scoped lock queries render `FOR UPDATE OF`.
+- `load_tests/smoke/media_key_boundary.py` 17/17: relative and Arabic/space keys
+  accepted; absolute, dot, backslash, query, fragment, NUL, double-slash and URL
+  keys rejected; declared/streamed oversized manifests refused before/while
+  reading; a normal manifest returns.
+- `load_tests/smoke/phase08_direct_uploads.py` passes all cases, including
+  case 8's terminal-before-delete assertion and case 10's document-type
+  binding, metadata authority and FINALIZED rejection.
+- `phase07_gate.py --contract-only` passes. `question_removal.py` 29/29,
+  `quiz_reminders.py` 44/44 and `notification_grouping_withdrawal.py` 35/35
+  remain green from the earlier units.
+- `manage.py check`, `makemigrations --check` (no changes), encoding audit,
+  `compileall`, Ruff and `git diff --check` are green for this batch; the three
+  `views.py` F401/F841 findings are the pre-existing OPEN-87 leftovers.
+
+Known limits: validation is source-level; no concurrency, browser, provider or
+production-data run was performed. The stricter media-key rule rejects any
+legacy lesson link that stored a leading slash or injection characters; those
+objects now return an authorization error until the stored key is corrected.
+The permanent-delete question path can make a concurrent student submit fail
+its foreign key rather than orphan it. Fifty accepted findings remain open;
+the validation report lists them and the next order.
+
+Next safe step: OPEN-08 (PROTECT migration + 409) and OPEN-07 (aggregate
+override), then OPEN-26/28/33 (Telegram idempotency) and OPEN-03/05 (one
+private-prefix union).
+
+## OPEN-31: quiz question removal keeps submitted answers (25 November 2026)
+
+Requested: OPEN-31 in `docs/current/OPEN_FINDINGS_2026-11-25.html` - the quiz
+editor hard-deleted questions that already had submitted answers, leaving
+`Submission.question` NULL, hiding the old answer everywhere and making
+`Submission.serialize()`/`assign_grade()` reachable `AttributeError`s. The
+decisions JSON marked it undecided; the user chose: ask per removal, keep the
+old question/answer visible in the student result, management submission,
+editor Removed list and CSV, exclude earned marks and quiz points, and mark the
+finding accepted in the JSON and HTML.
+
+Implemented:
+
+- `Question.removed_at` (migration `0136_question_removed_at`, depends on
+  `0135`) marks a question removed after answers exist. It is not a soft-delete
+  of the quiz content: the question leaves every exam/attempt/count/total path
+  but its row and its `Submission` rows stay.
+- `update_quiz` now computes removed questions from active questions only. If
+  any removed question has saved answers and no `removal_choice` was posted, it
+  writes nothing, restores the posted form and shows a confirmation card with
+  each old question, type, points, correct answer and submitted-answer count.
+  The operator chooses Preserve (default) or Delete permanently. Preserve sets
+  `removed_at` on questions that have saved answers and hard-deletes the rest;
+  Delete permanently is admin-only (`can_delete_content`), deletes those saved
+  answers and then the questions. Both paths keep the existing quiz total
+  calculation (the posted active question grades), so the removed points leave
+  `Quiz.total_grade`; `regrade_quiz_submissions` recalculates every
+  `Grade.total_grade` without the archived questions.
+- The editor shows a read-only Removed questions list (text, type, points,
+  correct answer, submitted count, removed date). Active question counts and the
+  editor form exclude archived questions.
+- Every attempt path excludes removed questions: student preview/exam/closed
+  views, `quiz_attempts` normalization/submission/reconciliation, mobile
+  `student_quiz_data` (graded students still receive the archived question they
+  answered with `removed=True`), duplicate/copy paths, and server-side question
+  selection.
+- Every count/total path excludes them: grade regrading and totals, manual
+  correction total, academic evaluation points/earned/unresolved/mismatch,
+  admin Today ungraded queue, quiz dashboard `question_count`, course/quiz
+  question counts, content detail and academic audit. Student/admin review
+  still includes the archived submissions and shows "Removed from quiz - not
+  counted"; manual grading inputs are not rendered or accepted for them.
+- CSV exports include archived questions/answers with a Status column and
+  marked submission headers; the stored per-question earned value remains
+  visible while the row total uses the recalculated grade.
+- `Submission.serialize()`/`assign_grade()` now tolerate a null question for
+  legacy orphan rows (inert answer, no crash).
+
+Changed files: `management_system/models.py`,
+`migrations/0136_question_removed_at.py` (new),
+`quiz_grading.py`, `quiz_attempts.py`, `academic_evaluation.py`,
+`academic_copy.py`, `admin_today.py`, `views.py`, `utils/student_data.py`,
+`utils/csv_export.py`, `student_experience/course.py`,
+`student_experience/quiz.py`, `management/commands/audit_academic_levels.py`,
+`templates/partials/quiz_form_content.html`,
+`templates/partials/quiz_review_cards.html`,
+`templates/questions_rendering.html`, `static/css/quiz_review.css`, Arabic
+catalog, `project_memory.md`, this file, `docs/current/open-findings-decisions.json`,
+`docs/current/OPEN_FINDINGS_2026-11-25.html`, and the durable smoke
+`load_tests/smoke/question_removal.py`.
+
+Verification (disposable PostgreSQL 18 `lms-open31-pg` + Redis 7.4, full chain
+to leaf `0136`, rolled back):
+
+- `load_tests/smoke/question_removal.py` 28/28: the first save asks and writes
+  nothing; the confirmation lists the old question/answer; Preserve archives
+  the question and keeps its saved answer; quiz total 20 -> 10 and student total
+  17 -> 10; active question list and `normalize_answers` drop it; the editor
+  Removed list renders; the student result and management submission show the
+  old question/answer and the removed badge; no manual-grade input for it;
+  the ungraded queue ignores it; the exam payload excludes it while the graded
+  payload keeps it with `removed=True`; full and single-submission CSV keep and
+  mark it; permanent delete removes the question and its saved answers and
+  recalculates the total; staff cannot edit a quiz with submissions; a legacy
+  null-question submission serializes and assigns inertly.
+- Migration `0136` applied, reversed to `0135`, re-applied.
+- Regression: `quiz_reminders.py` 44/44, `notification_grouping_withdrawal.py`
+  35/35 on the same disposable stack.
+- `manage.py check` 0 issues; `makemigrations --check` no changes;
+  `audit_text_encoding` 944 files; `msgfmt -c` clean; templates load;
+  `compileall` clean. Ruff F401/F811/F821/F841 reports only the three
+  pre-existing `views.py` leftovers also listed in OPEN-87; no new findings.
+
+Known limits: a live `QuizAnswerSnapshot` answer to a removed question is
+discarded at submit (no `Submission` exists yet, so no confirmation is
+requested); the question is then hard-deleted if it had no saved answers. The
+permanent-delete path locks the removed question rows before deleting their
+saved answers, so a concurrent submit waits and then fails its foreign key
+instead of creating a new orphan. Archived questions are read-only; restoring
+one means adding it again as a new question. The stored per-question CSV earned
+value is shown for archived questions even though it is not in the total; the
+Status/header marks that. Browser and live provider checks were not run.
+
+Next safe step: deploy `0136`, open a quiz with submissions, remove one question
+and confirm Preserve, then check the student result, management submission and
+CSV.
+
+## Notification history grouping and channel withdrawal (25 November 2026)
+
+Requested: one row per notification message in Notification history (the page
+was splitting one send into 2-3 rows), with the option to withdraw a grouped
+message from all or some channels.
+
+Implemented:
+
+- Group identity no longer includes localized bodies or per-student windows.
+  `NOTIFICATION_GROUP_FIELDS` is type + source ids + title; private support
+  messages keep their body through `SUPPORT_GROUP_FIELDS`. One quiz reminder to
+  200 students with different local times is now one row, and the 24h/2h
+  occurrences of the same quiz merge into that row. `notification_message_identity`
+  follows the same rule, so the group row, recipient drawer and withdrawal all
+  target the same rows.
+- `notification_history_groups` groups by conditional body expressions
+  (`group_body_ar/en`), keeps a representative body for display
+  (`display_body_ar/en = Max(...)`), and reports per-channel withdrawn counts.
+- `StudentNotification` gained `inbox_withdrawn_at`, `web_push_withdrawn_at`,
+  `mobile_push_withdrawn_at`, `telegram_withdrawn_at`; `withdrawn_at` remains
+  the all-channel marker. Migration `0135_notification_channel_withdrawal`
+  (depends on `0134`) is additive.
+- `notification_withdrawal.withdraw_student_notification(..., channels=None)`
+  accepts `inbox`, `web_push`, `mobile_push`, `telegram` and sets only those
+  timestamps. All-channel withdrawal also sets `withdrawn_at`/`cancelled_at` and
+  preserves the previous behaviour. Queued deliveries are skipped per selected
+  channel; Telegram deletion runs only for the Telegram channel; the mobile
+  recall count only applies to mobile push. Invalid or empty selections are
+  rejected. `execute_notification_withdrawal` reads `job.input["channels"]`
+  (absent means all) and `message_withdrawal_candidates` counts only recipients
+  missing a selected channel.
+- Delivery gates honour the new timestamps: inbox queryset and history inbox
+  counts exclude inbox-withdrawn rows; Web Push scan/claim/materialization and
+  `_send_one`; Telegram claim, materialize, send authorization and retry; Expo
+  mobile materialize, claim, retry recovery and stale recovery. The mobile
+  `notification_withdrawals` cursor now returns ids withdrawn on mobile push as
+  well as the all-channel marker.
+- The grouped history row shows per-channel withdrawn pills and one Withdraw
+  form with Inbox / Browser push / Mobile push / Telegram checkboxes (all
+  checked by default). The form posts the selection; the job stores it, and the
+  conflict key includes the selected channels so different selections are
+  separate jobs. A missing `channels` field still means all channels for old
+  clients.
+- Group status marks a group withdrawn when every recipient is fully withdrawn,
+  or when the inbox was the only channel and every inbox copy was withdrawn.
+
+Changed files: `management_system/models.py`,
+`migrations/0135_notification_channel_withdrawal.py` (new),
+`notification_history.py`, `notification_withdrawal.py`,
+`notification_views.py`, `job_monitor.py`, `mobile_push.py`,
+`mobile_notifications.py`, `telegram/notifications.py`, `web_push.py`,
+`utils/student_data.py`, `templates/partials/notification_history_groups.html`,
+`static/css/admin_workspace.css`, Arabic catalog, `project_memory.md`, this file,
+and the durable smoke `load_tests/smoke/notification_grouping_withdrawal.py`.
+
+Verification (disposable PostgreSQL 18 `lms-notif-group-pg` + Redis 7.4, full
+chain to leaf `0135`, rolled back):
+
+- `load_tests/smoke/notification_grouping_withdrawal.py` 35/35: one row for
+  three recipients with different bodies; support messages stay separate; group
+  recipient resolution; Telegram-only, mobile-only, browser-only and inbox-only
+  withdrawals touch only their channel and leave `withdrawn_at` unset until the
+  last channel; queued deliveries are skipped per channel; the Expo recall
+  field is set; Web Push materialization excludes the withdrawn channel; the
+  group reports per-channel withdrawn counts; the grouped page renders the
+  channel checkboxes; the HTTP withdrawal creates a job with
+  `channels=["telegram"]`; invalid channels queue nothing; the executor applies
+  only the selected channel and completes.
+- `manage.py check` 0 issues; `makemigrations --check` no changes; Arabic
+  catalog compiles (`msgfmt -c`); Ruff F401/F811/F821/F841 clean; templates
+  load; `compileall` and `git diff --check` clean. The earlier reminder smoke
+  (44/44) predates this unit; its affected paths are the inbox queryset and the
+  Web Push gates, both covered by this unit's checks.
+
+Known limits: a browser notification already displayed cannot be removed from
+the server; withdrawing browser push cancels queued deliveries and stops future
+ones only. Mobile push removal is performed by the app on its next sync through
+the withdrawal cursor. Channel-specific withdrawals do not record a per-row
+actor; the durable `AdminOperationJob` records the operator and the selected
+channels. Grouping by title + source means a later re-publication of the same
+lesson/quiz event can merge into the existing row. An admin resend creates a
+fresh notification copy without channel timestamps, so an explicitly resent
+message can reach a channel that was previously withdrawn.
+
+Next safe step: deploy `0135`, open Notification history, confirm a large send
+is one row, and withdraw one channel to confirm the row pills and the job
+report.
+
+## Exam reminders (25 November 2026) - previous task
+
+Requested: remind students who have not taken an exam before it closes, through
+web push and Telegram, capped in number, switchable per student and per quiz,
+and stoppable by the student from their learning page and from a Telegram button
+without affecting lesson/quiz-opening notifications.
+
+Implemented:
+
+- `StudentNotification.NotificationType.QUIZ_REMINDER` and
+  `TelegramNotificationDelivery.NotificationType.QUIZ_REMINDER`; both existing
+  `*_source_matches_type` check constraints extended (migration
+  `0134_quiz_reminders`, depends on `0133`).
+- `QuizSettings.exam_reminders_enabled` (default on) and
+  `exam_reminder_offsets` (default `"24, 2"`, 1-5 comma-separated hours before
+  closing). `models.parse_exam_reminder_offsets` is the one parser (whole hours
+  1..720, unique, descending, max 5); `QuizSettings.clean` normalizes the value
+  and rejects invalid input with a translated field error.
+- `Quiz.reminders_enabled` (default on) with an admin checkbox in the quiz
+  editor, and `User.quiz_reminders_enabled` (default on) with a POST switch on
+  both My Learning shells.
+- New `management_system/quiz_reminders.py`: `schedule_quiz_reminders` runs
+  every 5 minutes through `management_system.tasks.schedule_exam_reminders`
+  (beat entry `schedule-exam-reminders`). It scans only published quizzes in
+  published, active-year offerings whose own or per-student closing is inside
+  the largest offset horizon, then creates at most one reminder per student per
+  due offset keyed `quiz:<id>:user:<id>:reminder:<n>`. Submitted students are
+  excluded by `eligible_quiz_students`; live `QuizAnswerSnapshot` attempts and
+  opted-out accounts are excluded here. An offset earlier than the student's own
+  opening never fires; per-student `QuizStudentOpening` closings are honoured.
+- Delivery reuses the existing channel workers (no new provider code): Web Push
+  materializes `WebPushDelivery` rows, Telegram materializes
+  `TelegramNotificationDelivery` rows and sends the stored Arabic reminder text
+  with an inline "Stop exam reminders" button (`reminderoff` callback). The send
+  boundary rechecks every switch and the submission rule: Web Push filters the
+  claim by the per-student flag, `Quiz.reminders_enabled` and the global switch,
+  excludes reminders with a `Grade`, and repeats the `Grade` check in `_send_one`
+  after claiming; Telegram batches the same Grade pairs once and passes them, the
+  global flag and the per-student flag into `_authorized_delivery`. Expo mobile
+  push excludes the reminder type, including on admin redelivery copies.
+- `student_quiz_reminder_preference` (POST `/notifications/exam-reminders/`,
+  route `student-quiz-reminder-preference`) validates `enabled` in {0,1},
+  updates only `User.quiz_reminders_enabled`, and redirects to a safe `next`
+  (default `/courses/`). CSRF is enforced.
+- Reminders are inbox-visible and grouped under the inbox "Quizzes" tab
+  (`utils/student_data._STUDENT_NOTIFICATION_FILTERS` now maps to tuples;
+  `_student_inbox_counts` counts both quiz types). New-shell notification icons
+  treat a reminder like a quiz opening.
+- `notification_redelivery` now keeps a reminder copy's push expiry at the
+  closing time, like quiz openings.
+
+Changed files: `management_system/models.py`,
+`migrations/0134_quiz_reminders.py` (new), `quiz_reminders.py` (new),
+`tasks.py`, `notification_views.py`, `urls.py`, `views.py` (quiz create/update
+checkbox + rejected-form state), `forms.py` (QuizSettingsForm), `admin.py`,
+`telegram/notifications.py`, `telegram/navigation.py`, `telegram_tasks.py`,
+`web_push.py`, `mobile_push.py`, `notification_redelivery.py`,
+`utils/student_data.py`, `templates/student_next/courses.html`,
+`templates/course_view.html`, `templates/partials/quiz_form_content.html`,
+`templates/partials/quiz_settings_content.html`,
+`templates/student_next/partials/notification_history_items.html`,
+`templates/student_next/partials/notification_panel.html`,
+`static/css/student_next.css`, `learning_platform/settings.py`, Arabic catalog
+(`django.po`/`django.mo`), `project_memory.md`, this file, and the durable
+smoke `load_tests/smoke/quiz_reminders.py`.
+
+Decisions and invariants:
+
+- "Taken" means a submitted `Grade` (canonical `eligible_quiz_students`); a
+  live-but-unsaved attempt is excluded too, and an expired untouched attempt
+  counts as not taken.
+- Each configured offset sends exactly once per student per quiz; the number of
+  offsets is the maximum number of sends. A worker outage catches up one
+  reminder per tick and never exceeds the cap.
+- Opt-out is per student and per quiz only for this reminder type; lesson,
+  quiz-opening, announcement and support notifications are untouched.
+- `QuizSettings.exam_reminder_offsets` is validated in the form/model, not by a
+  regex DB constraint, so SQLite and PostgreSQL behave the same.
+
+Verification (disposable PostgreSQL 18 container `lms-quiz-reminder-pg` on a
+random loopback port, Redis 7.4 container, full migration chain to leaf `0134`):
+
+- `load_tests/smoke/quiz_reminders.py` 44/44 checks pass (rolled back): one
+  due-offset reminder; submitted/opted-out/in-progress/disabled-quiz/draft/
+  archived/closed/future-opening/too-early-offset all excluded; per-student
+  extended closing defers; rerun idempotent; two offsets produce two reminders
+  and a third tick produces none; Web Push and Telegram materialize; opt-out,
+  per-quiz disable and the global switch block an already-materialized Telegram
+  send; submission blocks Telegram and Web Push sends (including a delivery
+  claimed before submission, and a reminder that was still claimable); skipped
+  Web Push deliveries are counted instead of retried; ordinary non-reminder Web
+  Push deliveries still claim; stored Arabic text and the `reminderoff` button
+  are correct; CSRF 403, invalid value 400, off/on 302 with the flag flipped;
+  Quizzes inbox tab includes reminders; Telegram stop callback disables
+  reminders, answers the callback and removes the button; both learning shells
+  render the switch.
+- Temporary admin check 8/8 plus a final 5/5 recheck after the layout change:
+  Quiz Settings renders and saves `"24, 2"`, rejects invalid offsets, quiz
+  create/update expose the per-quiz checkbox, and a disabled quiz renders it
+  unchecked. The page now has one Save action below both cards.
+- `manage.py check` 0 issues; `makemigrations --check --dry-run` no changes;
+  `audit_text_encoding` 940 files; `msgfmt -c` on the Arabic catalog;
+  `compileall` and the eight changed templates load; Ruff F401/F811/F821/F841
+  clean on the new and changed modules; `git diff --check` clean.
+- Query shape: each candidate quiz does one openings query, one existing-reminder
+  keys query, one audience query and bounded `bulk_create` batches; no
+  per-student read. Not measured at 10k students (no data seeded).
+
+Known limits: no live provider send (no bot token/VAPID in this environment) and
+no Expo run; the scheduler was exercised by direct calls, not by Celery Beat. A
+Web Push delivery already claimed as `sending` when the student opts out or
+submits can still complete; the claim (`_claim_due`) and post-claim `_send_one`
+checks make that window milliseconds rather than the 15-second scheduler tick.
+Migration `0134` replaces two check constraints, so PostgreSQL validates the
+existing `StudentNotification` and `TelegramNotificationDelivery` rows; the added
+fields are cheap, but apply it in the release window. Host Django is 5.2.17, not
+the 5.1.4 target. The working tree remains unstaged and undeployed.
+
+Next safe step: deploy with `0134`, confirm the new beat task logs
+`exam_reminders_created` for a real quiz closing within 24 hours, and open My
+Learning plus one Telegram reminder to confirm the switch and stop button.
+
+## Two-pass deep audit (23 November 2026) - previous task
+
+24 parallel read-only audit agents (12 per pass) covered every subsystem plus
+commands/scripts, mobile/automation APIs, templates/email/PWA, CSS/RTL, i18n,
+concurrency, validators, quality, observability and fix verification. Full ranked
+findings are in `docs/current/DEEP_AUDIT_2026-11-23.html` (gitignored, local only).
+
+Applied 35 bounded fixes in the working tree, uncommitted and undeployed:
+- pass 1 (15): gettext `_` shadowing (passkey/pwa); strict checkbox parsing for
+  four portal toggles; per-row R2 bucket in upload sweep; mobile
+  `require_all_answers`; CSV injection + N+1 in single-submission export; passkey
+  redirect allowlist from configured hosts; canonical client IP for passkey
+  limits; admin recovery queue route; biometric installation ownership; quiz
+  import duration default; labelled exam inputs; 4 MiB body ceiling; throttled
+  heartbeat active seconds; online-student and zero-denominator evaluation.
+- pass 2 (15): preserve aggregate overrides; caption semantics and R2 `hidden`
+  contract; sanitized R2 API errors; removed duplicate `.sn-toast` rule; nav
+  aria-labels; quiz-submit body guard; strict automation key; `.dockerignore`
+  secret exclusions; CSV metadata sanitizing; OTP expiration on mobile
+  revocation; external-link rel; language selector labels; error-page RTL; five
+  Arabic quiz translations compiled.
+- verification follow-up (4): 4 MiB upload cap actually applied in .env,
+  setup_env.sh and .env.example; remaining CSV metadata cells sanitized with
+  first-wins duplicate ordering; accurate deduplicated zero-denominator message;
+  import-duration display fallback 60 -> 0.
+
+Key open risks (source-proven, not runtime-reproduced): private R2 prefixes
+manageable by staff; cascading content deletes; aggregate override ignored by
+promotion; AcademicYear/EvaluationResult deadlock and unscoped `select_for_update`;
+Web Push withdrawal race; bot rotation breaking Telegram deletion; permanently
+non-converging 1 Hz heartbeat retry; ~163 remaining untranslated Arabic msgids.
+
+Refuted/narrowed: pass-1 NOTIF-01 (update id is local webhook pk, not provider
+id); ACAD-01 applies only to aggregate overrides; automated lesson deletion is
+already guarded; cross-purpose direct-upload token reuse is blocked.
+
+Verification: ruff/py_compile/node --check/Django check/template loads/CSS brace
+checks/compilemessages/audit_text_encoding all pass. No DB, provider, browser or
+migration runtime was available; do not claim runtime acceptance.
+
 Read [AGENTS.md](AGENTS.md), [CODING_GUIDE.md](CODING_GUIDE.md) and
 [project_memory.md](project_memory.md). The
 [approved checklist](docs/current/REMEDIATION_CHECKLIST.md) owns cleanup policy.
@@ -65,6 +2354,88 @@ now capped at one request per second.
 
 Next safe step: deploy, then confirm `/api/progress/heartbeat/` request rate
 falls within a minute of the switch as old tabs receive the terminal answer.
+
+## Residual progress-heartbeat flood from uncreditable ranges (2026-11-25)
+
+Production evidence: `/api/progress/heartbeat/` served about 14-17 requests per
+second from retries. Stuck `ViewingSession` rows showed sequences of 593, 1727,
+2863 and 3892 with `superseded_at` or `ended_at` set and stored
+acknowledgements of `credit_budget_exhausted` or `partial_progress`.
+
+Root cause: a non-live (superseded, ended or expired) session never refreshed
+`last_heartbeat`, so the two-second report floor in `progress_activity.py` did
+not apply. Its acknowledgement also stayed `status=ok` with a suffix that could
+never be credited, and the browser queue re-posted every stored suffix at
+`PROGRESS_QUEUE_RETRY_DELAY_MS` (1000 ms) and on every page load.
+
+Changes:
+
+- `management_system/progress_activity.py::apply_progress_heartbeat`: a
+  non-live accepted sample now sets and saves `last_heartbeat` (added to the
+  final `update_fields`), so replay traffic is covered by the existing
+  two-second floor. A remainder is answered `status="rejected"`,
+  `terminal=True` when it can never be credited: `outside_media_timeline`,
+  `heartbeat["ended"]`, or `not live_window`. A live session whose budget can
+  still grow keeps `status="ok"`, `terminal=False` and `remaining_ranges`. The
+  returned `ProgressHeartbeatResult` now also carries the acknowledgement's
+  `status`, `reason` and `terminal` next to `stored_acknowledgement`.
+- `management_system/static/js/alpine/components/progressTracker.js`:
+  `progressQueueReconcilePending` returns `deferRetry` for ok
+  `credit_budget_exhausted`/`partial_progress` answers and drops remaining
+  ranges on `outside_media_timeline`; `dispatchProgressQueueLocked` returns
+  `!reconciled.deferRetry`, so a budget-deferred entry stays in localStorage
+  with its buffered ranges and is retried by the next normal 60-second
+  heartbeat or page load. Any acknowledgement with `terminal` now removes the
+  queue entry instead of leaving a terminal entry in localStorage forever.
+- Review follow-up (same unit): an HTTP 400/401/403/404/410 refusal now removes
+  the queue entry instead of writing a permanent tombstone (which counted
+  toward the 100-entry cap and could eventually block every new save); a legacy
+  `terminal` tombstone is removed when a reconcile pass meets it; the first
+  session no longer repeats the init queue reconcile (`if (hadSession)`), and
+  overlapping reconcile passes are serialized, so a page load posts a stored
+  entry once. Stored-acknowledgement results now also copy the stored
+  `status`/`reason`/`terminal` into the result fields.
+
+Contract: `rejected` + `terminal=true` for outside-timeline and non-live
+remainders; `ok` + `terminal=false` + `remaining_ranges` only while the session
+is live; a late flush that fits the frozen earned budget stays `ok` and is
+persisted; exact duplicate replay still returns the stored acknowledgement.
+
+Tests: `load_tests/smoke/phase08_progress_queue.js` adds deferred-budget,
+terminal-removal, terminal-`status=ok`, HTTP-refusal removal, legacy-tombstone
+cleanup, single-post-per-load and first-session-no-repeat assertions;
+`load_tests/smoke/phase08_heartbeat.py` adds live-partial-retryable,
+late-flush-with-budget, non-live `last_heartbeat` refresh, superseded
+budget-exhausted terminal, terminal-ack-exact-replay, live outside-timeline
+terminal and ended-with-remainder terminal checks.
+
+Verification (disposable PostgreSQL 18 `lms-phase08-hb` on host port 15435,
+because 55435 sits inside this Windows session's excluded TCP range, plus Redis
+7.4 `lms-phase08-redis` on 56385 and the full chain to leaf `0134`):
+`phase08_heartbeat` 20/20 checks, `phase08_progress --contract-only` 15/15,
+`node load_tests/smoke/phase08_progress_queue.js`, `node --check`,
+`compileall`, `manage.py check`, `makemigrations --check --dry-run`,
+`audit_text_encoding` (940 files) and `git diff --check` all pass. Both
+disposable containers were removed afterwards.
+
+Corrections to the brief applied here: its replacement block omitted the
+`reason = ""` initializer (an `UnboundLocalError` on an empty acknowledgement,
+caught by the disposable run), and the superseded-session fixture must zero
+`LectureProgress.edge_slack_remaining_seconds`, because the 60-second head
+start otherwise absorbs the second report and it is accepted. The ended-request
+fixture reports `partial_progress` (some budget still existed before the
+request) and is still terminal, so its check asserts that reason. No model or
+migration change.
+
+Known limit: a live session whose ranges are budget-deferred still retries once
+per normal 60-second heartbeat, not every second; a tab running the old cached
+JavaScript against a live budget-exhausted session is bounded by the two-second
+server floor until the page closes, and its next non-live replay receives the
+terminal answer.
+
+Next safe step: deploy server and static assets together, then confirm the
+`/api/progress/heartbeat/` rate falls within a minute and no new session climbs
+past a few sequence numbers.
 
 ## Quiz hub, attempt definition and policy toggles (2026-11-21)
 
