@@ -1,5 +1,35 @@
 # Current implementation handoff
 
+## Quiz dashboard row actions restored (6 December 2026)
+
+Regression: the quiz dashboard sets `submission_view=True`, and the condensed
+`partials/table_and_pagination.html` action cell handled that as the whole row
+action branch. Quiz rows therefore showed only Details and View Submissions;
+Edit and Delete disappeared, and the per-row Recalculate/Reconcile buttons were
+unreachable inside the never-taken `{% else %}` branch. Course and lesson list
+rows still rendered Edit/Delete through that branch; the student dashboard uses
+its own row template and kept View/Edit/Deactivate.
+
+Fix: one action cluster. Recalculate/Reconcile render first for quiz rows when
+`caps.manage_academic_setup`; Details and View Submissions stay in the quiz
+branch; Edit (`caps.manage_content`) and Delete (`caps.delete_content`) are
+shared by quiz, course and lesson rows; submission rows keep View/Export/Delete
+submission only.
+
+Changed file: `management_system/templates/partials/table_and_pagination.html`.
+No view, URL, model, migration or translated-string change.
+
+Verification: `manage.py check` clean; `audit_text_encoding` passed (1,133
+files); `git diff --check` only the existing line-ending warning; a Django
+template render smoke over the real template asserted 18 outcomes: quiz admin
+has Edit/Delete/Details/Submissions/Recalculate/Reconcile, quiz staff has Edit
+but no Delete/Submissions/Recalculate, course and lesson rows still have Edit
+(and lesson Delete for admin), and submission rows have no Edit/Delete.
+
+Risk: rendered with the real template and capabilities, not against a running
+database-backed instance. Next safe step: open the quiz dashboard as admin and
+staff and confirm the edit form opens in the page region.
+
 ## Monitoring subdomains with basic auth (30 November 2026)
 
 `nginx/monitoring.conf` exposes `metrics`, `alerts` and `logs` under

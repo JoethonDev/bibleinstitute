@@ -275,6 +275,20 @@
                          column without wrapping into a button wall. -->
                     <td class="column-actions{% if submission_view %} quiz-actions-cell{% endif %}">
                         <div class="aw-row-actions">
+                        {% if view == 'quiz' and caps.manage_academic_setup %}
+                            <button type="button" class="aw-icon-btn"
+                                    title="{% translate 'Recalculate submissions' %}" aria-label="{% translate 'Recalculate submissions' %}"
+                                    @click="recalculateQuizzes('single', {{ values.id }})"
+                                    :disabled="recalculationBusy || !!recalculationStatusUrl">
+                                <svg class="aw-ico" aria-hidden="true"><use href="#i-refresh"></use></svg>
+                            </button>
+                            <button type="button" class="aw-icon-btn"
+                                    title="{% translate 'Reconcile snapshots' %}" aria-label="{% translate 'Reconcile snapshots' %}"
+                                    @click="recalculateQuizzes('single', {{ values.id }}, 'reconcile')"
+                                    :disabled="recalculationBusy || !!recalculationStatusUrl">
+                                <svg class="aw-ico" aria-hidden="true"><use href="#i-check-square"></use></svg>
+                            </button>
+                        {% endif %}
                         {% if submission_view %}
                             <a href="{{ values.url }}" class="aw-icon-btn" title="{% translate 'Quiz Details' %}" aria-label="{% translate 'Quiz Details' %}">
                                 <svg class="aw-ico" aria-hidden="true"><use href="#i-eye"></use></svg>
@@ -320,22 +334,8 @@
                                 </button>
                             </form>
                             {% endif %}
-                        {% else %}
-                            {% if view == 'quiz' and caps.manage_academic_setup %}
-                            <button type="button" class="aw-icon-btn"
-                                    title="{% translate 'Recalculate submissions' %}" aria-label="{% translate 'Recalculate submissions' %}"
-                                    @click="recalculateQuizzes('single', {{ values.id }})"
-                                    :disabled="recalculationBusy || !!recalculationStatusUrl">
-                                <svg class="aw-ico" aria-hidden="true"><use href="#i-refresh"></use></svg>
-                            </button>
-                            <button type="button" class="aw-icon-btn"
-                                    title="{% translate 'Reconcile snapshots' %}" aria-label="{% translate 'Reconcile snapshots' %}"
-                                    @click="recalculateQuizzes('single', {{ values.id }}, 'reconcile')"
-                                    :disabled="recalculationBusy || !!recalculationStatusUrl">
-                                <svg class="aw-ico" aria-hidden="true"><use href="#i-check-square"></use></svg>
-                            </button>
-                            {% endif %}
-                            {% if caps.manage_content %}
+                        {% endif %}
+                        {% if not submission_user and caps.manage_content %}
                             <button class="aw-icon-btn" title="{% translate 'Edit' %}" aria-label="{% translate 'Edit' %}"
                                     hx-get="{{ values.url }}update/"
                                     hx-swap="innerHTML"
@@ -355,7 +355,6 @@
                                     hx-on::after:request="if (event.detail.ctx && event.detail.ctx.response && event.detail.ctx.response.status < 400 && window.Alpine && window.Alpine.store) { window.Alpine.store('notifications').add('{% translate "Item deleted successfully" %}', 'success'); }">
                                 <svg class="aw-ico" aria-hidden="true"><use href="#i-trash"></use></svg>
                             </button>
-                            {% endif %}
                             {% endif %}
                         {% endif %}
                         </div>
