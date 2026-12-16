@@ -139,7 +139,7 @@ from .application_analytics import (
 )
 from .utils.reports import build_report_page_rows, iter_report_data, report_enrollments
 from .utils.student_data import student_course_progress_data, student_next_actions
-from .student_experience.calendar import build_calendar_context
+from .student_experience.calendar import build_calendar_context, next_student_meeting
 from .student_experience.course import build_course_context
 from .student_experience.lesson import build_lesson_context
 from .student_experience.learning import build_learning_context
@@ -1044,6 +1044,10 @@ def view_courses(request, course_id=None):
         "page_obj": offerings_page,
         "pagination_query": pagination_query_string(request),
         "quiz_summary": None if management_preview else quiz_home_summary(user),
+        "next_meeting": (
+            next_student_meeting(user)
+            if course_id is None and not management_preview else None
+        ),
     })
 
 @login_required(login_url=LOGIN_URL)
@@ -1641,7 +1645,7 @@ def _admin_panel_today_context(request, shared_context):
     ]
     actions = [
         {
-            "label": _("Calendar"),
+            "label": _("Lecture Schedule"),
             "url": reverse("calendar-management"),
             "icon": "i-calendar",
             "variant": "ghost",
@@ -8409,7 +8413,7 @@ def calendar_management(request):
         "year_offering_count": year_offering_count,
         "breadcrumb_items": generate_breadcrumb([
             (_("Admin"), reverse("admin-panel")),
-            (_("Calendar"), None),
+            (_("Lecture Schedule"), None),
         ]),
         "weekday_names": weekday_header_labels(),
         "month_grid": month_grid,

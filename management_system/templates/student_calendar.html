@@ -2,13 +2,13 @@
 {% load i18n static %}
 
 {% block head_meta %}
-<title>{% translate "My Calendar" %}</title>
+<title>{% translate "Lecture Schedule" %}</title>
 {% endblock %}
 
 {% block body %}
 <div class="sd-page sd-calendar-page">
 <div class="container py-4">
-  <h1 class="sd-calendar-title">{% translate "My Academic Calendar" %}</h1>
+  <h1 class="sd-calendar-title">{% translate "Lecture Schedule" %}</h1>
   {% if scope_options|length > 1 %}
   <form class="sd-cal-scope" method="get" action="{% url 'student-calendar' %}">
     <input type="hidden" name="month" value="{{ cur_year }}-{{ cur_month }}">
@@ -116,7 +116,7 @@
       </div>
     </div>
   {% empty %}
-    <p class="ps-muted-text">{% translate "No academic calendar available." %}</p>
+    <p class="ps-muted-text">{% translate "No lecture schedule is available." %}</p>
   {% endfor %}
 
   {% include "partials/calendar_day_modal.html" %}

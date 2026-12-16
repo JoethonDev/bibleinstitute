@@ -13629,3 +13629,24 @@ msgstr "Your application was not approved"
 
 msgid "An update on your application"
 msgstr "An update on your application"
+
+msgid "Lecture Schedule"
+msgstr "Lecture Schedule"
+
+msgid "Open lecture schedule"
+msgstr "Open lecture schedule"
+
+msgid "Lecture Schedule Management"
+msgstr "Lecture Schedule Management"
+
+msgid "How to read the lecture schedule"
+msgstr "How to read the lecture schedule"
+
+msgid "No lecture schedule is available"
+msgstr "No lecture schedule is available"
+
+msgid "No lecture schedule is available."
+msgstr "No lecture schedule is available."
+
+msgid "A lecture schedule appears when you have an active or completed normal enrollment."
+msgstr "A lecture schedule appears when you have an active or completed normal enrollment."

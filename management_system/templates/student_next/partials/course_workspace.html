@@ -201,7 +201,7 @@
             <span class="sn-meeting-date">{{ next_meeting.date|date:"j" }}<small>{{ next_meeting.date|date:"M" }}</small></span>
             <div><b dir="auto">{{ next_meeting.course }}</b><span>{{ next_meeting.weekday }}</span><small>{{ next_meeting.scope_label }}</small></div>
           </div>
-          <div class="sn-card-actions"><a class="sn-btn sn-btn--ghost sn-btn--sm" href="{% url 'student-calendar' %}">{% translate "Calendar" %}</a></div>
+          <div class="sn-card-actions"><a class="sn-btn sn-btn--ghost sn-btn--sm" href="{% url 'student-calendar' %}">{% translate "Lecture Schedule" %}</a></div>
         </div>
       </section>
       {% endif %}

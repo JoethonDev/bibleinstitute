@@ -1,13 +1,13 @@
 {% extends "student_next/base.html" %}
 {% load i18n %}
-{% block title %}{% translate "My calendar" %} - {% translate "Bible Institute" %}{% endblock %}
+{% block title %}{% translate "Lecture Schedule" %} - {% translate "Bible Institute" %}{% endblock %}
 {% block body %}
 <div class="sn-calendar-page" data-calendar-root>
   {% include "student_next/partials/alerts.html" %}
   <header class="sn-page-head">
     <div class="sn-page-head-main">
-      <div class="sn-eyebrow">{% translate "My calendar" %}</div>
-      <h1 class="sn-page-title">{% if calendar %}{{ calendar.title }}{% else %}{% translate "Your study calendar" %}{% endif %}</h1>
+      <div class="sn-eyebrow">{% translate "Lecture Schedule" %}</div>
+      <h1 class="sn-page-title">{% if calendar %}{{ calendar.title }}{% else %}{% translate "Lecture Schedule" %}{% endif %}</h1>
       <p class="sn-page-desc">{% translate "Meetings and holidays for your current academic scope." %}</p>
     </div>
     {% if calendar %}
@@ -67,7 +67,7 @@
       </section>
 
       <section class="sn-section">
-        <div class="sn-section-head"><div class="sn-section-head-main"><h2><svg class="sn-ico" aria-hidden="true"><use href="#i-info"></use></svg>{% translate "How to read the calendar" %}</h2></div></div>
+        <div class="sn-section-head"><div class="sn-section-head-main"><h2><svg class="sn-ico" aria-hidden="true"><use href="#i-info"></use></svg>{% translate "How to read the lecture schedule" %}</h2></div></div>
         <div class="sn-card sn-card-body">
           <div class="sn-legend-row">
             <span><i class="sn-legend-dot sn-legend-dot--teal"></i>{% translate "Meeting day" %}</span>
@@ -129,8 +129,8 @@
   {% else %}
   <div class="sn-empty">
     <span class="sn-empty-icon"><svg class="sn-ico" aria-hidden="true"><use href="#i-calendar"></use></svg></span>
-    <h3>{% translate "No calendar is available" %}</h3>
-    <p>{% translate "A calendar appears when you have an active or completed normal enrollment." %}</p>
+    <h3>{% translate "No lecture schedule is available" %}</h3>
+    <p>{% translate "A lecture schedule appears when you have an active or completed normal enrollment." %}</p>
   </div>
   {% endif %}
 </div>
