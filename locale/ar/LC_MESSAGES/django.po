@@ -18506,3 +18506,24 @@ msgstr "الوزن (%)"
 #: .\management_system\templates\partials\promotion_evaluation_content.html:363
 msgid "Min. Pass (%)"
 msgstr "الحد الأدنى للنجاح (%)"
+
+msgid "Lecture Schedule"
+msgstr "جدول المحاضرات"
+
+msgid "Open lecture schedule"
+msgstr "فتح جدول المحاضرات"
+
+msgid "Lecture Schedule Management"
+msgstr "إدارة جدول المحاضرات"
+
+msgid "How to read the lecture schedule"
+msgstr "كيفية قراءة جدول المحاضرات"
+
+msgid "No lecture schedule is available"
+msgstr "لا يتوفر جدول محاضرات"
+
+msgid "No lecture schedule is available."
+msgstr "لا يتوفر جدول محاضرات."
+
+msgid "A lecture schedule appears when you have an active or completed normal enrollment."
+msgstr "يظهر جدول المحاضرات عندما يكون لديك تسجيل دراسي عادي نشط أو مكتمل."

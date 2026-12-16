@@ -154,7 +154,7 @@
               {% endif %}
               <li class="nav-item"><a class="nav-link ps-site-nav-link" href="{% url 'view-profile' %}">{% translate "Profile" %}</a></li>
               {% if request.user.role.role == "student" %}
-               <li class="nav-item"><a class="nav-link ps-site-nav-link" href="{% url 'student-calendar' %}">{% translate "My Calendar" %}</a></li>
+               <li class="nav-item"><a class="nav-link ps-site-nav-link" href="{% url 'student-calendar' %}">{% translate "Lecture Schedule" %}</a></li>
                <li class="nav-item"><a class="nav-link ps-site-nav-link" href="{% url 'offline-library' %}">{% translate "Offline" context "student navigation" %}</a></li>
                <li class="nav-item"><a class="nav-link ps-site-nav-link" href="{% url 'student-notifications' %}">{% translate "Notifications" %}</a></li>
                {% endif %}
