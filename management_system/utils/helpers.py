@@ -114,7 +114,11 @@ def is_quiz_in_user_window(quiz, user) -> bool:
     if user.role and user.role.role in MANAGEMENT_ROLES:
         return True
 
-    return bool(quiz.course_offering_id and user_can_write_offering_activity(user, quiz.course_offering))
+    return bool(
+        user.is_active and user.application_status == "active"
+        and quiz.course_offering_id
+        and user_can_write_offering_activity(user, quiz.course_offering)
+    )
 
 
 def user_has_management_role(user) -> bool:

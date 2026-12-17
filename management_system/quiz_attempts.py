@@ -8,10 +8,13 @@ from django.db.models import Exists, OuterRef, QuerySet
 from django.utils import timezone
 from django.utils.translation import gettext as _
 
-from .models import Grade, PublicationStatus, Question, Quiz, QuizAnswerSnapshot, Submission
+from .models import (
+    Grade, PublicationStatus, Question, Quiz, QuizAnswerSnapshot,
+    QuizAttemptHistory, QuizStudentOpening, Submission, User,
+)
 from .utils.helpers import is_quiz_in_user_window
 
-from .utils.quiz_access import quiz_window, quiz_window_is_open
+from .utils.quiz_access import quiz_window_is_open
 from .utils.timezones import ensure_aware
 from . import content_cache
 
@@ -48,37 +51,42 @@ def _lock_quiz_for_read(quiz_id: int) -> bool:
 
 def start_quiz_attempt(quiz_id: int, user) -> QuizAnswerSnapshot:
     """Create one server-owned timed attempt after rechecking access and window."""
-    if getattr(getattr(user, "role", None), "role", None) in {"admin", "staff", "moderator"}:
-        raise PermissionDenied(_("Management users cannot start a student exam attempt."))
     expired_snapshot = False
     with transaction.atomic():
         _lock_quiz_for_read(quiz_id)
+        # Serialize two first starts even when no snapshot row exists yet.
+        # Different students still acquire compatible quiz schedule locks.
+        user = User.objects.select_for_update(of=("self",), no_key=True).select_related(
+            "role"
+        ).get(pk=user.pk)
+        if not user.role or user.role.role != "student":
+            raise PermissionDenied(_("Management users cannot start a student exam attempt."))
         quiz = Quiz.objects.select_related(
-            "course_offering",
+            "course_offering__academic_year_level__academic_year",
         ).filter(pk=quiz_id).first()
-        current = timezone.now()
         if (
             quiz is None
             or quiz.status != PublicationStatus.PUBLISHED
             or not is_quiz_in_user_window(quiz, user)
         ):
             raise PermissionDenied(_("You do not have access to start this quiz."))
-        opening, closing = quiz_window(quiz, user)
-        if current < ensure_aware(opening):
-            raise PermissionDenied(_("This quiz is not open yet."))
-        if not quiz_window_is_open(opening, closing, current):
-            raise PermissionDenied(_("This quiz is closed."))
-
+        snapshot = QuizAnswerSnapshot.objects.select_for_update().filter(quiz=quiz, user=user).first()
         if Grade.objects.filter(quiz_id=quiz.pk, user=user).exists():
             raise PermissionDenied(_("This quiz has already been submitted."))
-        snapshot = QuizAnswerSnapshot.objects.filter(quiz_id=quiz.pk, user=user).first()
+        current = timezone.now()
         if snapshot is not None:
             if snapshot.deadline_at <= current:
                 expired_snapshot = True
             else:
                 return snapshot
         else:
-            closing = ensure_aware(closing)
+            override = QuizStudentOpening.objects.filter(quiz=quiz, student=user).first()
+            window = override or quiz
+            closing = ensure_aware(window.closing_date)
+            if current < ensure_aware(window.opening_date):
+                raise PermissionDenied(_("This quiz is not open yet."))
+            if not quiz_window_is_open(window.opening_date, closing, current):
+                raise PermissionDenied(_("This quiz is closed."))
             # 0 minutes means "no time limit": the attempt is bounded only by the
             # quiz window, which is the closing date the operator set.
             if quiz.duration_minutes:
@@ -91,6 +99,13 @@ def start_quiz_attempt(quiz_id: int, user) -> QuizAnswerSnapshot:
                 answers={},
                 revision=1,
                 deadline_at=deadline,
+            )
+            # Reconciliation discards blank attempts. Preserve their first start
+            # and record the actual source on each permitted fresh attempt.
+            QuizAttemptHistory.objects.update_or_create(
+                quiz=quiz, user=user,
+                defaults={"exceptional": override is not None},
+                create_defaults={"first_started_at": current, "exceptional": override is not None},
             )
 
     if expired_snapshot:
@@ -183,15 +198,14 @@ def submit_answers(
         raise PermissionDenied(_("Start the quiz before submitting answers."))
     current_time = timezone.now()
     if snapshot.deadline_at <= current_time:
-        reconcile_snapshots(quiz.pk, user_id=user.pk)
+        # We already own the shared schedule lock and this snapshot. Upgrading
+        # to an exclusive quiz lock can deadlock two concurrent late submits.
+        _finalize_due_snapshots(quiz, user_id=user.pk, batch_size=1)
         grade = Grade.objects.filter(quiz=quiz, user=user).first()
         if grade:
             return grade
         raise PermissionDenied(_("The time allowed for this quiz has expired."))
     if quiz.status != PublicationStatus.PUBLISHED or not is_quiz_in_user_window(quiz, user):
-        raise PermissionDenied(_("Invalid Request, submission is closed!"))
-    opening, closing = quiz_window(quiz, user)
-    if not quiz_window_is_open(opening, closing, current_time):
         raise PermissionDenied(_("Invalid Request, submission is closed!"))
     questions = list(
         Question.objects.filter(quiz=quiz, removed_at__isnull=True).order_by("pk")[:501]
@@ -225,13 +239,11 @@ def save_snapshot(quiz_id: int, user, answers: dict, revision: int) -> QuizAnswe
         return None
     snapshot = QuizAnswerSnapshot.objects.select_for_update().filter(quiz=quiz, user=user).first()
     current_time = timezone.now()
-    opening, closing = quiz_window(quiz, user)
     if (
         snapshot is None
         or snapshot.deadline_at <= current_time
         or quiz.status != PublicationStatus.PUBLISHED
         or not is_quiz_in_user_window(quiz, user)
-        or not quiz_window_is_open(opening, closing, current_time)
     ):
         raise PermissionDenied(_("Invalid Request, submission is closed!"))
     answers = normalize_answers(quiz, answers)
@@ -266,6 +278,11 @@ def reconcile_snapshots(quiz_id: int, *, user_id: int | None = None, batch_size:
     student input is never consulted by this recovery path.
     """
     quiz = Quiz.objects.select_for_update().only("pk").get(pk=quiz_id)
+    return _finalize_due_snapshots(quiz, user_id=user_id, batch_size=batch_size)
+
+
+def _finalize_due_snapshots(quiz: Quiz, *, user_id: int | None, batch_size: int) -> tuple[int, bool]:
+    """Caller owns the quiz schedule lock until all snapshots are consumed."""
     rows = due_snapshots().filter(quiz=quiz)
     if user_id is not None:
         rows = rows.filter(user_id=user_id)

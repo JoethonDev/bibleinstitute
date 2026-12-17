@@ -1,0 +1,57 @@
+{% load i18n %}
+<div class="aw-stack" style="overflow-wrap:anywhere">
+    <h3 dir="auto">{{ appeal.student.get_full_name|default:appeal.student.username }}</h3>
+    <p><bdi>{{ appeal.quiz.name }}</bdi> - {{ appeal.quiz.course_offering.academic_year_level.level }}</p>
+    <strong>{{ appeal.get_status_display }}</strong>
+    <div class="aw-small aw-muted">
+        {% translate "Quiz closed" %} {{ appeal.quiz_closed_at|date:"SHORT_DATETIME_FORMAT" }}<br>
+        {% translate "Submitted" %} {{ appeal.created_at|date:"SHORT_DATETIME_FORMAT" }}
+        {% if appeal.status == "PENDING" and appeal.version > 1 %}
+        <br>{% translate "Reason updated" %} {{ appeal.updated_at|date:"SHORT_DATETIME_FORMAT" }}
+        {% endif %}
+    </div>
+    <div class="aw-card">
+        <div class="aw-card-body">
+            <strong>{% translate "Reason for missing the quiz" %}</strong>
+            <p dir="auto">{{ appeal.reason|linebreaksbr }}</p>
+        </div>
+    </div>
+    {% if appeal.has_started %}<p class="aw-small">{% translate "The student has already started this quiz." %}</p>{% endif %}
+    {% if appeal.reviewed_at %}
+    <div>{% translate "Reviewed by" %} <bdi>{{ appeal.reviewed_by.get_full_name|default:appeal.reviewed_by.username }}</bdi> - {{ appeal.reviewed_at|date:"SHORT_DATETIME_FORMAT" }}</div>
+    {% if appeal.review_note %}<p dir="auto">{{ appeal.review_note|linebreaksbr }}</p>{% endif %}
+    {% if appeal.approved_closing_at %}<p>{% translate "Original approval deadline" %} {{ appeal.approved_closing_at|date:"SHORT_DATETIME_FORMAT" }}</p>{% endif %}
+    {% endif %}
+    {% if appeal.current_opening %}
+    <div>{% translate "Latest exceptional window" %} {{ appeal.current_opening.opening_date|date:"SHORT_DATETIME_FORMAT" }} - {{ appeal.current_opening.closing_date|date:"SHORT_DATETIME_FORMAT" }}</div>
+    {% endif %}
+    {% if appeal.status == "PENDING" %}
+    <form method="post" action="{% url 'admin-quiz-appeals' %}?appeal={{ appeal.pk }}" class="aw-stack">
+        {% csrf_token %}
+        <input type="hidden" name="appeal" value="{{ appeal.pk }}">
+        <input type="hidden" name="version" value="{{ appeal.version }}">
+        {% if appeal.can_approve %}
+        <label class="aw-field">
+            <span class="aw-field-label">{% translate "Access duration in hours" %}</span>
+            <input autofocus class="aw-input" name="hours" type="number" min="1" max="168" step="1" required
+                   value="{{ request.POST.hours|default:'24' }}" list="appeal-hours-{{ appeal.pk }}">
+            <datalist id="appeal-hours-{{ appeal.pk }}">
+                <option value="1"></option><option value="6"></option><option value="24"></option><option value="48"></option>
+            </datalist>
+            <span class="aw-field-hint">{% translate "Choose 1, 6, 24 or 48 hours, or enter any whole number from 1 to 168." %}</span>
+        </label>
+        <p class="aw-small">{% translate "Approval starts access immediately and replaces the previous exceptional window." %}</p>
+        {% else %}
+        <p role="alert" class="aw-alert aw-alert--danger">{% translate "This request is currently ineligible for approval. You can decline it or leave it pending." %}</p>
+        {% endif %}
+        <label class="aw-field">
+            <span class="aw-field-label">{% translate "Message to the student (optional)" %}</span>
+            <textarea class="aw-input" rows="3" name="review_note" maxlength="1000" dir="auto">{{ request.POST.review_note }}</textarea>
+        </label>
+        <div class="aw-form-actions">
+            {% if appeal.can_approve %}<button class="aw-btn aw-btn--primary" name="action" value="approve">{% translate "Approve" %}</button>{% endif %}
+            <button class="aw-btn aw-btn--danger" name="action" value="decline" formnovalidate>{% translate "Decline" %}</button>
+        </div>
+    </form>
+    {% endif %}
+</div>

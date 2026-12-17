@@ -14,6 +14,7 @@ from django.utils.translation import gettext as _
 from ..models import (
     Enrollment,
     Grade,
+    QuizAnswerSnapshot,
     QuizSettings,
     StudentNotification,
     TelegramAccount,
@@ -22,12 +23,15 @@ from ..models import (
     QuizStudentOpening,
 )
 from ..notification_redelivery import eligible_redelivery_notification_ids, redelivery_source_queryset
-from ..student_notifications import is_active_published_lesson, is_active_published_quiz
+from ..student_notifications import (
+    appeal_delivery_allowed, appeal_notification_destination,
+    is_active_published_lesson, is_active_published_quiz,
+)
 from ..utils.helpers import parse_lesson_links
 from ..utils.lesson_access import lesson_is_available
 from ..utils.timezones import ensure_aware
 from .media import audio_links
-from .navigation import format_lesson, format_quiz, lesson_detail_keyboard, quiz_detail_keyboard, quiz_reminder_keyboard
+from .navigation import format_lesson, format_quiz, lesson_detail_keyboard, quiz_detail_keyboard, quiz_reminder_keyboard, website_url
 from .configuration import stored_token
 from .deletion import delete_bot_message
 
@@ -156,8 +160,16 @@ def _authorized_delivery(
         or notification.cancelled_at is not None
         or notification.withdrawn_at is not None
         or notification.telegram_withdrawn_at is not None
+        or notification.push_expires_at <= timezone.now()
     ):
         return False
+    if delivery.notification_type == TelegramNotificationDelivery.NotificationType.QUIZ_APPEAL:
+        return (
+            notification.notification_type == StudentNotification.NotificationType.QUIZ_APPEAL
+            and notification.student_id == delivery.user_id
+            and notification.quiz_id == delivery.quiz_id
+            and appeal_delivery_allowed(notification)
+        )
     is_reminder = (
         delivery.notification_type
         == TelegramNotificationDelivery.NotificationType.QUIZ_REMINDER
@@ -206,7 +218,11 @@ def _quiz_delivery_is_open(
         (delivery.quiz.opening_date, delivery.quiz.closing_date),
     )
     current = timezone.now()
-    return ensure_aware(opening) <= current < ensure_aware(closing)
+    notification = delivery.student_notification
+    return (
+        (opening, closing) == (notification.effective_opening_at, notification.effective_closing_at)
+        and ensure_aware(opening) <= current < ensure_aware(closing)
+    )
 
 
 def _authorized_delivery_ids(deliveries) -> set[int]:
@@ -260,7 +276,11 @@ def _authorized_delivery_ids(deliveries) -> set[int]:
             student_notification__cancelled_at__isnull=True,
         ).values_list("pk", flat=True)
     )
-    return academic_ids | announcement_ids
+    appeal_ids = deliveries.filter(
+        notification_type=TelegramNotificationDelivery.NotificationType.QUIZ_APPEAL,
+        student_notification__student_id=F("user_id"), user__is_active=True,
+    ).values_list("pk", flat=True)
+    return academic_ids | announcement_ids | set(appeal_ids)
 
 
 def _mark_skipped(delivery_id: int, message: str) -> None:
@@ -329,6 +349,15 @@ def _send_delivery(
             markup = telebot.types.InlineKeyboardMarkup()
             markup.add(telebot.types.InlineKeyboardButton(announcement.action_label, url=announcement.action_url))
         text = f"{announcement.title}\n\n{announcement.body}"
+    elif delivery.notification_type == TelegramNotificationDelivery.NotificationType.QUIZ_APPEAL:
+        notification = delivery.student_notification
+        text = f"{notification.title_ar}\n\n{notification.body_ar}".strip()
+        route, args, query, label = appeal_notification_destination(notification)
+        link = website_url(route, args)
+        markup = None
+        if link:
+            markup = telebot.types.InlineKeyboardMarkup()
+            markup.row(telebot.types.InlineKeyboardButton(label, url=link + query))
     elif delivery.notification_type == TelegramNotificationDelivery.NotificationType.QUIZ_REMINDER:
         notification = delivery.student_notification
         if delivery.quiz is None or notification is None:
@@ -341,6 +370,12 @@ def _send_delivery(
         )
         text = "\n\n".join((_("Exam now available"), format_quiz(delivery.quiz, delivery.user, opening, closing)))
         markup = quiz_detail_keyboard(delivery.quiz.course_offering_id, delivery.quiz.pk)
+    if delivery.notification_type == TelegramNotificationDelivery.NotificationType.QUIZ_OPENING:
+        appeal_url = website_url("student-quiz-appeals", [])
+        if appeal_url:
+            markup.row(telebot.types.InlineKeyboardButton(
+                _("Submit an appeal"), url=f"{appeal_url}?quiz={delivery.quiz_id}",
+            ))
     if delivery.content_snapshot:
         text = delivery.content_snapshot
     else:
@@ -394,6 +429,7 @@ def _materialize_due_deliveries(limit: int) -> int:
                 TelegramNotificationDelivery.NotificationType.QUIZ_OPENING,
                 TelegramNotificationDelivery.NotificationType.QUIZ_REMINDER,
                 TelegramNotificationDelivery.NotificationType.ANNOUNCEMENT,
+                TelegramNotificationDelivery.NotificationType.QUIZ_APPEAL,
             ),
         )
         .exclude(
@@ -495,7 +531,8 @@ def process_due_notifications(bot=None, limit: int = NOTIFICATION_BATCH_SIZE) ->
 
     deliveries = TelegramNotificationDelivery.objects.select_related(
         "user", "user__role", "telegram_account",
-        "student_notification", "announcement",
+        "student_notification__student__role", "student_notification__appeal",
+        "student_notification__redelivery_job__actor__role", "announcement",
         "lesson__course_offering__academic_year_level__academic_year",
         "lesson__course_offering__course",
         "quiz__course_offering__academic_year_level__academic_year",
@@ -527,6 +564,13 @@ def process_due_notifications(bot=None, limit: int = NOTIFICATION_BATCH_SIZE) ->
                 quiz_id__in={quiz_id for _student_id, quiz_id in reminder_pairs},
             ).values_list("user_id", "quiz_id")
         ) & reminder_pairs
+        graded_reminder_pairs.update(
+            QuizAnswerSnapshot.objects.filter(
+                user_id__in={pair[0] for pair in reminder_pairs},
+                quiz_id__in={pair[1] for pair in reminder_pairs},
+                deadline_at__gt=timezone.now(),
+            ).values_list("user_id", "quiz_id")
+        )
     manual_ids = {d.student_notification_id for d in delivery_list
                   if d.student_notification is not None and d.student_notification.is_manual_redelivery}
     if manual_ids:

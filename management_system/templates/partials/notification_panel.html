@@ -19,6 +19,9 @@
       </form>
       <span class="ps-notif-item-body">{{ item.body|truncatechars:90|urlize }}</span>
       <time class="ps-notif-item-time">{{ item.created_at }}</time>
+      {% if item.appeal_url %}
+      <a class="ps-notif-entry-open" href="{{ item.appeal_url }}">{% translate "Submit an appeal" %}</a>
+      {% endif %}
       {% if item.action_url %}
       <form method="post" action="{{ item.open_url }}" class="ps-notif-item-action">
         {% csrf_token %}

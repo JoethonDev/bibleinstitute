@@ -110,6 +110,9 @@
       <small>{% blocktrans with date=quiz_closing_label %}Closes {{ date }}{% endblocktrans %}</small>
     </div>
     {% if mode == "ready" %}
+    {% if short_quiz_window %}
+    <div class="sn-alert sn-alert--warning" role="alert"><div class="sn-alert-copy">{% translate "Less than the full duration remains. Your saved answers will be submitted at closing time." %}</div></div>
+    {% endif %}
     <div class="sn-quiz-start">
       <div><b>{% translate "Ready when you are." %}</b>{% if quiz.duration_minutes %}<span>{% blocktrans with minutes=quiz.duration_minutes date=quiz_closing_label %}The timer begins when you start. You have {{ minutes }} minutes or until {{ date }}, whichever comes first.{% endblocktrans %}</span>{% else %}<span>{% blocktrans with date=quiz_closing_label %}The timer begins when you start. Your attempt ends when the quiz closes at {{ date }}.{% endblocktrans %}</span>{% endif %}</div>
       <form method="post" action="{{ quiz_start_url }}">{% csrf_token %}<button class="sn-btn sn-btn--gold" type="submit"><svg class="sn-ico" aria-hidden="true"><use href="#i-play"></use></svg>{% translate "Start quiz" %}</button></form>
@@ -210,6 +213,7 @@
     </aside>
   </div>
   {% else %}
+  {% if can_appeal %}<a class="sn-btn sn-btn--gold" href="{% url 'student-quiz-appeals' %}?quiz={{ quiz.pk }}">{% translate "Submit an appeal" %}</a>{% endif %}
   <div class="sn-alert sn-alert--warning" role="status"><span class="sn-alert-icon"><svg class="sn-ico" aria-hidden="true"><use href="#i-lock"></use></svg></span><div class="sn-alert-copy"><b>{% translate "Quiz closed" %}</b>{% if quiz_window_closed %}<p>{% blocktrans with date=quiz_closing_label %}This quiz closed on {{ date }}. Answers are not available for quizzes you did not submit.{% endblocktrans %}</p>{% else %}<p>{% translate "This quiz is still open. Answers are not available for students who have not submitted it." %}</p>{% endif %}</div></div>
   <section class="sn-section"><div class="sn-section-head"><div class="sn-section-head-main"><h1 dir="auto">{{ quiz.name }}</h1><p>{{ offering.course.name }} - {{ quiz_closing_label }}</p></div><a class="sn-btn sn-btn--ghost" href="{{ back_url }}"><svg class="sn-ico" aria-hidden="true"><use href="#i-arrow-left"></use></svg>{% translate "Back to course" %}</a></div></section>
   {% endif %}

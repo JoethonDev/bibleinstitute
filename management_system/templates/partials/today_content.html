@@ -60,6 +60,16 @@ count and every sample row links to its authorized destination list.
                 </div>
                 <div class="aw-card-body aw-card-body--flush">
                     <div class="aw-attn-list">
+                        {% if pending_appeal_count != None %}
+                        <div class="aw-attn-item">
+                            <span class="aw-attn-icon{% if pending_appeal_count %} aw-attn-icon--red{% endif %}">
+                                <svg class="aw-ico" aria-hidden="true"><use href="#i-check-square"></use></svg>
+                            </span>
+                            <div class="aw-attn-main">
+                                <a href="{% url 'admin-quiz-appeals' %}?status=PENDING"><b>{% translate "Pending quiz appeals" %} ({{ pending_appeal_count }})</b></a>
+                            </div>
+                        </div>
+                        {% endif %}
                         {% for queue in queues %}
                         <div class="aw-attn-item">
                             <span class="aw-attn-icon{% if queue.count %} aw-attn-icon--{{ queue.tone|default:'red' }}{% endif %}">

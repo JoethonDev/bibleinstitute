@@ -1,5 +1,9 @@
 {% extends 'base.html' %}
-{% load i18n %}
+{% load i18n static %}
+{% block cdn %}
+  {% if admin_push %}<meta name="csrf-token" content="{{ csrf_token }}">{% endif %}
+  {% if admin_push or web_push_enabled %}<script defer src="{% static 'pwa/push.js' %}?v={{ static_asset_version }}"></script>{% endif %}
+{% endblock %}
 
 {% block body %}
 <div class="container py-4 ps-notif-page">
@@ -15,6 +19,7 @@
   </div>
 
 
+  {% if admin_push or web_push_enabled %}{% include "partials/web_push_toggle.html" %}{% endif %}
   {% if notification_items %}
   <div id="notification-history" class="ps-notif-history" data-next-url="{{ next_url }}">
     <div id="notification-history-items" class="ps-notif-list">

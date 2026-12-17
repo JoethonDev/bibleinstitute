@@ -295,8 +295,5 @@ unless explicitly authorized under repository verification policy.
    codex/lms-expansion-aligned only when requested and verification gates
    are satisfied.
 
-This feature branch contains the specification and plan only. No runtime
-implementation, database schema, migrations, translations, test execution,
-or deployment is claimed. Critical open implementation evidence: historical
-discarded attempts, actual admin inbox/channel eligibility, persisted deadline
-behavior under mutable openings, and PostgreSQL concurrency.
+See [the implementation handoff](QUIZ_APPEALS_HANDOFF.md) for current progress
+and outstanding verification. The acceptance matrix remains open.

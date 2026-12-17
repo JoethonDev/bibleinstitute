@@ -16,6 +16,7 @@ def student_shell_context(page: str, *, user=None) -> dict:
             page,
             include_support=not is_management,
             include_offline=not is_management,
+            include_appeals=not is_management,
         ),
     }
 

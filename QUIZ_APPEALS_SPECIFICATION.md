@@ -226,8 +226,8 @@ except approved recipient fields and rejection note.
 
 No restructuring of Django app or existing files. Existing Bootstrap, HTMX,
 Alpine, Django templates, Celery, Redis, PostgreSQL, translations and UI
-conventions remain. No new dependencies. Implementation and verification
-are not performed by this documentation-only branch.
+conventions remain. No new dependencies. Implementation and verification status
+is tracked in [the handoff](QUIZ_APPEALS_HANDOFF.md).
 
 ## 8. Final interpretation notes
 

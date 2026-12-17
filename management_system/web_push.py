@@ -15,7 +15,11 @@ from django.utils.translation import gettext as _
 
 from pywebpush import WebPushException, webpush
 
-from .models import Grade, QuizSettings, StudentNotification, WebPushDelivery, WebPushSubscription
+from .models import (
+    Grade, PublicationStatus, QuizAnswerSnapshot, QuizSettings, QuizStudentOpening,
+    StudentNotification, WebPushDelivery, WebPushSubscription,
+)
+from .student_notifications import appeal_delivery_allowed, appeal_notification_destination
 from .utils.network import public_https_endpoint
 
 logger = logging.getLogger(__name__)
@@ -39,6 +43,9 @@ def _retry_delay(attempt_count: int) -> int:
 def _notification_url(notification: StudentNotification, language: str) -> str:
     with translation.override(language):
         try:
+            if notification.navigation_type == StudentNotification.NavigationType.APPEAL:
+                route, args, query, _label = appeal_notification_destination(notification)
+                return reverse(route, args=args) + query
             if notification.navigation_type == StudentNotification.NavigationType.SUPPORT:
                 return reverse("student-support")
             if notification.navigation_type == StudentNotification.NavigationType.LESSON:
@@ -62,13 +69,20 @@ def _payload(notification: StudentNotification, language: str) -> str:
     is_arabic = language == "ar"
     title = (notification.title_ar if is_arabic else notification.title_en).strip()
     body = (notification.body_ar if is_arabic else notification.body_en).strip()
+    actions = {}
     with translation.override(language):
+        if notification.quiz_id and notification.notification_type == StudentNotification.NotificationType.QUIZ_OPENING:
+            actions["appeal_url"] = f"{reverse('student-quiz-appeals')}?quiz={notification.quiz_id}"
+            actions["appeal_label"] = _("Submit an appeal")
+        if notification.idempotency_key.startswith("appeal:PENDING:"):
+            body = _("Review appeal")
         if not title:
             title = str(_("Bible Institute"))
         if not body:
             body = str(_("You have a new notification."))
     return json.dumps(
         {
+            **actions,
             "title": title,
             "body": body[:500],
             "notification_id": notification.pk,
@@ -96,9 +110,9 @@ def _active_delivery_scan():
         enabled_at__lte=OuterRef("created_at"),
     ).exclude(deliveries__notification_id=OuterRef("pk"))
     return StudentNotification.objects.filter(
+        Q(student__role__role="student", student__application_status="active")
+        | Q(student__role__role="admin", notification_type=StudentNotification.NotificationType.QUIZ_APPEAL),
         student__is_active=True,
-        student__role__role="student",
-        student__application_status="active",
         cancelled_at__isnull=True,
         withdrawn_at__isnull=True,
         scheduled_for__lte=timezone.now(),
@@ -201,11 +215,14 @@ def _claim_due(limit: int) -> list[WebPushDelivery]:
                 notification__push_expires_at__gt=now,
                 notification__created_at__gte=F("subscription__enabled_at"),
                 notification__student__is_active=True,
-                notification__student__role__role="student",
-                notification__student__application_status="active",
                 subscription__is_active=True,
                 subscription__disabled_at__isnull=True,
                 subscription__user_id=F("notification__student_id"),
+            )
+            .filter(
+                Q(notification__student__role__role="student", notification__student__application_status="active")
+                | Q(notification__student__role__role="admin",
+                    notification__notification_type=StudentNotification.NotificationType.QUIZ_APPEAL)
             )
             .exclude(
                 notification__notification_type=StudentNotification.NotificationType.QUIZ_REMINDER,
@@ -304,39 +321,50 @@ def _skip_delivery(delivery: WebPushDelivery, code: str, message: str, now) -> b
 def _send_one(delivery: WebPushDelivery) -> bool:
     now = timezone.now()
     notification = delivery.notification
-    # The claim committed before this call; re-read only the withdrawal state so
-    # a withdrawal that landed after the claim is not missed by a stale cache.
-    fresh_state = StudentNotification.objects.filter(
-        pk=delivery.notification_id,
-    ).values_list("web_push_withdrawn_at", "cancelled_at").first()
-    if fresh_state is None or fresh_state[0] is not None or fresh_state[1] is not None:
+    # Recheck mutable authorization and schedule in the existing per-send
+    # withdrawal query. A queued copy can outlive its original opening.
+    current = StudentNotification.objects.filter(
+        pk=delivery.notification_id, web_push_withdrawn_at__isnull=True,
+        cancelled_at__isnull=True, withdrawn_at__isnull=True, push_expires_at__gt=now,
+        student__is_active=True,
+    )
+    kind = notification.notification_type
+    if kind == StudentNotification.NotificationType.QUIZ_APPEAL:
+        fresh = current.select_related(
+            "student__role", "appeal", "redelivery_job__actor__role",
+        ).first()
+        allowed = fresh is not None and appeal_delivery_allowed(fresh)
+    else:
+        if kind in (StudentNotification.NotificationType.QUIZ_OPENING,
+                    StudentNotification.NotificationType.QUIZ_REMINDER):
+            windows = QuizStudentOpening.objects.filter(
+                quiz_id=OuterRef("quiz_id"), student_id=OuterRef("student_id"),
+            )
+            current = current.filter(
+                Exists(windows.filter(
+                    opening_date=OuterRef("effective_opening_at"),
+                    closing_date=OuterRef("effective_closing_at"),
+                )) | (~Exists(windows) & Q(
+                    quiz__opening_date=F("effective_opening_at"),
+                    quiz__closing_date=F("effective_closing_at"),
+                )),
+                effective_opening_at__lte=now, effective_closing_at__gt=now,
+                student__role__role="student", student__application_status="active",
+                quiz__status=PublicationStatus.PUBLISHED, quiz__course_offering__status=PublicationStatus.PUBLISHED,
+                quiz__course_offering__academic_year_level__academic_year__is_active=True,
+            )
+        if kind == StudentNotification.NotificationType.QUIZ_REMINDER:
+            pair = {"user_id": OuterRef("student_id"), "quiz_id": OuterRef("quiz_id")}
+            current = current.filter(
+                ~Exists(Grade.objects.filter(**pair)),
+                ~Exists(QuizAnswerSnapshot.objects.filter(**pair, deadline_at__gt=now)),
+                student__quiz_reminders_enabled=True, quiz__reminders_enabled=True,
+            )
+        allowed = current.exists()
+    if not allowed:
         return _skip_delivery(
-            delivery,
-            "notification_withdrawn",
-            "The web push notification was withdrawn before delivery.",
-            now,
-        )
-    if notification.web_push_withdrawn_at is not None:
-        return _skip_delivery(
-            delivery,
-            "notification_withdrawn",
-            "The web push notification was withdrawn before delivery.",
-            now,
-        )
-    if (
-        notification.notification_type == StudentNotification.NotificationType.QUIZ_REMINDER
-        and notification.quiz_id
-        and Grade.objects.filter(
-            user_id=notification.student_id,
-            quiz_id=notification.quiz_id,
-        ).exists()
-    ):
-        # Submission can land between claiming and sending; drop the reminder.
-        return _skip_delivery(
-            delivery,
-            "reminder_not_applicable",
-            "The student already submitted this exam.",
-            now,
+            delivery, "notification_ineligible",
+            "The notification is no longer applicable.", now,
         )
     try:
         if not public_https_endpoint(delivery.subscription.endpoint):

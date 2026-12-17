@@ -23,6 +23,7 @@ from .models import (
 )
 from .notification_history import notification_materializing_ids, original_audience, original_notification
 from .student_notifications import (
+    appeal_delivery_allowed,
     eligible_student_offering_pairs,
     is_active_published_lesson,
     is_active_published_quiz,
@@ -35,7 +36,7 @@ from .telegram.broadcasts import (
     clone_broadcast_for_redelivery,
 )
 from .utils.lesson_access import lesson_is_available
-from .utils.decorators import can_manage_announcements
+from .utils.decorators import can_manage_announcements, can_manage_academic_setup
 
 from celery import current_app
 from django.utils.dateparse import parse_datetime
@@ -48,7 +49,7 @@ logger = logging.getLogger(__name__)
 
 def redelivery_source_queryset():
     return StudentNotification.objects.select_related(
-        "student", "lesson__course_offering__academic_year_level__academic_year",
+        "student__role", "appeal", "lesson__course_offering__academic_year_level__academic_year",
         "quiz__course_offering__academic_year_level__academic_year",
         "announcement__academic_year",
         "redelivery_job__actor__role",
@@ -59,6 +60,7 @@ def eligible_redelivery_notification_ids(notifications: list[StudentNotification
     """Recheck current source/access and exact quiz window, batched by offering."""
     now = timezone.now()
     candidate = []
+    appeal_ids = set()
     offering_candidates = set()
     announcements = {}
     announcement_users = defaultdict(set)
@@ -77,6 +79,10 @@ def eligible_redelivery_notification_ids(notifications: list[StudentNotification
             if (parent is None or parent.status not in {"running", "waiting"}
                     or not can_manage_announcements(parent.actor)):
                 continue
+        if notification.notification_type == StudentNotification.NotificationType.QUIZ_APPEAL:
+            if appeal_delivery_allowed(notification) and notification.push_expires_at > now:
+                appeal_ids.add(notification.pk)
+            continue
         if notification.notification_type == "announcement":
             source = notification.announcement
             if source is None or not source.academic_year.is_active or source.status != "completed":
@@ -122,7 +128,7 @@ def eligible_redelivery_notification_ids(notifications: list[StudentNotification
         ).filter(pk__in=candidate_student_ids).values_list("pk", flat=True))
         for source_id in source_ids:
             eligible_announcements[source_id] = eligible_students & announcement_users[source_id]
-    return {n.pk for n in candidate if (
+    return appeal_ids | {n.pk for n in candidate if (
         n.student_id in eligible_announcements.get(n.announcement_id, set()) if n.notification_type == "announcement"
         else (n.student_id, (n.lesson if n.lesson_id else n.quiz).course_offering_id) in eligible_offering_pairs
     )}
@@ -137,6 +143,8 @@ def enqueue_notification_redelivery(*, actor, source: str, source_id: int, mode:
     with transaction.atomic():
         if source == "notification":
             sample = original_notification(StudentNotification.objects.get(pk=source_id))
+            if sample.appeal_id and not can_manage_academic_setup(actor):
+                raise ValidationError(_("You are not allowed to resend notifications."))
             # One event-wide lock also excludes overlapping single-recipient sends.
             original = original_audience(sample).order_by("pk").first()
             if original is None or (sample.notification_type == "announcement" and sample.announcement_id is None):
@@ -269,7 +277,7 @@ def execute_notification_redelivery(job, token) -> dict:
             for original in locked_batch:
                 # Reminders are a web push + Telegram feature; an admin resend
                 # must not create Expo deliveries for them.
-                selected_devices = [] if original.notification_type == "quiz_reminder" else [
+                selected_devices = [] if original.notification_type in {"quiz_reminder", "quiz_appeal"} else [
                     d for d in by_student[original.student_id]
                     if not failed_only or latest_push.get((original.pk, d.pk)) == "failed"
                 ]
@@ -310,11 +318,16 @@ def execute_notification_redelivery(job, token) -> dict:
                     and original.effective_closing_at > timezone.now()
                 ):
                     expires = min(expires, original.effective_closing_at)
+                key = f"redelivery:{job.pk}:{original.pk}"
+                if original.appeal_id:
+                    key = f"{original.idempotency_key}:{key}"
+                    expires = min(expires, original.push_expires_at)
                 copy = StudentNotification(
+                    appeal_id=original.appeal_id,
                     student_id=original.student_id, notification_type=original.notification_type,
                     lesson_id=original.lesson_id, quiz_id=original.quiz_id, announcement_id=original.announcement_id,
                     effective_opening_at=original.effective_opening_at, effective_closing_at=original.effective_closing_at,
-                    idempotency_key=f"redelivery:{job.pk}:{original.pk}", redelivery_job=job,
+                    idempotency_key=key, redelivery_job=job,
                     redelivery_of=original, is_manual_redelivery=True, inbox_visible=not failed_only,
                     title_ar=original.title_ar, body_ar=original.body_ar, title_en=original.title_en, body_en=original.body_en,
                     action_label=original.action_label, action_url=original.action_url,

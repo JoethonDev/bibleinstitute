@@ -1,0 +1,95 @@
+{% load i18n %}
+{% translate "Curriculum" as page_eyebrow %}
+{% translate "Quiz Appeals" as page_title %}
+{% url 'admin-quiz-appeals' as admin_url %}
+<div id="content" class="aw-dashboard-page">
+    <div class="aw-page-head aw-flex-wrap">
+        {% include "partials/components/aw_page_head_main.html" with page_eyebrow=page_eyebrow page_title=page_title %}
+        <div class="aw-page-actions">
+            <a class="aw-btn aw-btn--outline" href="{% url 'student-notifications' %}">{% translate "Notifications" %}</a>
+            <a class="aw-btn aw-btn--primary" href="{{ admin_url }}?status=PENDING">{% translate "Pending review" %}</a>
+        </div>
+    </div>
+    {% if error %}<div class="aw-alert aw-alert--danger" role="alert">{{ error }}</div>{% endif %}
+    {% if request.GET.appeal %}
+        <a class="aw-btn aw-btn--outline" href="{{ admin_url }}">{% translate "All appeals" %}</a>
+        {% for appeal in appeals %}
+        <section class="aw-card aw-mt-3">
+            <div class="aw-card-body">{% include "partials/drawer/quiz_appeal.html" %}</div>
+        </section>
+        {% empty %}
+        <p>{% translate "No appeals found." %}</p>
+        {% endfor %}
+    {% else %}
+    <section class="aw-card aw-dashboard-filters">
+        <div class="aw-card-body">
+            <form class="aw-table-tools" method="get" action="{{ admin_url }}"
+                  hx-get="{{ admin_url }}" hx-target="#content" hx-select="#content" hx-swap="outerHTML" hx-push-url="true">
+                <label class="aw-field">{% translate "Student" %}
+                    <input class="aw-input" type="search" name="student" value="{{ request.GET.student }}">
+                </label>
+                <label class="aw-field">{% translate "Quiz" %}
+                    <input class="aw-input" type="search" name="quiz" value="{{ request.GET.quiz }}">
+                </label>
+                <label class="aw-field">{% translate "Level" %}
+                    <select name="level" class="aw-select">
+                        <option value="">{% translate "All" %}</option>
+                        {% for level in levels %}
+                        <option value="{{ level.pk }}"{% if request.GET.level == level.pk|stringformat:'s' %} selected{% endif %}>{{ level }}</option>
+                        {% endfor %}
+                    </select>
+                </label>
+                <label class="aw-field">{% translate "Status" %}
+                    <select class="aw-select" name="status">
+                        <option value="">{% translate "All" %}</option>
+                        {% for value,label in statuses %}
+                        <option value="{{ value }}"{% if value == request.GET.status %} selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                </label>
+                <button class="aw-btn aw-btn--primary" type="submit">{% translate "Filter" %}</button>
+                <a class="aw-btn aw-btn--outline" href="{{ admin_url }}">{% translate "Reset" %}</a>
+            </form>
+        </div>
+    </section>
+    <section class="aw-table-card">
+        <div class="aw-table-wrap">
+            <table class="aw-table">
+                <caption class="visually-hidden">{{ page_title }}</caption>
+                <thead>
+                    <tr>
+                        <th scope="col">{% translate "Student" %}</th>
+                        <th scope="col">{% translate "Quiz" %}</th>
+                        <th scope="col">{% translate "Submitted" %}</th>
+                        <th scope="col">{% translate "Status" %}</th>
+                        <th scope="col">{% translate "Actions" %}</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for appeal in appeals %}
+                    <tr>
+                        <td><bdi>{{ appeal.student.get_full_name|default:appeal.student.username }}</bdi><br>
+                            <small>{{ appeal.quiz.course_offering.academic_year_level.level }}</small></td>
+                        <td><bdi>{{ appeal.quiz.name }}</bdi></td>
+                        <td>{{ appeal.created_at|date:"SHORT_DATETIME_FORMAT" }}</td>
+                        <td>{{ appeal.get_status_display }}
+                            {% if appeal.status == "PENDING" and not appeal.can_approve %}<br><small>{% translate "Approval unavailable" %}</small>{% endif %}
+                        </td>
+                        <td>
+                            <a class="aw-btn aw-btn--outline aw-btn--sm" href="{{ admin_url }}?appeal={{ appeal.pk }}"
+                               data-aw-drawer="{{ admin_url }}?fragment=review&amp;appeal={{ appeal.pk }}"
+                               data-aw-drawer-title="{% translate 'Quiz appeal' %}" data-aw-drawer-subtitle="{{ appeal.quiz.name }}">
+                                {% if appeal.status == 'PENDING' %}{% translate "Review appeal" %}{% else %}{% translate "Details" %}{% endif %}
+                            </a>
+                        </td>
+                    </tr>
+                    {% empty %}
+                    <tr><td colspan="5">{% translate "No appeals found." %}</td></tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% include "partials/quiz_appeal_pagination.html" %}
+    </section>
+    {% endif %}
+</div>

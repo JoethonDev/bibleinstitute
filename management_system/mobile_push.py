@@ -250,7 +250,10 @@ def _materialize_due_deliveries(limit: int) -> int:
             student__application_status="active",
             student__role__role="student",
         )
-        .exclude(notification_type=StudentNotification.NotificationType.QUIZ_REMINDER)
+        .exclude(notification_type__in=(
+            StudentNotification.NotificationType.QUIZ_REMINDER,
+            StudentNotification.NotificationType.QUIZ_APPEAL,
+        ))
         .filter(Exists(missing_device_exists))
         .select_related("student")
         .prefetch_related(

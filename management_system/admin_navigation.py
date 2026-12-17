@@ -229,6 +229,13 @@ ADMIN_DOMAINS: tuple[AdminDomain, ...] = (
                 ),
             ),
             AdminSection(
+                key="quiz-appeals",
+                label=_("Quiz Appeals"),
+                url_name="admin-quiz-appeals",
+                icon="i-check-square",
+                capability=can_manage_academic_setup,
+            ),
+            AdminSection(
                 key="quiz-settings",
                 label=_("Quiz Settings"),
                 url_name="quiz-settings",

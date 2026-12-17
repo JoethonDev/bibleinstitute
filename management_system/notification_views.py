@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from urllib.parse import urlencode
 
+from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import ValidationError
@@ -28,7 +29,8 @@ from .announcements import (
 )
 from .admin_operations import create_admin_operation, enqueue_admin_operation
 from .forms import AnnouncementForm
-from .utils.decorators import can_view_jobs
+from .utils.decorators import can_manage_academic_setup, can_view_jobs
+from .student_notifications import appeal_notification_destination
 from .models import AdminOperationJob, Announcement, StudentNotification, User
 from .models import StudentMode
 from .student_experience.mode import resolve_student_mode
@@ -70,6 +72,9 @@ def _web_language(request) -> str:
 
 def _notification_target_url(notification: StudentNotification) -> str | None:
     """Return the student route a notification points at, when still valid."""
+    if notification.appeal_id:
+        route, args, query, _label = appeal_notification_destination(notification)
+        return reverse(route, args=args) + query
     if notification.action_url:
         return notification.action_url
     if notification.navigation_type == StudentNotification.NavigationType.SUPPORT:
@@ -112,6 +117,11 @@ def _notification_item(
         "open_url": reverse("student-notification-open", args=[notification.pk]),
         "read_url": reverse("student-notification-read", args=[notification.pk]),
     }
+    if notification.quiz_id and notification.notification_type == StudentNotification.NotificationType.QUIZ_OPENING:
+        item["appeal_url"] = f"{reverse('student-quiz-appeals')}?quiz={notification.quiz_id}"
+    if notification.appeal_id:
+        item["action_label"] = appeal_notification_destination(notification)[3]
+        item["action_url"] = item["target_url"]
     if include_kind:
         item["kind"] = notification.notification_type
     return item
@@ -226,6 +236,7 @@ def _student_inbox_counts(request) -> dict[str, int]:
                 notification_type__in=(
                     StudentNotification.NotificationType.QUIZ_OPENING,
                     StudentNotification.NotificationType.QUIZ_REMINDER,
+                    StudentNotification.NotificationType.QUIZ_APPEAL,
                 )
             ),
         ),
@@ -384,6 +395,9 @@ def student_notifications(request):
             template="student_next/notifications.html",
             context=context,
         )
+    if can_manage_academic_setup(request.user) and settings.WEB_PUSH_ENABLED:
+        context["admin_push"] = True
+        context["web_push_vapid_public_key"] = settings.WEB_PUSH_VAPID_PUBLIC_KEY
     return render(request, "notifications.html", context)
 
 

@@ -101,6 +101,9 @@
         return;
       }
       try {
+        if (root.hasAttribute("data-register-worker")) {
+          await navigator.serviceWorker.register("/service-worker.js", { scope: "/" });
+        }
         const data = await fetchJson(root.dataset.statusUrl);
         if (data.active) {
           const registration = await navigator.serviceWorker.ready;

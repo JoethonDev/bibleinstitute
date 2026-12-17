@@ -82,6 +82,9 @@
                         {% blocktranslate with close=quiz_closing_date_str %}There is no time limit after starting. Your attempt ends when the exam closes at {{ close }}.{% endblocktranslate %}
                         {% endif %}
                     </div>
+                    {% if short_quiz_window %}
+                    <div class="alert alert-warning" role="alert">{% translate "Less than the full duration remains. Your saved answers will be submitted at closing time." %}</div>
+                    {% endif %}
                     <form method="post" action="{{ quiz_start_url }}" class="d-grid">
                         {% csrf_token %}
                         <button type="submit" class="sd-btn sd-btn--gold btn-lg">
@@ -96,6 +99,7 @@
                         <i class="fas fa-lock fa-lg sd-quiz-closed-icon"></i>
                         <div>
                             <strong>{% translate "Quiz Closed" %}</strong>
+                            {% if can_appeal %}<a class="sd-btn sd-btn--gold" href="{% url 'student-quiz-appeals' %}?quiz={{ quiz.pk }}">{% translate "Submit an appeal" %}</a>{% endif %}
                             <div class="ps-muted-text small">
                                 {% if answers_released %}
                                 {% blocktranslate with date=quiz_closing_date_str %}This quiz closed on {{ date }}. You did not submit it; the correct answers are shown below.{% endblocktranslate %}

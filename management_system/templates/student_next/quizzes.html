@@ -11,6 +11,9 @@
       <p class="sn-page-desc">{% translate "Your quizzes, grouped by course." %}</p>
     </div>
     <div class="sn-page-actions">
+      {% if request.user.role.role == "student" %}
+      <a class="sn-btn sn-btn--ghost" href="{% url 'student-quiz-appeals' %}">{% translate "Quiz Appeals" %}</a>
+      {% endif %}
       <a class="sn-btn sn-btn--ghost" href="{% url 'courses' %}"><svg class="sn-ico" aria-hidden="true"><use href="#i-book-open"></use></svg>{% translate "My learning" %}</a>
     </div>
   </header>
@@ -71,6 +74,7 @@
               {% elif row.status == "upcoming" %}{% translate "Upcoming" %}
               {% elif row.status == "closed_unsolved" %}{% if row.window_closed %}{% translate "Closed" %}{% else %}{% translate "Unavailable" %}{% endif %}
               {% else %}{% translate "Draft" %}{% endif %}
+              {% if row.exceptional and row.status != "view" %} - {% translate "Exceptional access" %}{% endif %}
               {% if row.status != "closed_unsolved" %}{% if row.closing_label %} - {{ row.closing_label }}{% endif %}{% elif row.window_closed %} - {{ row.closing_label }}{% endif %}
             </small>
           </span>
@@ -91,6 +95,11 @@
             <svg class="sn-ico" aria-hidden="true"><use href="#i-chevron-right"></use></svg>
           </span>
         </a>
+        {% if row.can_appeal %}
+        <div class="sn-quiz-row">
+            <a class="sn-btn sn-btn--ghost" href="{% url 'student-quiz-appeals' %}?quiz={{ row.quiz.pk }}">{% translate "Submit an appeal" %} - <bdi>{{ row.name }}</bdi></a>
+        </div>
+        {% endif %}
         {% endfor %}
       </div>
     </section>

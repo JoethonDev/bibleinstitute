@@ -1935,3 +1935,24 @@ class StudentMissingApplicationDocumentsForm(SnFormMixin, MissingApplicationDocu
 
 class StudentAcademicPaymentForm(SnFormMixin, AcademicPaymentForm):
     """New-shell widget styling for the existing academic-payment contract."""
+
+
+class QuizAppealForm(forms.Form):
+    action = forms.ChoiceField(choices=[(key, key) for key in ("submit", "edit", "withdraw", "approve", "decline")])
+    quiz = forms.IntegerField(min_value=1, max_value=2**63 - 1)
+    appeal = forms.IntegerField(min_value=1, max_value=2**63 - 1)
+    version = forms.IntegerField(min_value=1)
+    reason = forms.CharField(max_length=1000)
+    hours = forms.IntegerField(min_value=1, max_value=168)
+    review_note = forms.CharField(max_length=1000, required=False)
+
+    def __init__(self, data):
+        super().__init__(data)
+        action = data.get("action")
+        for field, applicable in {
+            "quiz": ("submit",), "appeal": ("edit", "withdraw", "approve", "decline"),
+            "version": ("edit", "withdraw", "approve", "decline"),
+            "reason": ("submit", "edit"), "hours": ("approve",), "review_note": ("approve", "decline"),
+        }.items():
+            if action not in applicable:
+                del self.fields[field]

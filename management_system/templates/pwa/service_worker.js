@@ -112,13 +112,18 @@ self.addEventListener("push", (event) => {
   const title = typeof payload.title === "string" && payload.title ? payload.title : "Bible Institute";
   const body = typeof payload.body === "string" && payload.body ? payload.body : "";
   const url = typeof payload.url === "string" && payload.url.startsWith("/") ? payload.url : "/notifications/";
+  const appealUrl = typeof payload.appeal_url === "string" && payload.appeal_url.startsWith("/")
+    ? payload.appeal_url : "";
+  const actions = appealUrl && payload.appeal_label && self.Notification && Notification.maxActions > 0
+    ? [{ action: "appeal", title: payload.appeal_label }] : [];
   event.waitUntil(
     self.registration.showNotification(title, {
       body,
       icon: "{% static 'pwa/icons/icon-192.png' %}",
       badge: "{% static 'pwa/icons/icon-192.png' %}",
       tag: payload.notification_id ? `notification-${payload.notification_id}` : "student-notification",
-      data: { url },
+      data: { url, appealUrl },
+      actions,
       renotify: false,
     })
   );
@@ -126,8 +131,10 @@ self.addEventListener("push", (event) => {
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const target = event.notification.data && event.notification.data.url
-    ? new URL(event.notification.data.url, self.location.origin)
+  const data = event.notification.data || {};
+  const link = event.action === "appeal" ? data.appealUrl : data.url;
+  const target = link
+    ? new URL(link, self.location.origin)
     : new URL("/notifications/", self.location.origin);
   if (target.origin !== self.location.origin) return;
   event.waitUntil(

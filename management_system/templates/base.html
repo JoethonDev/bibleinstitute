@@ -149,6 +149,9 @@
               <li class="nav-item"><a class="nav-link ps-site-nav-link" href="{% url 'student-quizzes' %}">{% translate "Quizzes" %}</a></li>
               {% endif %}
               <li class="nav-item"><a class="nav-link ps-site-nav-link" href="{% url 'download-app' %}">{% translate "Install the app" %}</a></li>
+              {% if request.user.role.role == "student" %}
+              <li class="nav-item"><a class="nav-link ps-site-nav-link" href="{% url 'student-quiz-appeals' %}">{% translate "Quiz Appeals" %}</a></li>
+              {% endif %}
               {% if show_graduation_gallery %}
               <li class="nav-item"><a class="nav-link ps-site-nav-link" href="{% url 'graduates' %}">{% translate "Graduates" %}</a></li>
               {% endif %}

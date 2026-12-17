@@ -58,7 +58,7 @@
           <small>{% translate "Student learning" %}</small>
         </span>
       </a>
-      <nav class="sn-nav" aria-label="{% translate 'Student navigation' %}">
+      <nav class="sn-nav" style="min-width:0;overflow-x:auto" aria-label="{% translate 'Student navigation' %}">
         {% for item in student_nav %}
         <a class="sn-nav-link{% if item.active %} is-active{% endif %}" href="{{ item.url }}" aria-label="{{ item.label }}"{% if item.active %} aria-current="page"{% endif %}>
           <svg class="sn-ico" aria-hidden="true"><use href="#i-{{ item.icon }}"></use></svg>

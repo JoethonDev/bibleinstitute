@@ -57,6 +57,7 @@ from .passkey_auth import (
     revoke_credential,
 )
 from .utils.client_identity import client_ip
+from .utils.decorators import can_manage_academic_setup
 from .utils.network import public_https_endpoint
 from .utils.lesson_access import lesson_is_available
 
@@ -410,8 +411,8 @@ def _subscription_payload(value) -> tuple[str, str, str]:
 def web_push_subscribe(request):
     if not settings.WEB_PUSH_ENABLED:
         return _json_error(_("Web push is not enabled."), 404, "disabled")
-    if not _is_student(request.user):
-        return _json_error(_("Web push is available to student accounts."), 403, "forbidden")
+    if not (_is_student(request.user) or can_manage_academic_setup(request.user)):
+        return _json_error(_("Permission denied."), 403, "forbidden")
     if _rate_limited(f"push-subscribe:{request.user.pk}", 10, 300):
         return _json_error(_("Too many subscription attempts."), 429, "rate_limited")
     try:
@@ -456,8 +457,8 @@ def web_push_subscribe(request):
 @require_POST
 @csrf_protect
 def web_push_unsubscribe(request):
-    if not _is_student(request.user):
-        return _json_error(_("Web push is available to student accounts."), 403, "forbidden")
+    if not (_is_student(request.user) or can_manage_academic_setup(request.user)):
+        return _json_error(_("Permission denied."), 403, "forbidden")
     now = timezone.now()
     with transaction.atomic():
         subscriptions = list(
@@ -485,8 +486,8 @@ def web_push_unsubscribe(request):
 @login_required
 @require_GET
 def web_push_status(request):
-    if not _is_student(request.user):
-        return _json_error(_("Web push is available to student accounts."), 403, "forbidden")
+    if not (_is_student(request.user) or can_manage_academic_setup(request.user)):
+        return _json_error(_("Permission denied."), 403, "forbidden")
     subscription = (
         WebPushSubscription.objects.filter(user=request.user, is_active=True)
         .order_by("-updated_at")

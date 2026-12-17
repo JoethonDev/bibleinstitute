@@ -20,6 +20,7 @@ from .models import (
     Lesson,
     PublicationStatus,
     Quiz,
+    QuizAppeal,
     QuizStudentOpening,
     PushDelivery,
     StudentNotification,
@@ -30,6 +31,7 @@ from .models import (
     student_notification_group_key,
 )
 from .telegram.recipients import eligible_student_queryset
+from .utils.decorators import can_manage_academic_setup, has_active_role
 from .utils.timezones import ensure_aware, format_human_datetime, timezone_name
 
 logger = logging.getLogger(__name__)
@@ -398,14 +400,19 @@ def create_lesson_publication_event(lesson: Lesson) -> int:
     return created
 
 
-def _cancel_pending_deliveries(*, scope, reason, log_event, log_context) -> int:
-    """Cancel future student notifications and every queued channel copy once."""
+def _cancel_pending_deliveries(*, scope, reason, log_event, log_context, replaced_window=None) -> int:
+    """Cancel future events or superseded windows and every queued channel copy once."""
     cancellation_time = timezone.now()
     stale_notifications = StudentNotification.objects.filter(
         **scope,
         cancelled_at__isnull=True,
-        scheduled_for__gt=cancellation_time,
     )
+    if replaced_window is None:
+        stale_notifications = stale_notifications.filter(scheduled_for__gt=cancellation_time)
+    else:
+        stale_notifications = stale_notifications.exclude(
+            effective_opening_at=replaced_window[0], effective_closing_at=replaced_window[1],
+        )
     stale_ids = Subquery(stale_notifications.values("pk"))
     TelegramNotificationDelivery.objects.filter(
         student_notification_id__in=stale_ids,
@@ -589,18 +596,21 @@ def schedule_quiz_opening_events(quiz: Quiz, *, locked: bool = False) -> int:
     telegram_account_ids = _telegram_account_ids_for_offering(offering)
 
     def batch_specs(users):
+        from .quiz_reminders import with_appeal_origin
+
         exceptional_windows = {
-            opening.student_id: (opening.opening_date, opening.closing_date)
-            for opening in QuizStudentOpening.objects.filter(
-                quiz_id=quiz.pk,
-                student_id__in=[user.pk for user in users],
-            )
+            opening.student_id: opening
+            for opening in with_appeal_origin(QuizStudentOpening.objects.filter(
+                quiz_id=quiz.pk, student_id__in=[user.pk for user in users],
+            ))
         }
         for user in users:
-            opening, closing = exceptional_windows.get(
-                user.pk,
-                (quiz.opening_date, quiz.closing_date),
-            )
+            window = exceptional_windows.get(user.pk)
+            if window and window.is_appeal_grant:
+                # The targeted approval notice already announced this window.
+                continue
+            opening = window.opening_date if window else quiz.opening_date
+            closing = window.closing_date if window else quiz.closing_date
             opening = ensure_aware(opening)
             closing = ensure_aware(closing)
             if closing <= opening:
@@ -747,3 +757,97 @@ def create_support_reply_notification(outbound) -> bool:
         )
         return False
     return True
+
+
+def _appeal_snapshot(appeal: QuizAppeal, language: str) -> tuple[str, str]:
+    with translation.override(language):
+        quiz = appeal.quiz
+        if appeal.status == QuizAppeal.Status.PENDING:
+            return _("New quiz appeal"), _("%(student)s - %(level)s - %(quiz)s") % {
+                "student": appeal.student.get_full_name() or appeal.student.username,
+                "level": quiz.course_offering.academic_year_level.level.display_name,
+                "quiz": quiz.name,
+            }
+        if appeal.status == QuizAppeal.Status.APPROVED:
+            duration = appeal.approved_closing_at - appeal.reviewed_at
+            return _("Quiz appeal approved"), _(
+                "%(quiz)s is available for %(hours)s hours. Deadline: %(deadline)s (%(zone)s)."
+            ) % {
+                "quiz": quiz.name,
+                "hours": int(duration.total_seconds() // 3600),
+                "deadline": format_human_datetime(appeal.approved_closing_at, appeal.student),
+                "zone": timezone_name(appeal.student),
+            }
+        return _("Quiz appeal declined"), "\n".join(filter(None, (quiz.name, appeal.review_note)))
+
+
+def notify_quiz_appeal(appeal: QuizAppeal) -> None:
+    """Persist within the appeal transition. Channel workers see committed rows only."""
+    if appeal.status not in {QuizAppeal.Status.PENDING, QuizAppeal.Status.APPROVED, QuizAppeal.Status.DECLINED}:
+        return
+    now = timezone.now()
+    expires = appeal.approved_closing_at or (now + timedelta(days=7))
+    title_ar, body_ar = _appeal_snapshot(appeal, "ar")
+    title_en, body_en = _appeal_snapshot(appeal, "en")
+    if appeal.status == QuizAppeal.Status.PENDING:
+        admins = User.objects.filter(is_active=True, role__role="admin").select_related("role")
+        recipients = (
+            user.pk for user in admins.iterator(chunk_size=NOTIFICATION_BATCH_SIZE)
+            if can_manage_academic_setup(user)
+        )
+    else:
+        recipients = [appeal.student_id]
+
+    def rows():
+        for recipient_id in recipients:
+            notice = StudentNotification(
+                student_id=recipient_id, appeal_id=appeal.pk, quiz_id=appeal.quiz_id,
+                notification_type=StudentNotification.NotificationType.QUIZ_APPEAL,
+                navigation_type=StudentNotification.NavigationType.APPEAL,
+                offering_id=appeal.quiz.course_offering_id, entity_id=appeal.pk,
+                title_ar=title_ar, body_ar=body_ar, title_en=title_en, body_en=body_en,
+                idempotency_key=f"appeal:{appeal.status}:{appeal.pk}:user:{recipient_id}",
+                scheduled_for=now, push_expires_at=expires,
+            )
+            notice.group_key = student_notification_group_key(notice)
+            yield notice
+
+    batch = []
+    for notice in rows():
+        batch.append(notice)
+        if len(batch) == NOTIFICATION_BATCH_SIZE:
+            StudentNotification.objects.bulk_create(batch, ignore_conflicts=True)
+            batch = []
+    if batch:
+        StudentNotification.objects.bulk_create(batch, ignore_conflicts=True)
+    transaction.on_commit(lambda: current_app.send_task(TELEGRAM_NOTIFICATION_TASK), robust=True)
+
+
+def appeal_notification_destination(notice: StudentNotification) -> tuple[str, list[int], str, str]:
+    """Target the original event even after subsequent review or manual replacement."""
+    if notice.idempotency_key.startswith("appeal:PENDING:"):
+        return "admin-quiz-appeals", [], f"?appeal={notice.appeal_id}", _("Review appeal")
+    if notice.idempotency_key.startswith("appeal:APPROVED:"):
+        return "quiz-details", [notice.offering_id, notice.quiz_id], "", _("Open exam")
+    return "student-quiz-appeals", [], f"?appeal={notice.appeal_id}", _("View appeal")
+
+
+def appeal_delivery_allowed(notice: StudentNotification) -> bool:
+    """Validate current role, event ownership, and pending status at dispatch."""
+    appeal = notice.appeal
+    user = notice.student
+    if notice.is_manual_redelivery:
+        job = notice.redelivery_job
+        if not job or job.status not in {"running", "waiting"} or not can_manage_academic_setup(job.actor):
+            return False
+    if not appeal or not user.is_active or appeal.quiz_id != notice.quiz_id:
+        return False
+    if notice.idempotency_key.startswith("appeal:PENDING:"):
+        return can_manage_academic_setup(user) and appeal.status == QuizAppeal.Status.PENDING
+    return (
+        notice.student_id == appeal.student_id
+        and user.application_status == "active"
+        and has_active_role(user, ("student",))
+        and appeal.status in {QuizAppeal.Status.APPROVED, QuizAppeal.Status.DECLINED}
+        and notice.idempotency_key.startswith(f"appeal:{appeal.status}:")
+    )

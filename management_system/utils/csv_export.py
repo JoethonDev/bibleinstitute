@@ -12,6 +12,7 @@ from django.utils.translation import gettext as _
 from ..models import AdminOperationJob, Grade, Question, Quiz, Submission
 from ..admin_tables import user_queryset
 from .helpers import safe_download_filename
+from .quiz_access import grades_with_attempt_source
 from .timezones import format_application_datetime
 from ..admin_operations import (
     AdminOperationError,
@@ -124,7 +125,7 @@ def _build_submission_map(submissions):
 def _grade_batches(quiz, batch_size: int = 500):
     """Yield bounded grade batches in username order without materializing all."""
 
-    grades = Grade.objects.select_related("user").filter(quiz=quiz).order_by(
+    grades = grades_with_attempt_source().select_related("user").filter(quiz=quiz).order_by(
         "user__username", "pk"
     ).iterator(chunk_size=batch_size)
     batch = []
@@ -195,6 +196,7 @@ def build_quiz_detail_csv(quiz, progress=None):
         f"  {_('Submission Date')}  ",
         f"  {_('Total Grade')}  ",
         f"  {_('Maximum Grade')}  ",
+        _("Attempt type"),
     ]
     for idx, question in enumerate(questions, 1):
         suffix = f" ({_('Removed - not counted')})" if question.removed_at else ""
@@ -217,6 +219,7 @@ def build_quiz_detail_csv(quiz, progress=None):
                 f"  {_csv_safe_cell(grade.submitted_at.strftime('%Y-%m-%d %H:%M:%S'))}  ",
                 f"  {_csv_safe_cell(grade.total_grade)}  ",
                 f"  {_csv_safe_cell(quiz.total_grade)}  ",
+                grade.get_attempt_source_label(),
             ]
             user_submissions = submissions_by_user.get(grade.user_id, {})
             for question in questions:
@@ -252,6 +255,7 @@ def build_quiz_summary_csv(quiz, progress=None):
         _("Grade"),
         _("Total Grade"),
         _("Submitted At"),
+        _("Attempt type"),
     ])
     for grade_batch in _grade_batches(quiz):
         for grade in grade_batch:
@@ -263,6 +267,7 @@ def build_quiz_summary_csv(quiz, progress=None):
                 _csv_safe_cell(grade.total_grade),
                 _csv_safe_cell(quiz.total_grade),
                 _csv_safe_cell(grade.submitted_at.strftime("%Y-%m-%d %H:%M:%S")),
+                grade.get_attempt_source_label(),
             ])
         processed += len(grade_batch)
         if progress is not None:
@@ -344,7 +349,7 @@ def export_single_submission_to_csv(grade_id):
     Returns HttpResponse with CSV data.
     """
     try:
-        grade = Grade.objects.get(id=grade_id)
+        grade = grades_with_attempt_source().get(id=grade_id)
     except Grade.DoesNotExist:
         # Return empty response if grade doesn't exist
         response = HttpResponse('', content_type='text/csv')
@@ -359,6 +364,7 @@ def export_single_submission_to_csv(grade_id):
     
     # Write submission header information
     writer.writerow([_('Individual Submission Export')])
+    writer.writerow([_('Attempt type'), grade.get_attempt_source_label()])
     writer.writerow([_('Student'), _csv_safe_cell(grade.user.get_full_name())])
     writer.writerow([_('Username'), _csv_safe_cell(grade.user.username)])
     writer.writerow([_('Quiz Name'), _csv_safe_cell(quiz.name)])

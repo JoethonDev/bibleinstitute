@@ -1,0 +1,110 @@
+{% extends base_template %}
+{% load i18n %}
+{% block title %}{% translate "Quiz Appeals" %}{% endblock %}
+{% block body %}
+{% url 'student-quiz-appeals' as appeals_url %}
+<div class="sd-page sn-learning-page">
+  <div class="container py-4 sn-section" style="max-width:48rem;margin-inline:auto;overflow-wrap:anywhere">
+    <header class="sn-page-head d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+      <h1 class="sn-page-title">{% translate "Quiz Appeals" %}</h1>
+      <a class="sn-btn sn-btn--ghost sd-btn sd-btn--gold-outline" href="{% url 'student-quizzes' %}">{% translate "My Quizzes" %}</a>
+    </header>
+    <nav class="sn-filter-tabs d-flex flex-wrap gap-2 mb-3" aria-label="{% translate 'Quiz Appeals' %}">
+      <a class="sd-btn {% if not history %}is-active sd-btn--gold{% else %}sd-btn--gold-outline{% endif %}" href="{{ appeals_url }}"{% if not history %} aria-current="page"{% endif %}>{% translate "New appeal" %}</a>
+      <a class="sd-btn {% if history %}is-active sd-btn--gold{% else %}sd-btn--gold-outline{% endif %}" href="{{ appeals_url }}?tab=history"{% if history %} aria-current="page"{% endif %}>{% translate "My appeals" %}</a>
+    </nav>
+    {% if error %}<div class="sn-field-errors alert alert-danger" role="alert">{{ error }}</div>{% endif %}
+    {% if history %}
+      {% for appeal in appeals %}
+      <article class="sn-card sd-panel-card mb-3">
+        <div class="sn-card-body card-body">
+          <span class="sn-pill sd-chip">{{ appeal.get_status_display }}</span>
+          <h2 class="h5" dir="auto">{{ appeal.quiz.name }}</h2>
+          <p class="sn-field-hint ps-muted-text">{% translate "Submitted" %} {{ appeal.created_at|date:"SHORT_DATETIME_FORMAT" }}</p>
+          <p dir="auto">{{ appeal.reason|linebreaksbr }}</p>
+          {% if appeal.reviewed_at %}
+          <p>{% translate "Reviewed" %} {{ appeal.reviewed_at|date:"SHORT_DATETIME_FORMAT" }}</p>
+          {% endif %}
+          {% if appeal.review_note %}
+          <strong>{% translate "Administrator's note" %}</strong>
+          <p dir="auto">{{ appeal.review_note|linebreaksbr }}</p>
+          {% endif %}
+          {% if appeal.approved_closing_at %}
+          <p>{% translate "Original approval deadline" %} {{ appeal.approved_closing_at|date:"SHORT_DATETIME_FORMAT" }}</p>
+          {% endif %}
+          {% if appeal.current_opening %}
+          <p>{% translate "Latest exceptional window" %} {{ appeal.current_opening.opening_date|date:"SHORT_DATETIME_FORMAT" }} - {{ appeal.current_opening.closing_date|date:"SHORT_DATETIME_FORMAT" }}</p>
+          {% endif %}
+          {% if appeal.access_label %}<p><strong>{{ appeal.access_label }}</strong></p>{% endif %}
+          {% if appeal.start_url %}
+          <p><a href="{{ appeal.start_url }}" class="sn-btn sn-btn--primary sd-btn sd-btn--gold">{% translate "Open quiz" %}</a></p>
+          {% endif %}
+          {% if appeal.status == 'PENDING' %}
+          <details {% if request.POST.appeal == appeal.pk|stringformat:'s' and form_action == 'edit' %}open{% endif %}>
+            <summary class="sn-btn sn-btn--ghost sd-btn sd-btn--gold-outline">{% translate "Edit reason" %}</summary>
+            <form method="post" class="sn-section mt-2">
+              {% csrf_token %}
+              <input type="hidden" name="appeal" value="{{ appeal.pk }}">
+              <input type="hidden" name="version" value="{{ appeal.version }}">
+              <label for="reason-{{ appeal.pk }}" class="sn-field-label form-label">{% translate "Reason for missing the quiz" %}</label>
+              <textarea id="reason-{{ appeal.pk }}" class="sn-field-input form-control mb-2" dir="auto" rows="4" required maxlength="1000" name="reason">{% if request.POST.appeal == appeal.pk|stringformat:'s' and form_action == 'edit' %}{{ reason }}{% else %}{{ appeal.reason }}{% endif %}</textarea>
+              <button class="sn-btn sn-btn--primary sd-btn sd-btn--gold" name="action" value="edit">{% translate "Save changes" %}</button>
+            </form>
+          </details>
+          <details class="mt-2" style="margin-top:.75rem">
+            <summary class="sn-btn sn-btn--ghost sd-btn sd-btn--gold-outline">{% translate "Withdraw appeal" %}</summary>
+            <form method="post">
+              {% csrf_token %}
+              <input type="hidden" name="appeal" value="{{ appeal.pk }}">
+              <input type="hidden" name="version" value="{{ appeal.version }}">
+              <p>{% translate "Withdrawal is permanent. You cannot submit another appeal for this quiz." %}</p>
+              <button class="sn-btn sn-btn--ghost btn btn-outline-danger" name="action" value="withdraw">{% translate "Confirm withdrawal" %}</button>
+            </form>
+          </details>
+          {% endif %}
+        </div>
+      </article>
+      {% empty %}
+      <p class="sn-empty text-center">{% translate "No appeals found." %}</p>
+      {% endfor %}
+      {% include 'partials/quiz_appeal_pagination.html' %}
+    {% elif invalid_reason %}
+      <section class="sn-card sd-panel-card">
+        <div class="sn-card-body card-body">
+          <h2 class="h5">{% translate "Appeal unavailable" %}</h2>
+          <p>{{ invalid_reason }}</p>
+          {% if start_url %}<a class="sn-btn sn-btn--primary sd-btn sd-btn--gold" href="{{ start_url }}">{% translate "Open quiz" %}</a>{% endif %}
+          <a class="sn-btn sn-btn--ghost sd-btn sd-btn--gold-outline" href="{{ appeals_url }}">{% translate "View eligible quizzes" %}</a>
+        </div>
+      </section>
+    {% elif eligible_quizzes %}
+      <section class="sn-card sd-panel-card">
+        <div class="sn-card-body card-body">
+          {% if start_url %}<p><a class="sn-btn sn-btn--primary sd-btn sd-btn--gold" href="{{ start_url }}">{% translate "Open quiz" %}</a></p>{% endif %}
+          <p>{% translate "You can appeal once per missed quiz within 10 calendar days of closing. Only quizzes you never started are eligible." %}</p>
+          <form method="post" action="{{ appeals_url }}" class="sn-section">
+            {% csrf_token %}
+            <div class="mb-3">
+              <label class="sn-field-label form-label" for="missed-quiz">{% translate "Missed quiz" %}</label>
+              <select class="sn-field-input form-select" name="quiz" id="missed-quiz" required>
+                <option value="">{% translate "Choose a quiz" %}</option>
+                {% for quiz in eligible_quizzes %}
+                <option value="{{ quiz.pk }}"{% if selected_quiz.pk == quiz.pk %} selected{% endif %}>{{ quiz.course_offering.course.name }} - {{ quiz.name }} ({{ quiz.closing_date|date:"SHORT_DATE_FORMAT" }})</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="mb-3">
+              <label class="sn-field-label form-label" for="appeal-reason">{% translate "Reason for missing the quiz" %}</label>
+              <textarea id="appeal-reason" class="sn-field-input form-control" dir="auto" rows="5" required maxlength="1000" name="reason" aria-describedby="reason-hint">{{ reason }}</textarea>
+              <small class="sn-field-hint ps-muted-text" id="reason-hint">{% translate "Maximum 1000 characters." %}</small>
+            </div>
+            <button class="sn-btn sn-btn--primary sd-btn sd-btn--gold" name="action" value="submit">{% translate "Submit an appeal" %}</button>
+          </form>
+        </div>
+      </section>
+    {% else %}
+      <p class="sn-empty text-center">{% translate "You have no missed quizzes eligible for an appeal." %}</p>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

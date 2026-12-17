@@ -1,19 +1,12 @@
 # Current implementation handoff
 
-## Quiz appeals specification (17 December 2026)
+## Quiz appeals checkpoint (17 December 2026)
 
-Documentation-only feature branch from `codex/lms-expansion-aligned`.
-Approved scope and implementation contract: [Quiz Appeals specification](QUIZ_APPEALS_SPECIFICATION.md)
-and [implementation plan](QUIZ_APPEALS_IMPLEMENTATION_PLAN.md).
-One appeal per student/quiz is distinct from unlimited independent eligible
-exceptional-opening grants. Reuse existing QuizStudentOpening upsert; latest
-window overrides previous and global schedule for new attempts, while persisted
-attempt deadline remains authoritative. No application code or migrations changed.
-Source review confirms current blank snapshots are discarded, so durable start
-evidence and historical limitations must be addressed before implementation.
-Next safe step: implement in the existing management_system app using the plan;
-verify admin notification recipients, PostgreSQL concurrency, and data preservation.
-Documentation links and ASCII/Arabic encoding checked; runtime checks not run.
+See [QUIZ_APPEALS_HANDOFF.md](QUIZ_APPEALS_HANDOFF.md) for the file list,
+verification, Docker commands and remaining work. Migration 0146 has not been
+rehearsed here. Complete historical start backfill before rollout. Approval
+uses the replaceable opening and preserves live snapshot deadlines. Push,
+Telegram and reminder changes support appeal notifications and stale windows.
 
 ## Quiz dashboard row actions restored (6 December 2026)
 

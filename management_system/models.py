@@ -409,6 +409,7 @@ class TelegramNotificationDelivery(models.Model):
     class NotificationType(models.TextChoices):
         LESSON_PUBLISHED = "lesson_published", _("Lesson published")
         QUIZ_OPENING = "quiz_opening", _("Exam opening")
+        QUIZ_APPEAL = "quiz_appeal", _("Quiz appeal")
         QUIZ_REMINDER = "quiz_reminder", _("Exam reminder")
         ANNOUNCEMENT = "announcement", _("Announcement")
 
@@ -513,7 +514,7 @@ class TelegramNotificationDelivery(models.Model):
                         announcement__isnull=True,
                     )
                     | models.Q(
-                        notification_type="quiz_reminder",
+                        notification_type__in=("quiz_reminder", "quiz_appeal"),
                         lesson__isnull=True,
                         announcement__isnull=True,
                     )
@@ -803,6 +804,8 @@ def notification_message_identity(notification) -> dict[str, object]:
     """
 
     identity = {field: getattr(notification, field) for field in NOTIFICATION_GROUP_FIELDS}
+    if notification.notification_type == "quiz_appeal":
+        identity["appeal_id"] = notification.appeal_id
     if notification.notification_type == "support_message":
         identity.update(
             {field: getattr(notification, field) for field in SUPPORT_GROUP_FIELDS}
@@ -833,6 +836,7 @@ class StudentNotification(models.Model):
     class NotificationType(models.TextChoices):
         LESSON_PUBLISHED = "lesson_published", _("Lesson published")
         QUIZ_OPENING = "quiz_opening", _("Exam opening")
+        QUIZ_APPEAL = "quiz_appeal", _("Quiz appeal")
         QUIZ_REMINDER = "quiz_reminder", _("Exam reminder")
         ANNOUNCEMENT = "announcement", _("Announcement")
         SUPPORT_MESSAGE = "support_message", _("Support message")
@@ -840,9 +844,11 @@ class StudentNotification(models.Model):
     class NavigationType(models.TextChoices):
         LESSON = "lesson", _("Lesson")
         QUIZ = "quiz", _("Exam")
+        APPEAL = "appeal", _("Quiz appeal")
         SUPPORT = "support", _("Support chat")
         NONE = "none", _("None")
 
+    appeal = models.ForeignKey("QuizAppeal", null=True, blank=True, on_delete=models.CASCADE)
     student = models.ForeignKey(
         User,
         on_delete=models.CASCADE,
@@ -925,6 +931,12 @@ class StudentNotification(models.Model):
             models.CheckConstraint(
                 condition=(
                     models.Q(
+                        notification_type="quiz_appeal", navigation_type="appeal",
+                        appeal__isnull=False, quiz__isnull=False, lesson__isnull=True,
+                        announcement__isnull=True, effective_opening_at__isnull=True,
+                        effective_closing_at__isnull=True,
+                    )
+                    | models.Q(
                         notification_type="lesson_published",
                         quiz__isnull=True,
                         navigation_type="lesson",
@@ -3705,6 +3717,9 @@ class Question(models.Model):
         base.pop("correct_answer", None)
         base.pop("answer_payload", None)
         base.pop("answer_payload_json", None)
+        base.pop("config", None)
+        if self.question_type in self.STRUCTURED_QUESTION_TYPES:
+            base["choices"] = []
         base.pop("config_json", None)
         return base
 
@@ -3787,14 +3802,18 @@ class Grade(models.Model):
     def serialize_pagination(self):
         return {
             "id" : self.pk,
-            "rows" : [self.user.username, self.total_grade, format_human_datetime(self.submitted_at)],
+            "rows" : [self.user.username, self.total_grade, format_human_datetime(self.submitted_at), self.get_attempt_source_label()],
             "url" : reverse_lazy("submission-user", args=[self.quiz_id, self.user_id]),
             "submission_id" : self.pk  # Add submission_id for CSV export
         }
 
+    def get_attempt_source_label(self):
+        value = getattr(self, "exceptional", None)
+        return _("Unknown") if value is None else (_("Exceptional access") if value else _("Normal"))
+
     @staticmethod
     def get_columns():
-        return [_("Name"), _("Grades"), _("Submission Date")]
+        return [_("Name"), _("Grades"), _("Submission Date"), _("Attempt type")]
     
     @staticmethod
     def get_years(quiz_id):
@@ -4183,3 +4202,62 @@ class LoginRateWindow(models.Model):
 
     def __str__(self):
         return f"{self.scope}:{self.count}@{self.window_start:%Y-%m-%d %H:%M}"
+
+
+class QuizAttemptHistory(models.Model):
+    """Durable start evidence survives blank attempt cleanup and grade corrections."""
+    quiz = models.ForeignKey(Quiz, on_delete=models.CASCADE)
+    user = models.ForeignKey(User, on_delete=models.CASCADE)
+    first_started_at = models.DateTimeField(null=True)
+    exceptional = models.BooleanField(null=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["quiz", "user"], name="quiz_start_history_pair"),
+        ]
+
+
+class QuizAppeal(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "PENDING", _("Pending review")
+        APPROVED = "APPROVED", _("Approved")
+        DECLINED = "DECLINED", _("Declined")
+        WITHDRAWN = "WITHDRAWN", _("Withdrawn")
+
+    quiz = models.ForeignKey(Quiz, on_delete=models.PROTECT, related_name="appeals")
+    student = models.ForeignKey(User, on_delete=models.PROTECT, related_name="quiz_appeals")
+    reason = models.CharField(max_length=1000)
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.PENDING)
+    version = models.PositiveIntegerField(default=1)
+    quiz_closed_at = models.DateTimeField()
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    reviewed_by = models.ForeignKey(
+        User, on_delete=models.PROTECT, null=True, related_name="reviewed_quiz_appeals",
+    )
+    reviewed_at = models.DateTimeField(null=True)
+    review_note = models.CharField(max_length=1000, blank=True)
+    withdrawn_at = models.DateTimeField(null=True)
+    # Historical receipt only. QuizStudentOpening owns the current window.
+    approved_closing_at = models.DateTimeField(null=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["student", "quiz"], name="one_quiz_appeal_per_student"),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(reviewed_by__isnull=True, reviewed_at__isnull=True,
+                             approved_closing_at__isnull=True, review_note="")
+                    & (models.Q(status="PENDING", withdrawn_at__isnull=True)
+                       | models.Q(status="WITHDRAWN", withdrawn_at__isnull=False))
+                ) | (
+                    models.Q(reviewed_by__isnull=False, reviewed_at__isnull=False,
+                             withdrawn_at__isnull=True)
+                    & (models.Q(status="DECLINED", approved_closing_at__isnull=True)
+                       | models.Q(status="APPROVED", approved_closing_at__isnull=False,
+                                  approved_closing_at__gt=models.F("reviewed_at")))
+                ),
+                name="quiz_appeal_valid_decision",
+            ),
+        ]
+        indexes = [models.Index(fields=["status", "created_at", "id"], name="quiz_appeal_queue_idx")]

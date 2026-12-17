@@ -13,7 +13,8 @@ import logging
 import time
 from datetime import timedelta
 
-from django.db.models import Exists, OuterRef, Q
+from django.db import transaction
+from django.db.models import Exists, OuterRef, Q, QuerySet
 from django.utils import timezone, translation
 from django.utils.translation import gettext as _
 
@@ -21,13 +22,15 @@ from .models import (
     PublicationStatus,
     Quiz,
     QuizAnswerSnapshot,
+    QuizAppeal,
     QuizSettings,
     QuizStudentOpening,
     StudentNotification,
     parse_exam_reminder_offsets,
     student_notification_group_key,
 )
-from .student_notifications import is_active_published_quiz
+from .quiz_attempts import _lock_quiz_for_read
+from .student_notifications import _cancel_pending_deliveries, is_active_published_quiz
 from .utils.quiz_access import eligible_quiz_students
 from .utils.timezones import ensure_aware, format_human_datetime, timezone_name
 
@@ -39,10 +42,32 @@ REMINDER_QUIZ_LIMIT = 50
 # One tick must not occupy the shared worker; the idempotency key makes a
 # re-run continue where the elapsed budget stopped.
 REMINDER_BUDGET_SECONDS = 20
+APPEAL_OFFSETS = (24, 1)
 
 
-def _reminder_key(quiz_id: int, student_id: int, hours: int) -> str:
-    return f"quiz:{quiz_id}:user:{student_id}:reminder:{hours}"
+def with_appeal_origin(openings: QuerySet) -> QuerySet:
+    """Match both live dates so a later manual grant uses normal policies."""
+    approved = QuizAppeal.objects.filter(
+        quiz_id=OuterRef("quiz_id"), student_id=OuterRef("student_id"),
+        status=QuizAppeal.Status.APPROVED, reviewed_at=OuterRef("opening_date"),
+        approved_closing_at=OuterRef("closing_date"),
+    )
+    return openings.annotate(is_appeal_grant=Exists(approved))
+
+
+def cancel_replaced_quiz_notifications(quiz, student_ids, opening_date, closing_date) -> int:
+    """Run under the quiz write lock, including already due channel copies."""
+    return _cancel_pending_deliveries(
+        scope={
+            "quiz_id": quiz.pk,
+            "student_id__in": student_ids,
+            "notification_type__in": (StudentNotification.NotificationType.QUIZ_OPENING, REMINDER_TYPE),
+        },
+        replaced_window=(opening_date, closing_date),
+        reason=_("Superseded by a newer exam opening window."),
+        log_event="quiz_windows_replaced",
+        log_context={"quiz_id": quiz.pk},
+    )
 
 
 def _snapshot(quiz, student, closing) -> tuple[str, str, str, str]:
@@ -66,80 +91,56 @@ def _snapshot(quiz, student, closing) -> tuple[str, str, str, str]:
     return title_ar, body_ar, title_en, body_en
 
 
-def _next_due_index(offsets, opening, closing, sent, now) -> int | None:
-    """Return the first configured offset (in hours) that is due and unsent.
-
-    Offsets earlier than the student's own opening time never fire, so a short
-    exam window cannot produce a reminder before the exam exists. The key is the
-    hour value, not the list position, so editing the configured list cannot
-    make an unrelated reminder count as already sent.
-    """
-    for hours in offsets:
-        if hours in sent:
-            continue
+def _latest_due_offset(offsets, opening, closing, now, *, appeal: bool) -> int | None:
+    """The newest due offset supersedes every older one, even after downtime."""
+    if not opening <= now < closing:
+        return None
+    for hours in reversed(offsets):
         due_at = closing - timedelta(hours=hours)
-        if due_at > now:
-            return None
-        if due_at < opening:
-            continue
-        return hours
+        if due_at <= now:
+            if due_at < opening or (appeal and due_at == opening):
+                return None
+            return hours
     return None
 
 
-def _schedule_for_quiz(quiz, offsets, now, deadline: float) -> int:
+def _schedule_batch(quiz, students, offsets, now) -> int:
     openings = {
-        opening.student_id: (
-            ensure_aware(opening.opening_date),
-            ensure_aware(opening.closing_date),
-        )
-        for opening in QuizStudentOpening.objects.filter(quiz_id=quiz.pk).only(
-            "student_id",
-            "opening_date",
-            "closing_date",
-        )
+        row.student_id: row
+        for row in with_appeal_origin(
+            QuizStudentOpening.objects.filter(quiz_id=quiz.pk, student_id__in=[s.pk for s in students])
+        ).only("student_id", "opening_date", "closing_date")
     }
-    sent: dict[int, set[int]] = {}
-    for student_id, key in StudentNotification.objects.filter(
-        quiz_id=quiz.pk,
-        notification_type=REMINDER_TYPE,
-    ).values_list("student_id", "idempotency_key"):
-        try:
-            hours = int(key.rsplit(":", 1)[-1])
-        except (TypeError, ValueError):
-            continue
-        sent.setdefault(student_id, set()).add(hours)
-
-    in_progress = QuizAnswerSnapshot.objects.filter(
-        quiz_id=quiz.pk,
-        user_id=OuterRef("pk"),
-    )
-    audience = (
-        eligible_quiz_students(quiz)
-        .filter(quiz_reminders_enabled=True)
-        .exclude(Exists(in_progress))
-        .only("pk", "time_zone")
-    )
-    created = 0
-    rows: list[StudentNotification] = []
-    for student in audience.iterator(chunk_size=REMINDER_BATCH_SIZE):
-        if time.monotonic() >= deadline:
-            break
-        opening, closing = openings.get(
-            student.pk,
-            (quiz.opening_date, quiz.closing_date),
-        )
-        opening, closing = ensure_aware(opening), ensure_aware(closing)
-        if now < opening or now >= closing:
-            continue
-        hours = _next_due_index(
-            offsets,
-            opening,
-            closing,
-            sent.get(student.pk, set()),
-            now,
-        )
+    due = {}
+    keys = []
+    for student in students:
+        override = openings.get(student.pk)
+        window = override or quiz
+        opening = ensure_aware(window.opening_date)
+        closing = ensure_aware(window.closing_date)
+        appeal = bool(override and override.is_appeal_grant)
+        schedule = APPEAL_OFFSETS if appeal else offsets
+        hours = _latest_due_offset(schedule, opening, closing, now, appeal=appeal)
         if hours is None:
             continue
+        prefix = f"quiz:{quiz.pk}:user:{student.pk}"
+        key = f"{prefix}:window:{opening.isoformat()}:{closing.isoformat()}:reminder:{hours}"
+        # Rows created before window-specific keys still count for their
+        # recorded interval only. Both probes use the unique key index.
+        keys.extend((key, f"{prefix}:reminder:{hours}"))
+        next_hours = max((h for h in schedule if h < hours), default=0)
+        expires = closing - timedelta(hours=next_hours)
+        due[student.pk] = (student, opening, closing, key, expires)
+
+    sent = StudentNotification.objects.filter(
+        idempotency_key__in=keys, notification_type=REMINDER_TYPE,
+    ).order_by().values_list("student_id", "effective_opening_at", "effective_closing_at")
+    for student_id, opening, closing in sent:
+        if student_id in due and due[student_id][1:3] == (opening, closing):
+            del due[student_id]
+
+    rows = []
+    for student, opening, closing, key, expires in due.values():
         title_ar, body_ar, title_en, body_en = _snapshot(quiz, student, closing)
         reminder = StudentNotification(
             student_id=student.pk,
@@ -147,7 +148,7 @@ def _schedule_for_quiz(quiz, offsets, now, deadline: float) -> int:
             quiz_id=quiz.pk,
             effective_opening_at=opening,
             effective_closing_at=closing,
-            idempotency_key=_reminder_key(quiz.pk, student.pk, hours),
+            idempotency_key=key,
             title_ar=title_ar,
             body_ar=body_ar,
             title_en=title_en,
@@ -156,17 +157,55 @@ def _schedule_for_quiz(quiz, offsets, now, deadline: float) -> int:
             offering_id=quiz.course_offering_id,
             entity_id=quiz.pk,
             scheduled_for=now,
-            push_expires_at=closing,
+            push_expires_at=expires,
         )
         reminder.group_key = student_notification_group_key(reminder)
         rows.append(reminder)
-        if len(rows) >= REMINDER_BATCH_SIZE:
-            StudentNotification.objects.bulk_create(rows, ignore_conflicts=True)
-            created += len(rows)
-            rows = []
     if rows:
         StudentNotification.objects.bulk_create(rows, ignore_conflicts=True)
-        created += len(rows)
+    return len(rows)
+
+
+def _schedule_for_quiz(quiz, offsets, now, deadline: float) -> int:
+    in_progress = QuizAnswerSnapshot.objects.filter(quiz_id=quiz.pk, user_id=OuterRef("pk"))
+    audience = (
+        eligible_quiz_students(quiz)
+        .filter(quiz_reminders_enabled=True)
+        .exclude(Exists(in_progress))
+        .order_by("pk")
+        .only("pk", "time_zone")
+    )
+    # After the global deadline, a single appeal must not cause a scan of
+    # every student on the course. Only individual windows can be due.
+    if _latest_due_offset(offsets, quiz.opening_date, quiz.closing_date, now, appeal=False) is None:
+        audience = audience.filter(Exists(QuizStudentOpening.objects.filter(
+            quiz_id=quiz.pk, student_id=OuterRef("pk"), opening_date__lte=now,
+            closing_date__gt=now,
+            closing_date__lte=now + timedelta(hours=max(offsets[0], APPEAL_OFFSETS[0])),
+        )))
+    created = 0
+    last_pk = 0
+    while time.monotonic() < deadline:
+        with transaction.atomic():
+            # Serialize with grant replacement for one bounded batch. Concurrent
+            # students can still start/submit under their own shared lock.
+            if not _lock_quiz_for_read(quiz.pk):
+                break
+            if not Quiz.objects.filter(
+                pk=quiz.pk, status=PublicationStatus.PUBLISHED, reminders_enabled=True,
+                opening_date=quiz.opening_date, closing_date=quiz.closing_date,
+                course_offering_id=quiz.course_offering_id,
+                course_offering__status=PublicationStatus.PUBLISHED,
+                course_offering__academic_year_level__academic_year__is_active=True,
+            ).exists():
+                break
+            students = list(audience.filter(pk__gt=last_pk)[:REMINDER_BATCH_SIZE])
+            if not students:
+                break
+            created += _schedule_batch(quiz, students, offsets, now)
+            if len(students) < REMINDER_BATCH_SIZE:
+                break
+            last_pk = students[-1].pk
     return created
 
 
@@ -184,7 +223,7 @@ def schedule_quiz_reminders(*, limit: int = REMINDER_QUIZ_LIMIT) -> int:
         )
         return 0
     now = timezone.now()
-    horizon = now + timedelta(hours=offsets[0])
+    horizon = now + timedelta(hours=max(offsets[0], APPEAL_OFFSETS[0]))
     candidates = (
         Quiz.objects.select_related(
             "course_offering__course",
@@ -197,7 +236,7 @@ def schedule_quiz_reminders(*, limit: int = REMINDER_QUIZ_LIMIT) -> int:
             course_offering__academic_year_level__academic_year__is_active=True,
         )
         .filter(
-            Q(closing_date__gt=now, closing_date__lte=horizon)
+            Q(closing_date__gt=now, closing_date__lte=now + timedelta(hours=offsets[0]))
             | Q(
                 student_openings__closing_date__gt=now,
                 student_openings__closing_date__lte=horizon,

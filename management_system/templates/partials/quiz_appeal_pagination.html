@@ -1,0 +1,12 @@
+{% load i18n %}
+{% if appeals.has_other_pages %}
+<nav class="aw-form-actions sn-form-actions d-flex align-items-center gap-2" aria-label="{% translate 'Pagination' %}">
+  {% if appeals.has_previous %}
+  <a class="aw-btn aw-btn--outline sn-btn sn-btn--ghost sd-btn sd-btn--gold-outline" href="{% querystring page=appeals.previous_page_number %}">{% translate "Previous" %}</a>
+  {% endif %}
+  <span aria-current="page">{{ appeals.number }} / {{ appeals.paginator.num_pages }}</span>
+  {% if appeals.has_next %}
+  <a class="aw-btn aw-btn--outline sn-btn sn-btn--ghost sd-btn sd-btn--gold-outline" href="{% querystring page=appeals.next_page_number %}">{% translate "Next" %}</a>
+  {% endif %}
+</nav>
+{% endif %}

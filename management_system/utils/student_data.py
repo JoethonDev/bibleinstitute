@@ -414,7 +414,7 @@ def student_quiz_data(
     # Solved students always receive the answer key. Unsolved students receive
     # it only after the quiz window closes and the institute releases it.
     show_answers = answers_releasable(
-        grade,
+        grade, quiz=quiz, user=user,
         mode=mode,
         window_closed=ensure_aware(opening.closing_date) <= current,
     )
@@ -1097,7 +1097,9 @@ def student_notifications_queryset(user: User) -> QuerySet:
     This is the one visibility rule for web and mobile clients: cancelled
     notifications and notifications scheduled for the future stay hidden.
     """
-    return StudentNotification.objects.filter(
+    from .decorators import can_manage_academic_setup
+
+    visible = StudentNotification.objects.filter(
         student=user,
         inbox_visible=True,
         inbox_withdrawn_at__isnull=True,
@@ -1105,6 +1107,9 @@ def student_notifications_queryset(user: User) -> QuerySet:
         withdrawn_at__isnull=True,
         scheduled_for__lte=now(),
     )
+    if not can_manage_academic_setup(user):
+        visible = visible.exclude(idempotency_key__startswith="appeal:PENDING:")
+    return visible
 
 
 def unread_notification_count(user: User) -> int:
@@ -1123,6 +1128,7 @@ _STUDENT_NOTIFICATION_FILTERS = {
     "quizzes": (
         StudentNotification.NotificationType.QUIZ_OPENING,
         StudentNotification.NotificationType.QUIZ_REMINDER,
+        StudentNotification.NotificationType.QUIZ_APPEAL,
     ),
     "announcements": (StudentNotification.NotificationType.ANNOUNCEMENT,),
 }

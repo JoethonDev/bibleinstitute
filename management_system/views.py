@@ -87,6 +87,8 @@ from .models import (
     QuizOperationJob,
     QuizSettings,
     QuizStudentOpening,
+    QuizAppeal,
+    QuizAttemptHistory,
     QuizType,
     QUIZ_TYPE_CODES,
     Role,
@@ -100,6 +102,7 @@ from .models import (
 )
 
 # Internal Imports - Forms
+from .forms import QuizAppealForm
 from .forms import LessonEditorForm, CSVUploadForm, CourseForm, UserCreationForm, UserUpdateForm, SignupForm, SignupDetailsForm, MissingApplicationDocumentsForm, AcademicPaymentForm, ApplicationAdminForm, QuizExceptionalOpeningForm, AcademicYearForm, CourseOfferingForm, AcademicYearLevelWeekdayForm, AttendancePolicyForm, OfferingCopyForm, PromotionFormulaForm, PromotionRuleForm, HistoricalIntakeForm, ExceptionalCourseAssignmentForm, HistoricalExistingBulkForm, SignupSettingsForm, QuizSettingsForm, apply_cleaned_data_to_locked_instance
 
 # Internal Imports - Utilities
@@ -251,7 +254,10 @@ from .admin_tables import (
     user_scope,
     user_tab_counts,
 )
-from .utils.quiz_access import answers_releasable, grant_quiz_openings
+from .utils.quiz_access import (
+    appeal_queue, change_quiz_appeal,
+    answers_releasable, appealable_quizzes, grades_with_attempt_source, grant_quiz_openings,
+)
 from .quiz_questions import MAX_QUESTIONS, build_question_instance
 from .quiz_import import MAX_PAYLOAD_BYTES, parse_quiz_import
 from .public_content import get_institute_copy
@@ -1372,6 +1378,8 @@ def take_exam(request, offering_id, quiz_id, *, allow_management=False):
                 else answers_releasable(
                     grade,
                     mode=quiz_mode,
+                    quiz=quiz,
+                    user=user,
                     window_closed=quiz_window_closed,
                     policy=quiz_policy,
                 )
@@ -1381,6 +1389,9 @@ def take_exam(request, offering_id, quiz_id, *, allow_management=False):
                 questions = []
                 for payload in _exam_question_payloads(quiz.pk):
                     question = prepare_exam_question(dict(payload))
+                    if question["type"] in Question.STRUCTURED_QUESTION_TYPES:
+                        # The ordered choice list itself can be an answer key.
+                        question["choices"] = []
                     for key in (
                         "answer_payload",
                         "answer_payload_json",
@@ -1416,7 +1427,17 @@ def take_exam(request, offering_id, quiz_id, *, allow_management=False):
 
             active_snapshot = snapshot if quiz_mode == "exam" else None
             server_time = now()
+            if active_snapshot:
+                effective_closing_date = active_snapshot.deadline_at
             quiz_context = {
+                "can_appeal": (
+                    quiz_mode == "closed_unsolved"
+                    and appealable_quizzes(user).filter(pk=quiz.pk).exists()
+                ),
+                "short_quiz_window": (
+                    quiz_mode == "ready" and quiz.duration_minutes > 0
+                    and (effective_closing_date - server_time).total_seconds() < quiz.duration_minutes * 60
+                ),
                 "snapshot_data": {
                     "answers": active_snapshot.answers if active_snapshot else {},
                     "revision": active_snapshot.revision if active_snapshot else 0,
@@ -1666,6 +1687,8 @@ def _admin_panel_today_context(request, shared_context):
         })
     return {
         **today_context,
+        "pending_appeal_count": (QuizAppeal.objects.filter(status=QuizAppeal.Status.PENDING).count()
+                                 if can_manage_academic_setup(user) else None),
         "active_academic_year": active_year,
         "today_kpis": today_kpis,
         "today_actions": actions,
@@ -5533,7 +5556,7 @@ def submission_dashboard(request, quiz_id):
     query &= Q(total_grade__gte=min_grade, total_grade__lte=max_grade)
 
     grades = (
-        Grade.objects.filter(query)
+        grades_with_attempt_source().filter(query)
         .select_related("user")
         .only(
             "id",
@@ -5569,6 +5592,7 @@ def submission_dashboard(request, quiz_id):
             {"label": _("Name"), "key": "name"},
             {"label": _("Grades"), "key": "grades"},
             {"label": _("Submission Date"), "key": "submitted_at"},
+            {"label": _("Attempt type"), "key": "exceptional"},
         ],
         "sort_fields": {
             "name": ("user__last_name", "user__first_name", "user__username"),
@@ -5636,7 +5660,7 @@ def delete_quiz_submission(request, quiz_id, grade_id):
 def submission_user(request, quiz_id, user_id):
     quiz = get_object_or_404(Quiz, pk=quiz_id)
     if request.method == "GET":
-        grade = get_object_or_404(Grade, quiz_id=quiz_id, user_id=user_id)
+        grade = get_object_or_404(grades_with_attempt_source(), quiz_id=quiz_id, user_id=user_id)
         submissions = list(
             Submission.objects.filter(question__quiz_id=quiz_id, user_id=user_id)
             .select_related("question")
@@ -5660,6 +5684,7 @@ def submission_user(request, quiz_id, user_id):
         return render_page(request, "submission_detail.html", "partials/submission_detail_content.html", {
             "quiz_name": quiz.name,
             "username": student_label,
+            "attempt_source": grade.get_attempt_source_label(),
             "questions": questions,
             "is_student": False,
             "can_correct_grade": can_manage_academic_setup(request.user),
@@ -10013,3 +10038,145 @@ def content_qa_dashboard(request):
         ]),
     }
     return render_page(request, "content_qa.html", "partials/content_qa_content.html", context)
+
+
+def _appeal_id(value: str) -> int:
+    if not value.isascii() or not value.isdigit() or len(value) > 19 or not 0 < int(value) < 2**63:
+        raise PermissionDenied
+    return int(value)
+
+
+def _appeal_post(request, *, reviewing: bool):
+    form = QuizAppealForm(request.POST)
+    if reviewing != (request.POST.get("action") in ("approve", "decline")):
+        raise PermissionDenied
+    if not form.is_valid():
+        return None, " ".join(str(e) for errors in form.errors.values() for e in errors)
+    try:
+        return change_quiz_appeal(request.user, form.cleaned_data), ""
+    except ValidationError as exc:
+        return None, " ".join(exc.messages)
+
+
+def _appeals_page(request, queryset):
+    page = Paginator(queryset, 25).get_page(request.GET.get("page"))
+    rows = list(page)
+    if rows:
+        openings = QuizStudentOpening.objects.filter(
+            quiz_id__in={r.quiz_id for r in rows}, student_id__in={r.student_id for r in rows},
+        )
+        windows = {(r.quiz_id, r.student_id): r for r in openings}
+        for row in rows:
+            row.current_opening = windows.get((row.quiz_id, row.student_id))
+    page.object_list = rows
+    return page
+
+
+@login_required
+@require_http_methods(["GET", "POST"])
+def student_quiz_appeals(request):
+    from .academic_access import active_year_offerings_for_student, active_enrollment_scope, can_write_offering_from_scope
+    from .utils.helpers import get_student_quiz_status_map
+
+    user = request.user
+    if not user.is_active or getattr(user.role, "role", None) != "student" or user.application_status != "active":
+        raise PermissionDenied
+    problem = ""
+    if request.method == "POST":
+        appeal, problem = _appeal_post(request, reviewing=False)
+        if appeal:
+            messages.success(request, _("Your appeal has been saved."))
+            return redirect(f'{reverse("student-quiz-appeals")}?appeal={appeal.pk}')
+
+    own = QuizAppeal.objects.filter(student=user).select_related(
+        "quiz__course_offering__course", "quiz__course_offering__academic_year_level__academic_year",
+    ).order_by("-created_at", "-pk")
+    params = request.POST if request.method == "POST" else request.GET
+    history = request.GET.get("tab") == "history"
+    context = dict(error=problem, reason=request.POST.get("reason", ""), form_action=request.POST.get("action"))
+    quiz_id = _appeal_id(params["quiz"]) if "quiz" in params else None
+    if "appeal" in params:
+        own = own.filter(pk=_appeal_id(params["appeal"]))
+        if not own.exists():
+            raise PermissionDenied
+        history = True
+    elif quiz_id:
+        history = own.filter(quiz_id=quiz_id).exists()
+        if history:
+            own = own.filter(quiz_id=quiz_id)
+    if history:
+        page = _appeals_page(request, own)
+        quizzes = [row.quiz for row in page if row.quiz.status == PublicationStatus.PUBLISHED]
+        modes = get_student_quiz_status_map(quizzes, user)
+        scopes = active_enrollment_scope(user)
+        for row in page:
+            if (modes.get(row.quiz_id, (None,))[0] in ("ready", "exam")
+                    and can_write_offering_from_scope(row.quiz.course_offering, *scopes)):
+                row.start_url = reverse("quiz-details", args=[row.quiz.course_offering_id, row.quiz_id])
+        context["appeals"] = page
+    else:
+        eligible = list(appealable_quizzes(user).select_related("course_offering__course").order_by("-closing_date", "pk")[:2000])
+        context["eligible_quizzes"] = eligible
+        if quiz_id:
+            selected = next((q for q in eligible if q.pk == quiz_id), None)
+            if selected:
+                context["selected_quiz"] = selected
+            else:
+                quiz = Quiz.objects.filter(
+                    pk=quiz_id, status=PublicationStatus.PUBLISHED,
+                    course_offering__in=active_year_offerings_for_student(user, include_targeted=True),
+                ).first()
+                if not quiz:
+                    raise PermissionDenied
+                mode = get_student_quiz_status(quiz, user)[0]
+                if mode in ("ready", "exam"):
+                    context["start_url"] = reverse("quiz-details", args=[quiz.course_offering_id, quiz.pk])
+                if quiz.closing_date > now():
+                    context["invalid_reason"] = _("Appeals are available only after the quiz closes.")
+                elif QuizAttemptHistory.objects.filter(quiz=quiz, user=user).exists() or mode == "view":
+                    context["invalid_reason"] = _("You already started this quiz.")
+                else:
+                    context["invalid_reason"] = _("The appeal deadline has passed.")
+    context["history"] = history
+    if resolve_student_mode(request) == StudentMode.NEW:
+        context["base_template"] = "student_next/base.html"
+        return render_student_page(request, page="appeals", template="quiz_appeals.html", context=context)
+    context["base_template"] = "base.html"
+    return render(request, "quiz_appeals.html", context)
+
+
+@login_required
+@capability_required(can_manage_academic_setup)
+@require_http_methods(["GET", "POST"])
+def admin_quiz_appeals(request):
+    problem = ""
+    if request.method == "POST":
+        appeal, problem = _appeal_post(request, reviewing=True)
+        if appeal:
+            messages.success(request, _("Appeal decision saved."))
+            return redirect(f'{reverse("admin-quiz-appeals")}?appeal={appeal.pk}')
+    query = appeal_queue().order_by("created_at", "pk")
+    params = request.GET
+    if "appeal" in params:
+        query = query.filter(pk=_appeal_id(params["appeal"]))
+    else:
+        if params.get("status"):
+            query = query.filter(status=params["status"])
+        if params.get("level"):
+            query = query.filter(quiz__course_offering__academic_year_level__level_id=_appeal_id(params["level"]))
+        if params.get("quiz"):
+            query = query.filter(quiz__name__icontains=params["quiz"][:100])
+        for term in params.get("student", "").split()[:5]:
+            query = query.filter(Q(student__username__icontains=term[:100]) |
+                                 Q(student__first_name__icontains=term[:100]) |
+                                 Q(student__last_name__icontains=term[:100]))
+    page = _appeals_page(request, query)
+    if "appeal" in params and not page:
+        raise Http404
+    if "appeal" in params and params.get("fragment") == "review" and request.method == "GET":
+        return render(request, "partials/drawer/quiz_appeal.html", {"appeal": page[0]})
+    context = dict(appeals=page, statuses=QuizAppeal.Status.choices, levels=Level.objects.order_by("ordering"),
+                   error=problem, page_title=_("Quiz Appeals"))
+    template = ("partials/admin_quiz_appeals_content.html" if request.headers.get("HX-Target") == "content"
+                else "admin_quiz_appeals.html")
+    return render(request, template, context)

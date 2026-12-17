@@ -19,7 +19,7 @@ from ..models import (
     QuizAnswerSnapshot,
     QuizStudentOpening,
 )
-from ..utils.quiz_access import management_quiz_status, quiz_attempt_status_from
+from ..utils.quiz_access import appealable_quizzes, management_quiz_status, quiz_attempt_status_from
 from ..utils.timezones import format_human_datetime
 from .mode import is_management_student_view
 
@@ -117,6 +117,9 @@ def build_quiz_index_context(request) -> dict:
         }
         normal_scopes, targeted_offerings = active_enrollment_scope(user)
 
+    appeal_ids = set() if management else set(appealable_quizzes(user, current=current).filter(
+        pk__in=quiz_ids,
+    ).values_list("pk", flat=True))
     rows_by_offering: dict[int, list[dict]] = defaultdict(list)
     for quiz in quizzes:
         offering = quiz.course_offering
@@ -138,8 +141,12 @@ def build_quiz_index_context(request) -> dict:
                 snapshots.get(quiz.pk),
             )
             closing_date = opening.closing_date if opening else quiz.closing_date
+            if status == "exam":
+                closing_date = snapshots[quiz.pk].deadline_at
         rows_by_offering[offering.pk].append({
             "quiz": quiz,
+            "can_appeal": quiz.pk in appeal_ids,
+            "exceptional": quiz.pk in openings,
             "name": quiz.name,
             "status": status,
             "url": reverse("quiz-details", args=[offering.pk, quiz.pk]),
