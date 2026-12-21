@@ -5,6 +5,10 @@ subagent. Read it completely before inspecting or changing code. Then read
 the compact `IMPLEMENTATION_MEMORY.md`, [project_memory.md](project_memory.md)
 and [CODING_GUIDE.md](CODING_GUIDE.md).
 
+## Lecture Automation V2 branch handoff
+
+Read [docs/v2/00_LMS_IMPLEMENTATION_PLAN.md](docs/v2/00_LMS_IMPLEMENTATION_PLAN.md), [06_LIVE_STREAMING.md](docs/v2/06_LIVE_STREAMING.md) and [08_SHARED_STREAMING_CONTRACT.md](docs/v2/08_SHARED_STREAMING_CONTRACT.md) when implementing V2. Preserve existing recorded attendance and automation contracts; use the approved live rules only for live integration. Follow the project rules below and verify baseline before editing.
+
 ## Authority and permanent standards
 
 - The latest explicit user instruction controls task scope and supersedes
