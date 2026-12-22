@@ -14,7 +14,7 @@ from celery import current_app
 from celery import shared_task
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import F, Q
 from django.utils import timezone
 from django.utils.translation import gettext as _
 
@@ -50,13 +50,17 @@ from .live_processing import (
     BACKUP_PENDING_STAGES,
     LIVE_BACKUP_DISPATCH_GRACE_SECONDS,
     LIVE_PROCESSING_DISPATCH_GRACE_SECONDS,
+    LIVE_SUPERSEDED_ERROR,
+    LIVE_SUPERSEDED_STAGE,
     backup_and_publish_live_outputs,
     process_live_lecture_revision,
     record_verified_r2_outputs,
     release_live_v2_lock,
     schedule_live_backup_and_publication,
+    supersede_stale_live_processing_job,
     try_acquire_live_v2_lock,
 )
+from .live_streaming import cleanup_eligible_live_session_media
 from .media_storage import (
     MediaStorageError,
     delete_existing_objects_exact,
@@ -67,10 +71,12 @@ from .models import (
     LectureProgressEvent,
     LectureWatchSession,
     LiveLectureProcessingJob,
+    LiveLectureSession,
     MediaAttachmentStatus,
     MediaCleanupStatus,
     MediaProcessingJob,
     Lesson,
+    PublicationStatus,
     StudentNotification,
     TelegramNotificationDelivery,
     ViewingSession,
@@ -318,9 +324,34 @@ def enqueue_media_cleanup(public_id, job_ids: list[str], *, countdown: int = 0) 
 def process_media_job(self, public_id: str):
     """Claim, process, verify, and finalize exactly one job."""
     live_lock = None
-    live_job_id = MediaProcessingJob.objects.filter(public_id=public_id).values_list(
-        "live_processing_job_id", flat=True,
+    live_info = MediaProcessingJob.objects.filter(public_id=public_id).values_list(
+        "live_processing_job_id",
+        "live_processing_job__revision",
+        "live_processing_job__session__complete_revision",
     ).first()
+    live_job_id = live_info[0] if live_info else None
+    if (
+        live_job_id
+        and live_info[1] is not None
+        and live_info[2] is not None
+        and live_info[1] < live_info[2]
+    ):
+        supersede_stale_live_processing_job(live_job_id, live_info[2])
+        MediaProcessingJob.objects.filter(
+            public_id=public_id,
+            status__in=[MediaProcessingStatus.QUEUED, MediaProcessingStatus.AWAITING_UPLOAD],
+        ).update(
+            status=MediaProcessingStatus.CANCELLED,
+            phase=MediaProcessingPhase.CANCELLED,
+            finished_at=timezone.now(),
+            error_code=LIVE_SUPERSEDED_ERROR,
+            error_message="Live processing revision was superseded.",
+        )
+        return {
+            "status": "ignored",
+            "public_id": str(public_id),
+            "reason": LIVE_SUPERSEDED_ERROR,
+        }
     if live_job_id:
         live_lock = try_acquire_live_v2_lock()
         if live_lock is None:
@@ -1138,8 +1169,25 @@ def recover_pending_media_jobs(limit: int = 100):
     cleanup_queued_count = 0
     live_processing_recovered = 0
     live_processing_failed = 0
+    live_processing_superseded = 0
     live_backup_recovered = 0
     live_dispatch_grace = timedelta(seconds=LIVE_PROCESSING_DISPATCH_GRACE_SECONDS)
+    stale_live_ids = list(
+        LiveLectureProcessingJob.objects.filter(
+            revision__lt=F("session__complete_revision"),
+        ).exclude(
+            state=LiveLectureProcessingJob.State.PUBLISHED,
+        ).exclude(
+            state=LiveLectureProcessingJob.State.FAILED,
+            stage=LIVE_SUPERSEDED_STAGE,
+            error_code=LIVE_SUPERSEDED_ERROR,
+        ).order_by("pk").values_list(
+            "pk", "session__complete_revision",
+        )[:limit]
+    )
+    for stale_pk, complete_revision in stale_live_ids:
+        if supersede_stale_live_processing_job(stale_pk, complete_revision):
+            live_processing_superseded += 1
     live_processing_ids = []
     if settings.LIVE_STREAMING_DEPLOYMENT_ENABLED:
         live_processing_ids = list(
@@ -1151,6 +1199,7 @@ def recover_pending_media_jobs(limit: int = 100):
         )
     for live_job_pk, session_id, revision in live_processing_ids:
         should_dispatch = False
+        superseded = False
         with transaction.atomic():
             live_job = LiveLectureProcessingJob.objects.select_for_update(of=("self",)).filter(
                 pk=live_job_pk,
@@ -1158,9 +1207,27 @@ def recover_pending_media_jobs(limit: int = 100):
                 updated_at__lte=now - live_dispatch_grace,
             ).first()
             if live_job is not None and not live_job.media_jobs.exists():
-                live_job.updated_at = now
-                live_job.save(update_fields=["updated_at"])
-                should_dispatch = True
+                session_complete = LiveLectureSession.objects.select_for_update(
+                    of=("self",),
+                ).filter(pk=live_job.session_id).values_list(
+                    "complete_revision", flat=True,
+                ).first() or 0
+                if live_job.revision < session_complete:
+                    live_job.state = LiveLectureProcessingJob.State.FAILED
+                    live_job.stage = LIVE_SUPERSEDED_STAGE
+                    live_job.progress_percent = None
+                    live_job.error_code = LIVE_SUPERSEDED_ERROR
+                    live_job.save(update_fields=[
+                        "state", "stage", "progress_percent", "error_code", "updated_at",
+                    ])
+                    superseded = True
+                else:
+                    live_job.updated_at = now
+                    live_job.save(update_fields=["updated_at"])
+                    should_dispatch = True
+        if superseded:
+            live_processing_superseded += 1
+            continue
         if should_dispatch:
             current_app.send_task(
                 "management_system.media_tasks.process_live_lecture",
@@ -1182,6 +1249,7 @@ def recover_pending_media_jobs(limit: int = 100):
     )
     for processing_pk in processing_ids:
         owner_lost_context = None
+        superseded = False
         with transaction.atomic():
             live_job = LiveLectureProcessingJob.objects.select_for_update(of=("self",)).filter(
                 pk=processing_pk,
@@ -1190,29 +1258,45 @@ def recover_pending_media_jobs(limit: int = 100):
             ).first()
             if live_job is None:
                 continue
-            owner_alive = (
-                media_worker_liveness(live_job.owner_id)
-                if live_job.owner_id else None
-            )
-            if owner_alive is True:
-                continue
-            heartbeat = live_job.heartbeat_at or live_job.updated_at
-            if owner_alive is not False and heartbeat and heartbeat > owner_stale_before:
-                continue
-            owner_lost_context = {
-                "processing_job_id": str(live_job.job_id),
-                "session_id": str(live_job.session_id),
-                "revision": live_job.revision,
-                "owner_id": live_job.owner_id,
-                "previous_stage": live_job.stage,
-            }
-            live_job.state = LiveLectureProcessingJob.State.FAILED
-            live_job.stage = "source_assembly"
-            live_job.progress_percent = None
-            live_job.error_code = "live_processing_owner_lost"
-            live_job.save(update_fields=[
-                "state", "stage", "progress_percent", "error_code", "updated_at",
-            ])
+            session_complete = LiveLectureSession.objects.filter(
+                pk=live_job.session_id,
+            ).values_list("complete_revision", flat=True).first() or 0
+            if live_job.revision < session_complete:
+                live_job.state = LiveLectureProcessingJob.State.FAILED
+                live_job.stage = LIVE_SUPERSEDED_STAGE
+                live_job.progress_percent = None
+                live_job.error_code = LIVE_SUPERSEDED_ERROR
+                live_job.save(update_fields=[
+                    "state", "stage", "progress_percent", "error_code", "updated_at",
+                ])
+                superseded = True
+            else:
+                owner_alive = (
+                    media_worker_liveness(live_job.owner_id)
+                    if live_job.owner_id else None
+                )
+                if owner_alive is True:
+                    continue
+                heartbeat = live_job.heartbeat_at or live_job.updated_at
+                if owner_alive is not False and heartbeat and heartbeat > owner_stale_before:
+                    continue
+                owner_lost_context = {
+                    "processing_job_id": str(live_job.job_id),
+                    "session_id": str(live_job.session_id),
+                    "revision": live_job.revision,
+                    "owner_id": live_job.owner_id,
+                    "previous_stage": live_job.stage,
+                }
+                live_job.state = LiveLectureProcessingJob.State.FAILED
+                live_job.stage = "source_assembly"
+                live_job.progress_percent = None
+                live_job.error_code = "live_processing_owner_lost"
+                live_job.save(update_fields=[
+                    "state", "stage", "progress_percent", "error_code", "updated_at",
+                ])
+        if superseded:
+            live_processing_superseded += 1
+            continue
         if owner_lost_context is not None:
             live_processing_failed += 1
             logger.warning(
@@ -1454,7 +1538,7 @@ def recover_pending_media_jobs(limit: int = 100):
             )
             publication_recovered += 1
 
-    if queued_count or failed_count or cleanup_queued_count or attachment_recovered or publication_recovered or live_processing_recovered or live_processing_failed or live_backup_recovered:
+    if queued_count or failed_count or cleanup_queued_count or attachment_recovered or publication_recovered or live_processing_recovered or live_processing_failed or live_processing_superseded or live_backup_recovered:
         logger.info(
             "pending media jobs recovered",
             extra={
@@ -1466,6 +1550,7 @@ def recover_pending_media_jobs(limit: int = 100):
                 "publication_recovered": publication_recovered,
                 "live_processing_recovered": live_processing_recovered,
                 "live_processing_failed": live_processing_failed,
+                "live_processing_superseded": live_processing_superseded,
                 "live_backup_recovered": live_backup_recovered,
             },
         )
@@ -1477,8 +1562,144 @@ def recover_pending_media_jobs(limit: int = 100):
         "publication_recovered": publication_recovered,
         "live_processing_recovered": live_processing_recovered,
         "live_processing_failed": live_processing_failed,
+        "live_processing_superseded": live_processing_superseded,
         "live_backup_recovered": live_backup_recovered,
     }
+
+
+@shared_task(
+    acks_late=True,
+    reject_on_worker_lost=True,
+    name="management_system.media_tasks.cleanup_published_live_media",
+)
+def cleanup_published_live_media(
+    session_id: str | None = None,
+    limit: int = 20,
+    after_session_id: str | None = None,
+    chain_next: bool = False,
+):
+    """Remove only verified, retained VPS temporary live artifacts."""
+    try:
+        limit = max(1, min(100, int(limit)))
+    except (TypeError, ValueError):
+        limit = 20
+
+    def summarize(results: list[dict], *, scanned: int, next_after: str | None = None) -> dict:
+        statuses = [item.get("status") for item in results]
+        deferred = statuses.count("deferred")
+        overall = "deferred" if results and deferred == len(results) else "ok"
+        return {
+            "status": overall,
+            "scanned": scanned,
+            "sessions_cleaned": statuses.count("cleaned"),
+            "sessions_skipped": statuses.count("skipped"),
+            "sessions_missing": statuses.count("missing"),
+            "sessions_deferred": deferred,
+            "errors": statuses.count("error") + sum(
+                1 for item in results if item.get("files_failed")
+            ),
+            "files_deleted": sum(int(item.get("files_deleted") or 0) for item in results),
+            "bytes_freed": sum(int(item.get("bytes_freed") or 0) for item in results),
+            "files_failed": sum(int(item.get("files_failed") or 0) for item in results),
+            "next_after_session_id": next_after,
+        }
+
+    if session_id is not None:
+        result = cleanup_eligible_live_session_media(session_id)
+        summary = summarize([result], scanned=1)
+        summary["status"] = result.get("status") or "ok"
+        logger.info(
+            "published live media cleanup checked",
+            extra={
+                "event": "live_media_cleanup_checked",
+                "session_id": result.get("session_id"),
+                "status": result.get("status"),
+                "files_deleted": result.get("files_deleted", 0),
+                "bytes_freed": result.get("bytes_freed", 0),
+                "files_failed": result.get("files_failed", 0),
+            },
+        )
+        return summary
+
+    cursor = None
+    if after_session_id is not None:
+        try:
+            cursor = uuid.UUID(str(after_session_id))
+        except (TypeError, ValueError, AttributeError):
+            return {
+                "status": "invalid_cursor",
+                "scanned": 0,
+                "sessions_cleaned": 0,
+                "sessions_skipped": 0,
+                "sessions_missing": 0,
+                "sessions_deferred": 0,
+                "errors": 0,
+                "files_deleted": 0,
+                "bytes_freed": 0,
+                "files_failed": 0,
+                "next_after_session_id": None,
+            }
+    queryset = LiveLectureProcessingJob.objects.filter(
+        state=LiveLectureProcessingJob.State.PUBLISHED,
+        revision=F("session__complete_revision"),
+        session__capture_state=LiveLectureSession.CaptureState.STOPPED,
+        session__live_state=LiveLectureSession.LiveState.ENDED,
+        session__actual_stop_utc__isnull=False,
+        session__schedule__lesson__status=PublicationStatus.PUBLISHED,
+    )
+    if cursor is not None:
+        queryset = queryset.filter(session_id__gt=cursor)
+    session_ids = list(
+        queryset.order_by("session_id").values_list("session_id", flat=True)[:limit + 1]
+    )
+    has_more = len(session_ids) > limit
+    batch_ids = session_ids[:limit]
+    next_after = str(batch_ids[-1]) if has_more and batch_ids else None
+    results = []
+    for current_session_id in batch_ids:
+        try:
+            results.append(cleanup_eligible_live_session_media(current_session_id))
+        except Exception:
+            logger.warning(
+                "published live media cleanup failed for session",
+                extra={
+                    "event": "live_media_cleanup_failed",
+                    "session_id": str(current_session_id),
+                },
+                exc_info=True,
+            )
+            results.append({
+                "status": "error",
+                "session_id": str(current_session_id),
+                "files_deleted": 0,
+                "bytes_freed": 0,
+                "files_failed": 0,
+            })
+    summary = summarize(results, scanned=len(batch_ids), next_after=next_after)
+    if chain_next and next_after:
+        try:
+            cleanup_published_live_media.apply_async(
+                args=[None, limit, next_after, True],
+                queue="media",
+                countdown=30,
+            )
+        except Exception:
+            logger.warning(
+                "published live media cleanup chain failed",
+                extra={
+                    "event": "live_media_cleanup_chain_failed",
+                    "next_after_session_id": next_after,
+                },
+                exc_info=True,
+            )
+    logger.info(
+        "published live media cleanup scanned",
+        extra={
+            "event": "live_media_cleanup_scanned",
+            **{key: value for key, value in summary.items() if key != "next_after_session_id"},
+        },
+    )
+    return summary
 
 
 @shared_task(
@@ -1513,6 +1734,7 @@ __all__ = [
     "cleanup_media_upload",
     "enqueue_media_cleanup",
     "recover_pending_media_jobs",
+    "cleanup_published_live_media",
     "retry_media_attachment",
     "retry_automation_publication",
 ]

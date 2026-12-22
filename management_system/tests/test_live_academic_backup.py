@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -31,8 +32,10 @@ from management_system.live_processing import (
     LiveProcessingError,
     _backup_output_objects,
     backup_and_publish_live_outputs,
+    ensure_live_processing_job,
     process_live_lecture_revision,
     record_verified_r2_outputs,
+    remote_processing_status,
     retry_failed_live_processing_job,
     schedule_live_backup_and_publication,
     release_live_v2_lock,
@@ -41,12 +44,17 @@ from management_system.live_processing import (
 from management_system.live_streaming import (
     LiveLectureError,
     academic_backup_receipt_valid,
+    cleanup_eligible_live_session_media,
     ingest_fragment,
     live_output_keys,
+    live_safe_to_delete_local,
     publication_receipt_published_at,
     r2_verified_receipt_valid,
 )
-from management_system.media_tasks import recover_pending_media_jobs
+from management_system.media_tasks import (
+    cleanup_published_live_media,
+    recover_pending_media_jobs,
+)
 from management_system.models import (
     AcademicYear,
     AcademicYearLevel,
@@ -61,6 +69,7 @@ from management_system.models import (
     LiveLectureSchedule,
     LiveLectureSession,
     LiveLectureSourceRequest,
+    LiveViewingSession,
     MediaAttachmentStatus,
     MediaProcessingJob,
     MediaProcessingStatus,
@@ -1108,3 +1117,526 @@ class LiveFragmentConcurrencyTests(LiveSettingsMixin, TransactionTestCase):
         files = sorted(path.name for path in session_dir.iterdir() if path.is_file())
         self.assertEqual(files, ["0000.ts"])
         self.assertEqual((session_dir / "0000.ts").read_bytes(), expected)
+
+
+def _advance_session_revision(session, revision: int = 2):
+    manifest = dict(session.complete_manifest)
+    manifest["revision"] = revision
+    LiveLectureSession.objects.filter(pk=session.pk).update(
+        complete_revision=revision,
+        complete_manifest=manifest,
+    )
+    session.refresh_from_db()
+    return manifest
+
+
+class LiveSupersededRevisionTests(LiveSettingsMixin, TestCase):
+    def test_recovery_marks_stale_waiting_queued_and_processing_jobs_superseded(self):
+        jobs = []
+        for state in (
+            LiveLectureProcessingJob.State.WAITING_FOR_SOURCES,
+            LiveLectureProcessingJob.State.QUEUED,
+            LiveLectureProcessingJob.State.PROCESSING,
+        ):
+            ctx = make_live_context()
+            complete_session(ctx.session, duration_ms=6000, sequences=[0])
+            job = make_processing_job(
+                ctx,
+                state=state,
+                stage="source_assembly" if state != LiveLectureProcessingJob.State.WAITING_FOR_SOURCES else "source_recovery",
+                owner_id="old-worker",
+                source_path="/preserved/live.ts",
+                source_sha256="a" * 64,
+                timing_report={"keep": "timing"},
+                review_evidence={"keep": "review"},
+            )
+            _advance_session_revision(ctx.session, 2)
+            jobs.append((ctx, job))
+        with (
+            patch("management_system.media_tasks.current_app") as celery_app,
+            patch("management_system.live_processing.current_app") as live_app,
+        ):
+            result = recover_pending_media_jobs(limit=10)
+        self.assertEqual(result["live_processing_superseded"], 3)
+        celery_app.send_task.assert_not_called()
+        live_app.send_task.assert_not_called()
+        for _ctx, job in jobs:
+            job.refresh_from_db()
+            self.assertEqual(job.state, LiveLectureProcessingJob.State.FAILED)
+            self.assertEqual(job.stage, "superseded_revision")
+            self.assertEqual(job.error_code, "live_processing_superseded_revision")
+            self.assertEqual(job.source_path, "/preserved/live.ts")
+            self.assertEqual(job.source_sha256, "a" * 64)
+            self.assertEqual(job.timing_report, {"keep": "timing"})
+            self.assertEqual(job.review_evidence, {"keep": "review"})
+            self.assertFalse(job.media_jobs.exists())
+
+    def test_stale_processing_task_and_status_are_superseded_without_work(self):
+        ctx = make_live_context()
+        complete_session(ctx.session, duration_ms=6000, sequences=[0])
+        job = make_processing_job(
+            ctx,
+            state=LiveLectureProcessingJob.State.PROCESSING,
+            stage="source_assembly",
+            owner_id="old-worker",
+            source_path="/preserved/live.ts",
+            source_sha256="b" * 64,
+            timing_report={"keep": "timing"},
+            review_evidence={"keep": "review"},
+        )
+        _advance_session_revision(ctx.session, 2)
+        status = remote_processing_status(job, ctx.session, [])
+        self.assertEqual(status["state"], LiveLectureProcessingJob.State.FAILED)
+        self.assertEqual(status["stage"], "superseded_revision")
+        self.assertEqual(status["error_code"], "live_processing_superseded_revision")
+        result = process_live_lecture_revision(str(ctx.session.session_id), job.revision)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["reason"], "live_processing_superseded_revision")
+        job.refresh_from_db()
+        self.assertEqual(job.state, LiveLectureProcessingJob.State.FAILED)
+        self.assertEqual(job.stage, "superseded_revision")
+        self.assertEqual(job.error_code, "live_processing_superseded_revision")
+        self.assertEqual(job.source_sha256, "b" * 64)
+        self.assertEqual(job.timing_report, {"keep": "timing"})
+        self.assertFalse(job.media_jobs.exists())
+
+    def test_published_old_revision_is_not_mutated_or_hidden(self):
+        ctx = make_live_context()
+        complete_session(ctx.session, duration_ms=6000, sequences=[0])
+        now = timezone.now()
+        job = make_processing_job(
+            ctx, state=LiveLectureProcessingJob.State.PUBLISHED,
+            stage="published", parts=["part-a"],
+        )
+        receipt = {
+            "revision": job.revision,
+            "lesson_id": str(ctx.lesson.pk),
+            "part_ids": ["part-a"],
+            "r2_verified": True,
+            "academic_backup_verified": True,
+            "published_at_utc": (now - timedelta(hours=25)).isoformat().replace("+00:00", "Z"),
+        }
+        LiveLectureProcessingJob.objects.filter(pk=job.pk).update(
+            publication_receipt=receipt,
+        )
+        job.refresh_from_db()
+        _advance_session_revision(ctx.session, 2)
+        with patch("management_system.media_tasks.current_app") as celery_app:
+            result = recover_pending_media_jobs(limit=10)
+        self.assertEqual(result["live_processing_superseded"], 0)
+        celery_app.send_task.assert_not_called()
+        job.refresh_from_db()
+        self.assertEqual(job.state, LiveLectureProcessingJob.State.PUBLISHED)
+        self.assertEqual(job.stage, "published")
+        self.assertEqual(job.publication_receipt, receipt)
+        self.assertEqual(
+            process_live_lecture_revision(str(ctx.session.session_id), job.revision)["status"],
+            "ignored",
+        )
+        self.assertEqual(backup_and_publish_live_outputs(job.pk), "published")
+        self.assertFalse(schedule_live_backup_and_publication(job.pk, force=True))
+        job.refresh_from_db()
+        self.assertEqual(job.state, LiveLectureProcessingJob.State.PUBLISHED)
+        self.assertEqual(job.stage, "published")
+        self.assertEqual(job.publication_receipt, receipt)
+        status = remote_processing_status(job, ctx.session, [])
+        self.assertEqual(status["state"], LiveLectureProcessingJob.State.PUBLISHED)
+        self.assertEqual(status["publication_receipt"], receipt)
+
+    def test_current_revision_two_is_created_after_superseding_old_job(self):
+        ctx = make_live_context()
+        complete_session(ctx.session, duration_ms=6000, sequences=[0])
+        old_job = make_processing_job(
+            ctx, state=LiveLectureProcessingJob.State.QUEUED, stage="source_assembly",
+        )
+        _advance_session_revision(ctx.session, 2)
+        with (
+            patch("management_system.live_processing.current_app") as live_app,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            new_job = ensure_live_processing_job(ctx.session)
+        old_job.refresh_from_db()
+        new_job.refresh_from_db()
+        self.assertEqual(old_job.state, LiveLectureProcessingJob.State.FAILED)
+        self.assertEqual(old_job.stage, "superseded_revision")
+        self.assertEqual(new_job.revision, 2)
+        self.assertEqual(new_job.state, LiveLectureProcessingJob.State.QUEUED)
+        self.assertEqual(new_job.stage, "source_assembly")
+        live_app.send_task.assert_called_once_with(
+            "management_system.media_tasks.process_live_lecture",
+            args=[str(ctx.session.session_id), 2],
+            queue="media",
+        )
+
+
+class LiveTempCleanupTests(LiveSettingsMixin, TestCase):
+    def _attach_published_receipts(
+        self, ctx, job, child, now, *, published_delta=timedelta(hours=25),
+    ):
+        keys = live_output_keys([child])
+        key_digest = hashlib.sha256("\n".join(keys).encode("utf-8")).hexdigest()
+        prefix = f"live-academic/{ctx.session.session_id}/r{job.revision}/"
+        timestamp = now.isoformat().replace("+00:00", "Z")
+        LiveLectureProcessingJob.objects.filter(pk=job.pk).update(
+            r2_verified_receipt={
+                "version": 1,
+                "revision": job.revision,
+                "lesson_id": str(ctx.lesson.pk),
+                "part_ids": list(job.part_ids),
+                "media_job_ids": [str(child.public_id)],
+                "output_object_count": len(keys),
+                "output_keys_sha256": key_digest,
+                "verification_method": "test fixture",
+                "verified_at_utc": timestamp,
+            },
+            academic_backup_receipt={
+                "version": 1,
+                "revision": job.revision,
+                "lesson_id": str(ctx.lesson.pk),
+                "part_ids": list(job.part_ids),
+                "bucket": "academic-backup",
+                "prefix": prefix,
+                "output_object_count": len(keys),
+                "total_size_bytes": 1024,
+                "output_keys_sha256": key_digest,
+                "output_objects_sha256": "b" * 64,
+                "manifest_key": prefix + "MANIFEST.json",
+                "manifest_sha256": "c" * 64,
+                "verification_method": "test fixture",
+                "verified_at_utc": timestamp,
+            },
+            publication_receipt={
+                "revision": job.revision,
+                "lesson_id": str(ctx.lesson.pk),
+                "part_ids": list(job.part_ids),
+                "r2_verified": True,
+                "academic_backup_verified": True,
+                "published_at_utc": (
+                    now - published_delta
+                ).isoformat().replace("+00:00", "Z"),
+            },
+        )
+        job.refresh_from_db()
+
+    def _make_eligible(self, *, published_delta=timedelta(hours=25), stop=True):
+        ctx = make_live_context(with_student=True)
+        complete_session(ctx.session, duration_ms=6000, sequences=[0])
+        if stop:
+            LiveLectureSession.objects.filter(pk=ctx.session.pk).update(
+                capture_state=LiveLectureSession.CaptureState.STOPPED,
+                live_state=LiveLectureSession.LiveState.ENDED,
+                actual_stop_utc=timezone.now(),
+                actual_elapsed_ms=6000,
+            )
+        ctx.session.refresh_from_db()
+        Lesson.objects.filter(pk=ctx.lesson.pk).update(status=PublicationStatus.PUBLISHED)
+        now = timezone.now().replace(microsecond=0)
+        job = make_processing_job(
+            ctx, state=LiveLectureProcessingJob.State.PUBLISHED,
+            stage="published", parts=["part-a"],
+        )
+        child = make_child_job(job, "part-a", admin=ctx.admin)
+        self._attach_published_receipts(
+            ctx, job, child, now, published_delta=published_delta,
+        )
+        return ctx, job, child, now
+
+    def _seed_temp_files(self, session_id):
+        session_key = str(session_id)
+        live_dir = self.live_storage / session_key
+        live_dir.mkdir(parents=True, exist_ok=True)
+        fragment = live_dir / "0000.ts"
+        fragment.write_bytes(b"fragment-bytes")
+        unrelated = live_dir / "keep.txt"
+        unrelated.write_bytes(b"keep-me")
+        repairs_dir = live_dir / "repairs"
+        repairs_dir.mkdir()
+        repair = repairs_dir / f"{hashlib.sha256(b'request').hexdigest()}.ts"
+        repair.write_bytes(b"repair-bytes")
+        source_dir = self.media_root / "live-source" / session_key
+        source_dir.mkdir(parents=True, exist_ok=True)
+        source = source_dir / "r1.ts"
+        source.write_bytes(b"source-bytes")
+        return {
+            "fragment": fragment,
+            "repair": repair,
+            "source": source,
+            "unrelated": unrelated,
+            "bytes": len(b"fragment-bytes") + len(b"repair-bytes") + len(b"source-bytes"),
+        }
+
+    def test_eligible_session_cleans_only_named_temp_files_once(self):
+        ctx, job, _child, _now = self._make_eligible()
+        files = self._seed_temp_files(ctx.session.session_id)
+        first = cleanup_published_live_media(session_id=str(ctx.session.session_id))
+        self.assertEqual(first["files_deleted"], 3)
+        self.assertEqual(first["bytes_freed"], files["bytes"])
+        self.assertEqual(first["files_failed"], 0)
+        self.assertFalse(files["fragment"].exists())
+        self.assertFalse(files["repair"].exists())
+        self.assertFalse(files["source"].exists())
+        self.assertTrue(files["unrelated"].exists())
+        job.refresh_from_db()
+        self.assertEqual(job.state, LiveLectureProcessingJob.State.PUBLISHED)
+        self.assertIsNotNone(job.publication_receipt)
+        self.assertIsNotNone(job.r2_verified_receipt)
+        self.assertIsNotNone(job.academic_backup_receipt)
+        second = cleanup_published_live_media(session_id=str(ctx.session.session_id))
+        self.assertEqual(second["files_deleted"], 0)
+        self.assertEqual(second["bytes_freed"], 0)
+        self.assertEqual(second["files_failed"], 0)
+
+    def test_every_unmet_gate_leaves_temp_files(self):
+        cases = []
+
+        def add(name, ctx, files):
+            cases.append((name, ctx, files))
+
+        ctx, job, child, now = self._make_eligible(published_delta=timedelta(hours=23, minutes=59))
+        add("under_24h", ctx, self._seed_temp_files(ctx.session.session_id))
+
+        ctx, job, child, now = self._make_eligible()
+        LiveLectureProcessingJob.objects.filter(pk=job.pk).update(publication_receipt=None)
+        add("missing_publication_receipt", ctx, self._seed_temp_files(ctx.session.session_id))
+
+        ctx, job, child, now = self._make_eligible()
+        LiveLectureProcessingJob.objects.filter(pk=job.pk).update(
+            publication_receipt={
+                **job.publication_receipt,
+                "lesson_id": str(ctx.lesson.pk + 999),
+            },
+        )
+        add("mismatched_publication_receipt", ctx, self._seed_temp_files(ctx.session.session_id))
+
+        ctx, job, child, now = self._make_eligible()
+        LiveLectureProcessingJob.objects.filter(pk=job.pk).update(r2_verified_receipt=None)
+        add("missing_r2_receipt", ctx, self._seed_temp_files(ctx.session.session_id))
+
+        ctx, job, child, now = self._make_eligible()
+        LiveLectureProcessingJob.objects.filter(pk=job.pk).update(
+            r2_verified_receipt={**job.r2_verified_receipt, "output_keys_sha256": "d" * 64},
+        )
+        add("mismatched_r2_receipt", ctx, self._seed_temp_files(ctx.session.session_id))
+
+        ctx, job, child, now = self._make_eligible()
+        LiveLectureProcessingJob.objects.filter(pk=job.pk).update(academic_backup_receipt=None)
+        add("missing_backup_receipt", ctx, self._seed_temp_files(ctx.session.session_id))
+
+        ctx, job, child, now = self._make_eligible()
+        LiveLectureProcessingJob.objects.filter(pk=job.pk).update(
+            academic_backup_receipt={
+                **job.academic_backup_receipt,
+                "verified_at_utc": "2026-12-22T10:00:00",
+            },
+        )
+        add("mismatched_backup_receipt", ctx, self._seed_temp_files(ctx.session.session_id))
+
+        ctx, job, child, now = self._make_eligible()
+        LiveViewingSession.objects.create(
+            student=ctx.student,
+            lecture_session=ctx.session,
+            session_id=f"view-{uuid.uuid4().hex}",
+            token_hash="a" * 64,
+            last_heartbeat=now,
+            expires_at=now + timedelta(seconds=60),
+        )
+        add("active_viewer", ctx, self._seed_temp_files(ctx.session.session_id))
+
+        ctx, job, child, now = self._make_eligible()
+        MediaProcessingJob.objects.filter(pk=child.pk).update(
+            status=MediaProcessingStatus.PROCESSING,
+            attachment_status=MediaAttachmentStatus.PENDING,
+        )
+        add("active_media_job", ctx, self._seed_temp_files(ctx.session.session_id))
+
+        ctx, job, child, now = self._make_eligible()
+        make_processing_job(
+            ctx, state=LiveLectureProcessingJob.State.PROCESSING,
+            parts=["part-b"], revision=job.revision + 1,
+        )
+        add("active_processing_job", ctx, self._seed_temp_files(ctx.session.session_id))
+
+        ctx, job, child, now = self._make_eligible()
+        LiveLectureSourceRequest.objects.create(
+            session=ctx.session,
+            revision=ctx.session.complete_revision,
+            request_id="r1-o-9",
+            source_kind=LiveLectureSourceRequest.SourceKind.ORIGINAL_FRAGMENT,
+            sequence=1,
+            start_ms=None,
+            end_ms=None,
+            reason="missing_transport",
+            state=LiveLectureSourceRequest.State.PENDING,
+        )
+        add("pending_source_request", ctx, self._seed_temp_files(ctx.session.session_id))
+
+        ctx, job, child, now = self._make_eligible()
+        LiveLectureProcessingJob.objects.filter(pk=job.pk).update(
+            state=LiveLectureProcessingJob.State.REVIEW_REQUIRED,
+            stage="publication_ready",
+        )
+        add("non_published_job", ctx, self._seed_temp_files(ctx.session.session_id))
+
+        ctx, job, child, now = self._make_eligible(stop=False)
+        add("capture_not_stopped", ctx, self._seed_temp_files(ctx.session.session_id))
+
+        for name, ctx, files in cases:
+            with self.subTest(name=name):
+                result = cleanup_published_live_media(session_id=str(ctx.session.session_id))
+                self.assertEqual(result["files_deleted"], 0)
+                self.assertTrue(files["fragment"].exists())
+                self.assertTrue(files["repair"].exists())
+                self.assertTrue(files["source"].exists())
+
+    def test_direct_call_rechecks_gates_and_missing_files_are_idempotent(self):
+        ctx, job, child, now = self._make_eligible()
+        files = self._seed_temp_files(ctx.session.session_id)
+        viewer = LiveViewingSession.objects.create(
+            student=ctx.student,
+            lecture_session=ctx.session,
+            session_id=f"view-{uuid.uuid4().hex}",
+            token_hash="a" * 64,
+            last_heartbeat=now,
+            expires_at=now + timedelta(seconds=60),
+        )
+        blocked = cleanup_eligible_live_session_media(ctx.session.session_id, now=now)
+        self.assertEqual(blocked["status"], "skipped")
+        self.assertTrue(files["fragment"].exists())
+        viewer.delete()
+        cleaned = cleanup_eligible_live_session_media(ctx.session.session_id, now=now)
+        self.assertEqual(cleaned["status"], "cleaned")
+        self.assertEqual(cleaned["files_deleted"], 3)
+        self.assertFalse(files["fragment"].exists())
+        missing = cleanup_eligible_live_session_media(ctx.session.session_id, now=now)
+        self.assertEqual(missing["status"], "cleaned")
+        self.assertEqual(missing["files_deleted"], 0)
+        self.assertEqual(missing["files_failed"], 0)
+
+    def test_symlinks_and_path_traversal_outside_root_are_untouched(self):
+        ctx, job, child, now = self._make_eligible()
+        outside_dir = self.live_root / "outside"
+        outside_dir.mkdir()
+        outside_file = outside_dir / "0000.ts"
+        outside_file.write_bytes(b"outside")
+        session_link = self.live_storage / str(ctx.session.session_id)
+        os.symlink(outside_dir, session_link, target_is_directory=True)
+        result = cleanup_published_live_media(session_id=str(ctx.session.session_id))
+        self.assertEqual(result["files_deleted"], 0)
+        self.assertEqual(outside_file.read_bytes(), b"outside")
+        self.assertTrue(session_link.is_symlink())
+
+        ctx2, _job2, _child2, _now2 = self._make_eligible()
+        live_dir = self.live_storage / str(ctx2.session.session_id)
+        live_dir.mkdir(parents=True, exist_ok=True)
+        target = self.live_root / "outside-target.ts"
+        target.write_bytes(b"outside-target")
+        os.symlink(target, live_dir / "0000.ts")
+        real_file = live_dir / "0001.ts"
+        real_file.write_bytes(b"real-fragment")
+        result2 = cleanup_published_live_media(session_id=str(ctx2.session.session_id))
+        self.assertEqual(result2["files_deleted"], 1)
+        self.assertFalse(real_file.exists())
+        self.assertTrue((live_dir / "0000.ts").is_symlink())
+        self.assertEqual(target.read_bytes(), b"outside-target")
+
+        ctx3, _job3, _child3, _now3 = self._make_eligible()
+        live_dir3 = self.live_storage / str(ctx3.session.session_id)
+        live_dir3.mkdir(parents=True, exist_ok=True)
+        outside_repairs = self.live_root / "outside-repairs"
+        outside_repairs.mkdir()
+        repair_file = outside_repairs / f"{hashlib.sha256(b'x').hexdigest()}.ts"
+        repair_file.write_bytes(b"outside-repair")
+        os.symlink(outside_repairs, live_dir3 / "repairs", target_is_directory=True)
+        result3 = cleanup_published_live_media(session_id=str(ctx3.session.session_id))
+        self.assertEqual(result3["files_deleted"], 0)
+        self.assertEqual(repair_file.read_bytes(), b"outside-repair")
+
+        outside_keep = self.live_root / "outside-keep.ts"
+        outside_keep.write_bytes(b"keep")
+        invalid = cleanup_published_live_media(session_id="../outside-keep.ts")
+        self.assertEqual(invalid["files_deleted"], 0)
+        self.assertEqual(outside_keep.read_bytes(), b"keep")
+
+    def test_bounded_keyset_scan_cleans_one_batch_and_leaves_other_session(self):
+        ctx1, _job1, _child1, _now1 = self._make_eligible()
+        files1 = self._seed_temp_files(ctx1.session.session_id)
+        ctx2, _job2, _child2, _now2 = self._make_eligible()
+        files2 = self._seed_temp_files(ctx2.session.session_id)
+        first_id = min(str(ctx1.session.session_id), str(ctx2.session.session_id))
+        first = cleanup_published_live_media(limit=1)
+        self.assertEqual(first["status"], "ok")
+        self.assertEqual(first["scanned"], 1)
+        self.assertEqual(first["files_deleted"], 3)
+        self.assertEqual(first["next_after_session_id"], first_id)
+        remaining = files2 if str(ctx1.session.session_id) == first_id else files1
+        cleaned = files1 if str(ctx1.session.session_id) == first_id else files2
+        self.assertFalse(cleaned["fragment"].exists())
+        self.assertTrue(remaining["fragment"].exists())
+        second = cleanup_published_live_media(
+            limit=10, after_session_id=first["next_after_session_id"],
+        )
+        self.assertEqual(second["scanned"], 1)
+        self.assertEqual(second["files_deleted"], 3)
+        self.assertIsNone(second["next_after_session_id"])
+        self.assertFalse(remaining["fragment"].exists())
+
+    def test_shared_v2_lock_busy_defers_and_finally_cleans_after_release(self):
+        ctx, _job, _child, _now = self._make_eligible()
+        files = self._seed_temp_files(ctx.session.session_id)
+        descriptor = try_acquire_live_v2_lock()
+        self.assertIsNotNone(descriptor)
+        try:
+            deferred = cleanup_published_live_media(session_id=str(ctx.session.session_id))
+        finally:
+            release_live_v2_lock(descriptor)
+        self.assertEqual(deferred["status"], "deferred")
+        self.assertEqual(deferred["files_deleted"], 0)
+        self.assertTrue(files["fragment"].exists())
+        cleaned = cleanup_published_live_media(session_id=str(ctx.session.session_id))
+        self.assertEqual(cleaned["status"], "cleaned")
+        self.assertEqual(cleaned["files_deleted"], 3)
+
+    def test_stale_revision_references_do_not_block_current_cleanup(self):
+        ctx = make_live_context(with_student=True)
+        complete_session(ctx.session, duration_ms=6000, sequences=[0])
+        old_job = make_processing_job(
+            ctx, state=LiveLectureProcessingJob.State.QUEUED, stage="source_assembly",
+            parts=["part-a"],
+        )
+        make_child_job(
+            old_job, "part-a", admin=ctx.admin,
+            status=MediaProcessingStatus.QUEUED,
+            attachment=MediaAttachmentStatus.PENDING,
+        )
+        LiveLectureSourceRequest.objects.create(
+            session=ctx.session,
+            revision=1,
+            request_id="r1-o-9",
+            source_kind=LiveLectureSourceRequest.SourceKind.ORIGINAL_FRAGMENT,
+            sequence=1,
+            start_ms=None,
+            end_ms=None,
+            reason="missing_transport",
+            state=LiveLectureSourceRequest.State.PENDING,
+        )
+        _advance_session_revision(ctx.session, 2)
+        now = timezone.now()
+        LiveLectureSession.objects.filter(pk=ctx.session.pk).update(
+            capture_state=LiveLectureSession.CaptureState.STOPPED,
+            live_state=LiveLectureSession.LiveState.ENDED,
+            actual_stop_utc=now,
+            actual_elapsed_ms=6000,
+        )
+        ctx.session.refresh_from_db()
+        Lesson.objects.filter(pk=ctx.lesson.pk).update(status=PublicationStatus.PUBLISHED)
+        job = make_processing_job(
+            ctx, state=LiveLectureProcessingJob.State.PUBLISHED,
+            stage="published", parts=["part-a"],
+        )
+        child = make_child_job(job, "part-a", admin=ctx.admin)
+        self._attach_published_receipts(ctx, job, child, now)
+        files = self._seed_temp_files(ctx.session.session_id)
+        self.assertTrue(live_safe_to_delete_local(ctx.session, job, now=now))
+        result = cleanup_published_live_media(session_id=str(ctx.session.session_id))
+        self.assertEqual(result["files_deleted"], 3)
+        self.assertFalse(files["fragment"].exists())

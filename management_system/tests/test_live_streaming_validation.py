@@ -464,6 +464,43 @@ class LiveReviewSemanticsTests(LiveSettingsMixin, TestCase):
         self.assertEqual(job.review_evidence["silent_audio_ranges_ms"], [])
         self.assertEqual(job.media_jobs.count(), 1)
 
+    def test_revision_two_reuses_fragments_and_prior_received_repair(self):
+        ctx = make_live_context()
+        complete_session(
+            ctx.session, duration_ms=12000, sequences=[0],
+            source_gap=[[6000, 12000]],
+        )
+        make_fragment(ctx.session, 0, start_ms=0, storage_root=self.live_storage)
+        old_job = make_processing_job(
+            ctx, state=LiveLectureProcessingJob.State.QUEUED,
+            stage="source_assembly", parts=["part-a"],
+        )
+        make_received_repair(
+            ctx.session, old_job, "r1-m-6000-12000",
+            start_ms=6000, end_ms=12000, storage_root=self.live_storage,
+        )
+        manifest = dict(ctx.session.complete_manifest)
+        manifest["revision"] = 2
+        LiveLectureSession.objects.filter(pk=ctx.session.pk).update(
+            complete_revision=2,
+            complete_manifest=manifest,
+        )
+        ctx.session.refresh_from_db()
+        new_job = make_processing_job(
+            ctx, state=LiveLectureProcessingJob.State.QUEUED,
+            stage="source_assembly", parts=["part-a"],
+        )
+        self.assertEqual(new_job.revision, 2)
+        result = self._run(
+            str(ctx.session.session_id), new_job.revision,
+            duration_ms=12000, start_s=0.0, end_s=12.0,
+        )
+        new_job.refresh_from_db()
+        self.assertEqual(result["status"], "queued")
+        self.assertEqual(new_job.state, LiveLectureProcessingJob.State.PROCESSING)
+        self.assertEqual(new_job.review_evidence["repair_ranges_ms"], [[6000, 12000]])
+        self.assertEqual(new_job.media_jobs.count(), 1)
+
 
 class LiveAttendanceTests(LiveSettingsMixin, TestCase):
     def _active_session(self):

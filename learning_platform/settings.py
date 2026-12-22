@@ -334,6 +334,7 @@ CELERY_TASK_ROUTES = {
     # recover_pending_media_jobs, which is routed here. Pure R2/DB storage jobs
     # run through the admin operation ledger instead of the media worker.
     "management_system.media_tasks.recover_pending_media_jobs": {"queue": "media"},
+    "management_system.media_tasks.cleanup_published_live_media": {"queue": "media"},
     # Heavy management operations run on the dedicated, single-concurrency
     # admin pool so exports/calculations never delay web, OTP or media work.
     "management_system.admin_operation_tasks.run_admin_operation": {"queue": "admin"},
@@ -380,6 +381,11 @@ CELERY_BEAT_SCHEDULE = {
         "task": "management_system.media_tasks.recover_pending_media_jobs",
         "schedule": 60.0,
         "kwargs": {"limit": 100},
+    },
+    "cleanup-published-live-media": {
+        "task": "management_system.media_tasks.cleanup_published_live_media",
+        "schedule": crontab(hour=3, minute=45),
+        "kwargs": {"limit": 20, "chain_next": True},
     },
     "recover-stale-gallery-jobs": {
         "task": "management_system.gallery_tasks.recover_stale_gallery_jobs",

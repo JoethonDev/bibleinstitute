@@ -29,6 +29,7 @@ from django.utils import timezone
 from django.utils.translation import gettext as _
 
 from .live_streaming import (
+    LIVE_SUPERSEDED_ERROR,
     academic_backup_receipt_valid,
     live_output_keys,
     publication_receipt_published_at,
@@ -1128,6 +1129,10 @@ def publish_attached_lesson(job_id: Any) -> MediaProcessingJob:
         from .models import LiveLectureProcessingJob
 
         live_parent = LiveLectureProcessingJob.objects.select_for_update().get(pk=job.live_processing_job_id)
+        if live_parent.revision < live_parent.session.complete_revision:
+            raise MediaProcessingError(
+                "Live publication revision was superseded.", LIVE_SUPERSEDED_ERROR,
+            )
         expected_parts = live_parent.part_ids if isinstance(live_parent.part_ids, list) else []
         children = list(live_parent.media_jobs.order_by("part_id", "pk"))
         keys = live_output_keys(children)

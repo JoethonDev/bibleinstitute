@@ -20,6 +20,8 @@ from django.db import transaction
 from django.utils import timezone
 
 from .live_streaming import (
+    LIVE_SUPERSEDED_ERROR,
+    LIVE_SUPERSEDED_STAGE,
     _source_request_specs,
     _stored_file_matches,
     academic_backup_receipt_valid,
@@ -77,6 +79,78 @@ class LiveProcessingError(Exception):
 LIVE_PROCESSING_DISPATCH_GRACE_SECONDS = 60
 LIVE_BACKUP_DISPATCH_GRACE_SECONDS = 60
 BACKUP_PENDING_STAGES = frozenset({"academic_backup_required", "publication_ready"})
+
+
+def _session_complete_revision(session_id) -> int:
+    return int(
+        LiveLectureSession.objects.filter(pk=session_id).values_list(
+            "complete_revision", flat=True,
+        ).first() or 0
+    )
+
+
+def supersede_stale_live_processing_job(job_id: int, session_complete_revision: int) -> bool:
+    """Mark one non-published job for an older revision superseded."""
+    if not isinstance(session_complete_revision, int) or session_complete_revision <= 0:
+        return False
+    updated = bool(LiveLectureProcessingJob.objects.filter(
+        pk=job_id,
+        revision__lt=session_complete_revision,
+    ).exclude(
+        state=LiveLectureProcessingJob.State.PUBLISHED,
+    ).exclude(
+        state=LiveLectureProcessingJob.State.FAILED,
+        stage=LIVE_SUPERSEDED_STAGE,
+        error_code=LIVE_SUPERSEDED_ERROR,
+    ).update(
+        state=LiveLectureProcessingJob.State.FAILED,
+        stage=LIVE_SUPERSEDED_STAGE,
+        progress_percent=None,
+        error_code=LIVE_SUPERSEDED_ERROR,
+        updated_at=timezone.now(),
+    ))
+    if updated:
+        MediaProcessingJob.objects.filter(
+            live_processing_job_id=job_id,
+            status__in=[
+                MediaProcessingStatus.AWAITING_UPLOAD,
+                MediaProcessingStatus.QUEUED,
+            ],
+        ).update(
+            status=MediaProcessingStatus.CANCELLED,
+            phase=MediaProcessingPhase.CANCELLED,
+            finished_at=timezone.now(),
+            error_code=LIVE_SUPERSEDED_ERROR,
+            error_message="Live processing revision was superseded.",
+        )
+    return updated
+
+
+def supersede_stale_live_processing_jobs(
+    session_id,
+    session_complete_revision: int,
+    *,
+    limit: int = 100,
+) -> int:
+    """Supersede stale non-published jobs for one session in bounded order."""
+    if not isinstance(session_complete_revision, int) or session_complete_revision <= 0:
+        return 0
+    job_ids = list(
+        LiveLectureProcessingJob.objects.filter(
+            session_id=session_id,
+            revision__lt=session_complete_revision,
+        ).exclude(
+            state=LiveLectureProcessingJob.State.PUBLISHED,
+        ).exclude(
+            state=LiveLectureProcessingJob.State.FAILED,
+            stage=LIVE_SUPERSEDED_STAGE,
+            error_code=LIVE_SUPERSEDED_ERROR,
+        ).order_by("pk").values_list("pk", flat=True)[:max(1, int(limit))]
+    )
+    return sum(
+        1 for job_pk in job_ids
+        if supersede_stale_live_processing_job(job_pk, session_complete_revision)
+    )
 
 
 def _live_processing_owner() -> str:
@@ -210,6 +284,9 @@ def queue_live_processing_job(job_id: int, user=None) -> bool:
     """Queue an explicitly reviewed timing range once, from the admin action."""
     with transaction.atomic():
         job = LiveLectureProcessingJob.objects.select_for_update(of=("self",)).select_related("session").get(pk=job_id)
+        if job.revision < job.session.complete_revision:
+            supersede_stale_live_processing_job(job.pk, job.session.complete_revision)
+            return False
         if job.state not in {LiveLectureProcessingJob.State.REVIEW_REQUIRED, LiveLectureProcessingJob.State.FAILED}:
             return False
         if job.media_jobs.exists():
@@ -243,6 +320,10 @@ def retry_failed_live_processing_job(job_id: int, user=None) -> bool:
         raise LiveProcessingError("live_streaming_disabled", review=True)
     with transaction.atomic():
         job = LiveLectureProcessingJob.objects.select_for_update().get(pk=job_id)
+        complete_revision = _session_complete_revision(job.session_id)
+        if job.revision < complete_revision:
+            supersede_stale_live_processing_job(job.pk, complete_revision)
+            return False
         if job.state != LiveLectureProcessingJob.State.FAILED:
             return False
         if job.media_jobs.exists():
@@ -269,6 +350,14 @@ def retry_live_media_job(job_id: int) -> bool:
         job = MediaProcessingJob.objects.select_for_update().get(pk=job_id)
         if not job.live_processing_job_id:
             return False
+        parent_info = LiveLectureProcessingJob.objects.filter(
+            pk=job.live_processing_job_id,
+        ).values_list("revision", "session_id").first()
+        if parent_info is not None:
+            complete_revision = _session_complete_revision(parent_info[1])
+            if parent_info[0] < complete_revision:
+                supersede_stale_live_processing_job(job.live_processing_job_id, complete_revision)
+                return False
         if job.status == MediaProcessingStatus.FAILED and job.source_acknowledged_at:
             _queue_locked_job(job, acknowledged_at=job.source_acknowledged_at)
             LiveLectureProcessingJob.objects.filter(pk=job.live_processing_job_id).update(
@@ -298,6 +387,10 @@ def record_verified_r2_outputs(processing_job_id: int) -> bool:
                 lesson_id=parent.lesson_id,
                 part_ids=parent.part_ids,
             ) is not None
+        complete_revision = _session_complete_revision(parent.session_id)
+        if parent.revision < complete_revision:
+            supersede_stale_live_processing_job(parent.pk, complete_revision)
+            return False
         ready = _live_backup_children(parent)
         if ready is None:
             return False
@@ -373,6 +466,11 @@ def schedule_live_backup_and_publication(processing_job_id: int, *, force: bool 
     with transaction.atomic():
         parent = LiveLectureProcessingJob.objects.select_for_update().filter(pk=processing_job_id).first()
         if parent is None:
+            return False
+        complete_revision = _session_complete_revision(parent.session_id)
+        if parent.revision < complete_revision:
+            if parent.state != LiveLectureProcessingJob.State.PUBLISHED:
+                supersede_stale_live_processing_job(parent.pk, complete_revision)
             return False
         if parent.state == LiveLectureProcessingJob.State.PUBLISHED:
             if publication_receipt_published_at(
@@ -611,6 +709,12 @@ def backup_and_publish_live_outputs(processing_job_id: int) -> str:
         ) is not None
     ):
         return "published"
+    complete_revision = _session_complete_revision(parent.session_id)
+    if parent.revision < complete_revision:
+        if parent.state == LiveLectureProcessingJob.State.PUBLISHED:
+            return "ignored"
+        supersede_stale_live_processing_job(parent.pk, complete_revision)
+        return "blocked"
     descriptor = try_acquire_live_v2_lock()
     if descriptor is None:
         LiveLectureProcessingJob.objects.filter(pk=parent.pk).exclude(
@@ -638,6 +742,12 @@ def _backup_and_publish_live_outputs_locked(processing_job_id: int) -> str:
         ) is not None
     ):
         return "published"
+    complete_revision = _session_complete_revision(parent.session_id)
+    if parent.revision < complete_revision:
+        if parent.state == LiveLectureProcessingJob.State.PUBLISHED:
+            return "ignored"
+        supersede_stale_live_processing_job(parent.pk, complete_revision)
+        return "blocked"
     ready = _live_backup_children(parent)
     if ready is None:
         return "ignored"
@@ -679,6 +789,17 @@ def _backup_and_publish_live_outputs_locked(processing_job_id: int) -> str:
                 ) is not None
             ):
                 return "published"
+            locked_complete_revision = _session_complete_revision(locked.session_id)
+            if locked.revision < locked_complete_revision:
+                if locked.state != LiveLectureProcessingJob.State.PUBLISHED:
+                    locked.state = LiveLectureProcessingJob.State.FAILED
+                    locked.stage = LIVE_SUPERSEDED_STAGE
+                    locked.progress_percent = None
+                    locked.error_code = LIVE_SUPERSEDED_ERROR
+                    locked.save(update_fields=[
+                        "state", "stage", "progress_percent", "error_code", "updated_at",
+                    ])
+                return "blocked"
             if (
                 locked.revision != receipt["revision"]
                 or locked.lesson_id != parent.lesson_id
@@ -715,6 +836,10 @@ def _backup_and_publish_live_outputs_locked(processing_job_id: int) -> str:
         stage, code = _backup_blocker_identity(exc)
         _set_live_backup_blocker(parent.pk, stage, code)
         return "blocked"
+    publish_complete_revision = _session_complete_revision(parent.session_id)
+    if parent.revision < publish_complete_revision:
+        supersede_stale_live_processing_job(parent.pk, publish_complete_revision)
+        return "blocked"
     try:
         publish_live_lesson(children[0].pk)
         published = LiveLectureProcessingJob.objects.filter(pk=parent.pk).first()
@@ -734,6 +859,11 @@ def _backup_and_publish_live_outputs_locked(processing_job_id: int) -> str:
         code = getattr(exc, "code", "") if isinstance(exc, LiveProcessingError) else ""
         if not isinstance(code, str) or not re.fullmatch(r"[a-z0-9_]{1,80}", code):
             code = "live_publication_failed"
+        if code == LIVE_SUPERSEDED_ERROR:
+            supersede_stale_live_processing_job(
+                parent.pk, _session_complete_revision(parent.session_id),
+            )
+            return "blocked"
         if code in {"publish_failed", "attachment_failed"}:
             code = "live_publication_failed"
         _set_live_backup_blocker(parent.pk, "publication_failed", code)
@@ -775,6 +905,7 @@ def ensure_live_processing_job(session: LiveLectureSession) -> LiveLectureProces
             "part_ids": list(session.schedule.intended_parts or []),
         },
     )
+    supersede_stale_live_processing_jobs(session.session_id, session.complete_revision)
     schedule = session.schedule
     preserve_states = [
         LiveLectureProcessingJob.State.PUBLISHED,
@@ -926,12 +1057,34 @@ def _media_sources(session: LiveLectureSession, job: LiveLectureProcessingJob):
             ),
         ))
         previous_generation = fragment.generation
-    repairs = LiveLectureSourceRequest.objects.filter(
+    repairs_by_interval = {}
+    current_repairs = []
+    for repair in LiveLectureSourceRequest.objects.filter(
         session=session,
-        revision=job.revision,
+        revision__lte=job.revision,
         source_kind=LiveLectureSourceRequest.SourceKind.MUXED_REPAIR,
         state=LiveLectureSourceRequest.State.RECEIVED,
-    ).order_by("start_ms", "request_id")
+    ).order_by("start_ms", "end_ms", "revision", "pk"):
+        key = (repair.start_ms, repair.end_ms)
+        if repair.revision == job.revision:
+            current_repairs.append(repair)
+        existing = repairs_by_interval.get(key)
+        if existing is None or repair.revision >= existing.revision:
+            repairs_by_interval[key] = repair
+    fragment_ranges = [(fragment.start_ms, fragment.end_ms) for fragment in fragments]
+    current_ranges = [(repair.start_ms, repair.end_ms) for repair in current_repairs]
+    repairs = []
+    for repair in sorted(
+        repairs_by_interval.values(),
+        key=lambda item: (item.start_ms, item.request_id),
+    ):
+        if repair.revision < job.revision:
+            start_ms, end_ms = repair.start_ms, repair.end_ms
+            if any(start_ms < end and start < end_ms for start, end in fragment_ranges):
+                continue
+            if any(start_ms < end and start < end_ms for start, end in current_ranges):
+                continue
+        repairs.append(repair)
     for repair in repairs:
         metadata = repair.received_metadata or {}
         path = _repair_storage_path(session.session_id, repair.request_id)
@@ -1078,13 +1231,27 @@ def _process_live_lecture_revision_locked(session_id: str, revision: int, owner_
         ).filter(session_id=session_id, revision=revision).first()
         if job is None:
             return {"status": "ignored", "session_id": session_id, "revision": revision}
+        session = job.session
+        if job.revision < session.complete_revision:
+            if job.state != LiveLectureProcessingJob.State.PUBLISHED:
+                job.state = LiveLectureProcessingJob.State.FAILED
+                job.stage = LIVE_SUPERSEDED_STAGE
+                job.progress_percent = None
+                job.error_code = LIVE_SUPERSEDED_ERROR
+                job.save(update_fields=[
+                    "state", "stage", "progress_percent", "error_code", "updated_at",
+                ])
+                return {
+                    "status": "failed", "reason": LIVE_SUPERSEDED_ERROR,
+                    "session_id": session_id, "revision": revision,
+                }
+            return {"status": "ignored", "session_id": session_id, "revision": revision}
         if job.state == LiveLectureProcessingJob.State.PROCESSING:
             if job.media_jobs.exists():
                 return {"status": "already_queued", "session_id": session_id, "revision": revision}
             return {"status": "already_processing", "session_id": session_id, "revision": revision}
         if job.state != LiveLectureProcessingJob.State.QUEUED:
             return {"status": "ignored", "session_id": session_id, "revision": revision}
-        session = job.session
         if not settings.LIVE_STREAMING_DEPLOYMENT_ENABLED:
             job.state = LiveLectureProcessingJob.State.WAITING_FOR_SOURCES
             job.stage = "deployment_gate_closed"
@@ -1314,6 +1481,23 @@ def _process_live_lecture_revision_locked(session_id: str, revision: int, owner_
             elif review_evidence["silent_audio_in_kept_range"]:
                 review_reason, review_stage = "live_silent_audio_review_required", "source_quality_review"
             if review_reason:
+                if _session_complete_revision(session.pk) > job.revision:
+                    if not LiveLectureProcessingJob.objects.filter(
+                        pk=job.pk,
+                        state=LiveLectureProcessingJob.State.PROCESSING,
+                        owner_id=owner_id,
+                    ).update(
+                        state=LiveLectureProcessingJob.State.FAILED,
+                        stage=LIVE_SUPERSEDED_STAGE,
+                        progress_percent=None,
+                        error_code=LIVE_SUPERSEDED_ERROR,
+                        updated_at=timezone.now(),
+                    ):
+                        return {"status": "ignored", "session_id": session_id, "revision": revision}
+                    return {
+                        "status": "failed", "reason": LIVE_SUPERSEDED_ERROR,
+                        "session_id": session_id, "revision": revision,
+                    }
                 if not LiveLectureProcessingJob.objects.filter(
                     pk=job.pk,
                     state=LiveLectureProcessingJob.State.PROCESSING,
@@ -1340,6 +1524,23 @@ def _process_live_lecture_revision_locked(session_id: str, revision: int, owner_
         folder = _canonical_folder(session.schedule.meeting)
         with transaction.atomic():
             locked = LiveLectureProcessingJob.objects.select_for_update().get(pk=job.pk)
+            session_complete_revision = LiveLectureSession.objects.select_for_update(
+                of=("self",),
+            ).filter(pk=session.pk).values_list("complete_revision", flat=True).first() or 0
+            if locked.revision < session_complete_revision:
+                if locked.state != LiveLectureProcessingJob.State.PUBLISHED:
+                    locked.state = LiveLectureProcessingJob.State.FAILED
+                    locked.stage = LIVE_SUPERSEDED_STAGE
+                    locked.progress_percent = None
+                    locked.error_code = LIVE_SUPERSEDED_ERROR
+                    locked.save(update_fields=[
+                        "state", "stage", "progress_percent", "error_code", "updated_at",
+                    ])
+                    return {
+                        "status": "failed", "reason": LIVE_SUPERSEDED_ERROR,
+                        "session_id": session_id, "revision": revision,
+                    }
+                return {"status": "ignored", "session_id": session_id, "revision": revision}
             if (
                 locked.state != LiveLectureProcessingJob.State.PROCESSING
                 or locked.owner_id != owner_id
@@ -1422,6 +1623,12 @@ def _process_live_lecture_revision_locked(session_id: str, revision: int, owner_
             "error_code": exc.code,
             "updated_at": now,
         }
+        if job.revision < _session_complete_revision(session.pk):
+            fields.update({
+                "state": LiveLectureProcessingJob.State.FAILED,
+                "stage": LIVE_SUPERSEDED_STAGE,
+                "error_code": LIVE_SUPERSEDED_ERROR,
+            })
         if review_evidence is not None:
             fields["review_evidence"] = review_evidence
         updated = LiveLectureProcessingJob.objects.filter(
@@ -1440,6 +1647,11 @@ def _process_live_lecture_revision_locked(session_id: str, revision: int, owner_
             "error_code": "live_processing_failed",
             "updated_at": timezone.now(),
         }
+        if job.revision < _session_complete_revision(session.pk):
+            fields.update({
+                "stage": LIVE_SUPERSEDED_STAGE,
+                "error_code": LIVE_SUPERSEDED_ERROR,
+            })
         if review_evidence is not None:
             fields["review_evidence"] = review_evidence
         LiveLectureProcessingJob.objects.filter(
@@ -1472,6 +1684,17 @@ def remote_processing_status(job: LiveLectureProcessingJob | None, session: Live
             "stage": "mapping_required" if session.complete_revision and not mapping else None,
             "progress_percent": None, "error_code": "live_mapping_required" if session.complete_revision and not mapping else None,
             "requested_sources": requested_sources, "publication_receipt": None,
+        }
+    if job.state != LiveLectureProcessingJob.State.PUBLISHED and job.revision < session.complete_revision:
+        return {
+            "revision": job.revision,
+            "job_id": str(job.job_id),
+            "state": LiveLectureProcessingJob.State.FAILED,
+            "stage": LIVE_SUPERSEDED_STAGE,
+            "progress_percent": None,
+            "error_code": LIVE_SUPERSEDED_ERROR,
+            "requested_sources": requested_sources,
+            "publication_receipt": None,
         }
     children = list(job.media_jobs.only("status", "phase", "progress", "attachment_status", "error_code"))
     state, stage, progress = job.state, job.stage or None, job.progress_percent

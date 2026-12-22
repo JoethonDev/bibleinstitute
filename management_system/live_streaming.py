@@ -48,6 +48,11 @@ MAX_COMPLETION_JSON_BYTES = 64 * 1024
 MAX_COMPLETION_DURATION_MS = 24 * 60 * 60 * 1000
 MAX_REPAIR_DURATION_MS = 30_000
 MAX_OUTSTANDING_SOURCE_REQUESTS = 16
+LIVE_SUPERSEDED_STAGE = "superseded_revision"
+LIVE_SUPERSEDED_ERROR = "live_processing_superseded_revision"
+_LIVE_FRAGMENT_FILE_RE = re.compile(r"[0-9]{4}\.ts")
+_LIVE_REPAIR_FILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}\.ts")
+_LIVE_SOURCE_FILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}\.ts")
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _PART_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,100}$")
@@ -361,13 +366,19 @@ def live_safe_to_delete_local(
         expires_at__gt=now,
     ).exists():
         return False
-    if LiveLectureProcessingJob.objects.filter(session=session).filter(
+    if LiveLectureProcessingJob.objects.filter(
+        session=session,
+        revision__gte=session.complete_revision,
+    ).filter(
         Q(state=LiveLectureProcessingJob.State.WAITING_FOR_SOURCES)
         | Q(state=LiveLectureProcessingJob.State.QUEUED)
         | Q(state=LiveLectureProcessingJob.State.PROCESSING)
     ).exists():
         return False
-    if MediaProcessingJob.objects.filter(live_processing_job__session=session).filter(
+    if MediaProcessingJob.objects.filter(
+        live_processing_job__session=session,
+        live_processing_job__revision__gte=session.complete_revision,
+    ).filter(
         Q(status=MediaProcessingStatus.QUEUED)
         | Q(status=MediaProcessingStatus.PROCESSING)
         | Q(status=MediaProcessingStatus.UPLOADING)
@@ -377,10 +388,146 @@ def live_safe_to_delete_local(
         return False
     if LiveLectureSourceRequest.objects.filter(
         session=session,
+        revision=session.complete_revision,
         state=LiveLectureSourceRequest.State.PENDING,
     ).exists():
         return False
     return True
+
+
+def _live_temp_directory(root: Path, *parts: str) -> Path | None:
+    """Return a verified existing temp directory inside ``root`` only."""
+    try:
+        root_resolved = root.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if not root_resolved.is_dir():
+        return None
+    expected = root_resolved.joinpath(*parts)
+    candidate = root.joinpath(*parts)
+    try:
+        if candidate.is_symlink():
+            return None
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if resolved != expected or not resolved.is_dir():
+        return None
+    return resolved
+
+
+def _remove_live_temp_files(directory: Path | None, pattern: re.Pattern) -> tuple[int, int, int]:
+    if directory is None:
+        return 0, 0, 0
+    deleted = 0
+    bytes_freed = 0
+    failed = 0
+    try:
+        with os.scandir(directory) as iterator:
+            entries = list(iterator)
+    except OSError:
+        return 0, 0, 1
+    for entry in entries:
+        if not pattern.fullmatch(entry.name):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                continue
+            if Path(entry.path).parent.resolve() != directory:
+                failed += 1
+                continue
+            size = entry.stat(follow_symlinks=False).st_size
+            os.unlink(entry.path)
+        except FileNotFoundError:
+            continue
+        except (OSError, RuntimeError):
+            failed += 1
+            continue
+        deleted += 1
+        bytes_freed += size
+    return deleted, bytes_freed, failed
+
+
+def _remove_live_session_temp_files(session_id) -> dict:
+    session_key = str(session_id)
+    live_root = Path(settings.LIVE_STREAM_DIR)
+    media_root = Path(settings.MEDIA_WORK_DIR)
+    targets = (
+        (_live_temp_directory(live_root, session_key), _LIVE_FRAGMENT_FILE_RE),
+        (_live_temp_directory(live_root, session_key, "repairs"), _LIVE_REPAIR_FILE_RE),
+        (_live_temp_directory(media_root, "live-source", session_key), _LIVE_SOURCE_FILE_RE),
+    )
+    files_deleted = 0
+    bytes_freed = 0
+    files_failed = 0
+    for directory, pattern in targets:
+        deleted, freed, failed = _remove_live_temp_files(directory, pattern)
+        files_deleted += deleted
+        bytes_freed += freed
+        files_failed += failed
+    return {
+        "files_deleted": files_deleted,
+        "bytes_freed": bytes_freed,
+        "files_failed": files_failed,
+    }
+
+
+def cleanup_eligible_live_session_media(session_id, *, now: datetime | None = None) -> dict:
+    """Remove one eligible session's VPS temp artifacts after locked recheck."""
+    try:
+        session_key = uuid.UUID(str(session_id))
+    except (TypeError, ValueError, AttributeError):
+        return {
+            "status": "invalid_session_id",
+            "session_id": str(session_id),
+            "files_deleted": 0,
+            "bytes_freed": 0,
+            "files_failed": 0,
+        }
+    from .live_processing import release_live_v2_lock, try_acquire_live_v2_lock
+
+    descriptor = try_acquire_live_v2_lock()
+    if descriptor is None:
+        return {
+            "status": "deferred",
+            "session_id": str(session_key),
+            "files_deleted": 0,
+            "bytes_freed": 0,
+            "files_failed": 0,
+        }
+    try:
+        with transaction.atomic():
+            session = LiveLectureSession.objects.select_for_update(of=("self",)).select_related(
+                "schedule__meeting__course_offering__academic_year_level__academic_year",
+                "schedule__lesson",
+            ).filter(session_id=session_key).first()
+            if session is None:
+                return {
+                    "status": "missing",
+                    "session_id": str(session_key),
+                    "files_deleted": 0,
+                    "bytes_freed": 0,
+                    "files_failed": 0,
+                }
+            job = LiveLectureProcessingJob.objects.select_related("lesson").filter(
+                session=session,
+                revision=session.complete_revision,
+            ).first()
+            if not live_safe_to_delete_local(session, job, now=now):
+                return {
+                    "status": "skipped",
+                    "session_id": str(session_key),
+                    "files_deleted": 0,
+                    "bytes_freed": 0,
+                    "files_failed": 0,
+                }
+            return {
+                "status": "cleaned",
+                "session_id": str(session_key),
+                **_remove_live_session_temp_files(session.session_id),
+            }
+    finally:
+        release_live_v2_lock(descriptor)
 
 
 def _normalize_open_payload(payload: object) -> dict:
