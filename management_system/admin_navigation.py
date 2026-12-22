@@ -279,7 +279,7 @@ ADMIN_DOMAINS: tuple[AdminDomain, ...] = (
             ),
             AdminSection(
                 key="calendar",
-                label=_("Calendar"),
+                label=_("Lecture Schedule"),
                 url_name="calendar-management",
                 icon="i-calendar",
                 capability=can_view_calendar,

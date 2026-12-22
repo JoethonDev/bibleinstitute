@@ -407,7 +407,7 @@ def student_quiz_reminder_preference(request):
         allowed_hosts={request.get_host()},
         require_https=request.is_secure(),
     ):
-        next_url = reverse("courses")
+        next_url = reverse("student-quizzes")
     return redirect(next_url)
 
 

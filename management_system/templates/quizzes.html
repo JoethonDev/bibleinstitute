@@ -12,6 +12,26 @@
         <a class="sd-btn sd-btn--gold-outline" href="{% url 'courses' %}">{% translate "My learning" %}</a>
     </div>
 
+    {% if request.user.role.role == 'student' %}
+    <div class="sd-panel-card mb-3">
+        <div class="card-body d-flex flex-wrap justify-content-between align-items-center gap-2">
+            <div>
+                <h2 class="h5 mb-1">{% translate "Exam reminders" %}</h2>
+                <p class="ps-muted-text mb-0">{% translate "We remind you on the browser and Telegram before a quiz closes if you have not taken it." %}</p>
+            </div>
+        <form method="post" action="{% url 'student-quiz-reminder-preference' %}">
+            {% csrf_token %}
+            <input type="hidden" name="next" value="{{ request.get_full_path }}">
+            <input type="hidden" name="enabled" value="{% if request.user.quiz_reminders_enabled %}0{% else %}1{% endif %}">
+            <button type="submit" class="sd-btn sd-btn--gold-outline">
+                <i class="fas fa-bell"></i>
+                {% if request.user.quiz_reminders_enabled %}{% translate "Turn off exam reminders" %}{% else %}{% translate "Turn on exam reminders" %}{% endif %}
+            </button>
+        </form>
+        </div>
+    </div>
+    {% endif %}
+
     <div class="d-flex flex-wrap gap-2 mb-3">
         {% for tab in filter_tabs %}
         <a class="sd-btn {% if tab.active %}sd-btn--gold{% else %}sd-btn--gold-outline{% endif %}" href="{{ tab.url }}"{% if tab.active %} aria-current="page"{% endif %}>{{ tab.label }} ({{ tab.count }})</a>
