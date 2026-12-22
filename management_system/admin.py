@@ -202,15 +202,16 @@ class AttendancePolicyAdmin(AdminOnlyModelAdmin):
 
 @admin.register(LiveLectureSchedule)
 class LiveLectureScheduleAdmin(AdminOnlyModelAdmin):
-    list_display = ["meeting_date", "room", "channel", "meeting"]
+    list_display = ["meeting_date", "room", "channel", "meeting", "lesson", "intended_parts"]
     list_filter = ["meeting_date", "room", "channel"]
-    search_fields = ["meeting__course_offering__course__name"]
+    search_fields = ["meeting__course_offering__course__name", "lesson__name"]
     readonly_fields = ["meeting_date", "created_at", "updated_at"]
-    raw_id_fields = ["meeting"]
+    raw_id_fields = ["meeting", "lesson"]
     list_select_related = [
         "meeting__course_offering__course",
         "meeting__academic_year_level__academic_year",
         "meeting__academic_year_level__level",
+        "lesson",
     ]
 
     def get_readonly_fields(self, request, obj=None):
@@ -246,6 +247,22 @@ class LiveLectureFragmentAdmin(AcademicContentReadOnlyAdmin):
     list_filter = ["video_origin", "audio_origin", "discontinuity"]
     search_fields = ["session__recording_session_id", "sha256"]
     list_select_related = ["session"]
+
+
+@admin.register(LiveLectureSourceRequest)
+class LiveLectureSourceRequestAdmin(AcademicContentReadOnlyAdmin):
+    list_display = ["session", "revision", "request_id", "source_kind", "state", "created_at", "resolved_at"]
+    list_filter = ["source_kind", "state", "reason"]
+    search_fields = ["session__recording_session_id", "request_id", "received_sha256"]
+    list_select_related = ["session"]
+
+
+@admin.register(LiveLectureProcessingJob)
+class LiveLectureProcessingJobAdmin(AcademicContentReadOnlyAdmin):
+    list_display = ["session", "revision", "state", "stage", "progress_percent", "updated_at"]
+    list_filter = ["state", "timing_version"]
+    search_fields = ["session__recording_session_id", "job_id", "error_code"]
+    list_select_related = ["session", "lesson"]
 
 
 @admin.register(LiveViewingSession)
