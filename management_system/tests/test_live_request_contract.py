@@ -1,4 +1,4 @@
-"""Pure contract checks for bounded recorder source requests."""
+"""Contract checks for bounded recorder source requests."""
 
 from types import SimpleNamespace
 from uuid import UUID
