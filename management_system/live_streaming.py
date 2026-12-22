@@ -25,7 +25,6 @@ from django.utils import timezone
 from .models import (
     LiveLectureAttendanceEvidence,
     LiveLectureFragment,
-    LiveLectureProcessingJob,
     LiveLectureSchedule,
     LiveLectureSession,
     LiveLectureSourceRequest,
@@ -273,7 +272,7 @@ def _expected_ranges(session: LiveLectureSession) -> list[list[int]]:
     return [[0, session.committed_ranges[-1][1]]]
 
 
-def live_status(session: LiveLectureSession) -> dict:
+def live_status(session: LiveLectureSession, operation_receipt: dict | None = None) -> dict:
     committed = session.committed_ranges or []
     requested_sources = []
     if session.complete_revision:
@@ -296,41 +295,10 @@ def live_status(session: LiveLectureSession) -> dict:
                 state=LiveLectureSourceRequest.State.PENDING,
             ).order_by("created_at", "pk")[:MAX_OUTSTANDING_SOURCE_REQUESTS]
         ]
-    processing = LiveLectureProcessingJob.objects.filter(
-        session=session,
-        revision=max(session.complete_revision, 1),
-    ).first()
-    if processing is not None:
-        remote_processing = {
-            "revision": processing.revision,
-            "job_id": str(processing.job_id),
-            "state": processing.state,
-            "stage": processing.stage or None,
-            "progress_percent": processing.progress_percent,
-            "requested_sources": requested_sources,
-            "publication_receipt": processing.publication_receipt,
-        }
-    else:
-        mapping_ready = bool(
-            session.complete_revision
-            and session.schedule.lesson_id
-            and session.schedule.intended_parts
-        )
-        remote_processing = {
-            "revision": max(session.complete_revision, 1),
-            "job_id": None,
-            "state": (
-                LiveLectureProcessingJob.State.WAITING_FOR_SOURCES
-                if requested_sources
-                else LiveLectureProcessingJob.State.REVIEW_REQUIRED
-                if session.complete_revision and not mapping_ready
-                else LiveLectureProcessingJob.State.WAITING_FOR_SOURCES
-            ),
-            "stage": "mapping_required" if session.complete_revision and not mapping_ready else None,
-            "progress_percent": None,
-            "requested_sources": requested_sources,
-            "publication_receipt": None,
-        }
+    from .live_processing import ensure_live_processing_job, remote_processing_status
+
+    processing = ensure_live_processing_job(session) if session.complete_revision else None
+    remote_processing = remote_processing_status(processing, session, requested_sources)
     return {
         "version": 1,
         "session_id": str(session.session_id),
@@ -344,7 +312,7 @@ def live_status(session: LiveLectureSession) -> dict:
         # all be verified before an upstream spool can be removed.
         "safe_to_delete_local": False,
         "remote_processing": remote_processing,
-        "operation_receipt": None,
+        "operation_receipt": operation_receipt,
     }
 
 
@@ -529,7 +497,12 @@ def _normalize_live_repair_metadata(
     digest = metadata["sha256"]
     if size_bytes != body_size or not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
         _fail("invalid_repair_metadata")
-    if metadata["video_origin"] not in {"camera", "black"} or metadata["audio_origin"] not in {"m-track", "silence", "missing"}:
+    if (
+        not isinstance(metadata["video_origin"], str)
+        or metadata["video_origin"] not in {"camera", "black"}
+        or not isinstance(metadata["audio_origin"], str)
+        or metadata["audio_origin"] not in {"m-track", "silence", "missing"}
+    ):
         _fail("invalid_repair_metadata")
     provenance_records = _normalize_repair_provenance([metadata["provenance"]])
     request = LiveLectureSourceRequest.objects.filter(
@@ -628,7 +601,7 @@ def mark_live_source_unavailable(session_id: uuid.UUID, request_id: str, payload
         _fail("invalid_source_unavailable")
     revision = _integer(payload["revision"], minimum=1, maximum=2_147_483_647, code="invalid_source_unavailable")
     reason = payload["reason"]
-    if reason not in {"source_missing", "source_corrupt", "recovery_not_permitted"}:
+    if not isinstance(reason, str) or reason not in {"source_missing", "source_corrupt", "recovery_not_permitted"}:
         _fail("invalid_source_unavailable")
     with transaction.atomic():
         request = LiveLectureSourceRequest.objects.select_for_update().select_related("session").filter(
@@ -1221,6 +1194,8 @@ def complete_live_session(session_id: uuid.UUID, payload: object) -> LiveLecture
             manifest["actual_duration_ms"] - session.actual_elapsed_ms
         ) > 1000:
             _fail("invalid_completion")
+        if session.schedule.intended_parts and manifest["intended_parts"] != session.schedule.intended_parts:
+            _fail("completion_parts_conflict", 409)
         revision = manifest["revision"]
         if revision == session.complete_revision and manifest == session.complete_manifest:
             return session
