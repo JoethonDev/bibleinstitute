@@ -200,22 +200,6 @@ class AttendancePolicyAdmin(AdminOnlyModelAdmin):
         return False
 
 
-@admin.register(LiveStreamingSettings)
-class LiveStreamingSettingsAdmin(AdminOnlyModelAdmin):
-    list_display = ["singleton", "is_enabled", "updated_at", "updated_by"]
-    readonly_fields = ["updated_at", "updated_by"]
-
-    def has_add_permission(self, request):
-        return _is_admin_user(request) and not LiveStreamingSettings.objects.exists()
-
-    def has_delete_permission(self, request, obj=None):
-        return False
-
-    def save_model(self, request, obj, form, change):
-        obj.updated_by = request.user
-        super().save_model(request, obj, form, change)
-
-
 @admin.register(LiveLectureSchedule)
 class LiveLectureScheduleAdmin(AdminOnlyModelAdmin):
     list_display = ["meeting_date", "room", "channel", "meeting"]
