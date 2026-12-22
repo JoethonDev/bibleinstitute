@@ -12,6 +12,7 @@ from urllib.parse import urlencode
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from django.urls import reverse
 
@@ -60,6 +61,12 @@ def _merge_ranges(ranges: list[list[int]]) -> list[list[int]]:
 
 def _range_size(ranges: list[list[int]]) -> int:
     return sum(end - start for start, end in ranges)
+
+
+def _heartbeat_credit_ms(active_ms: int, elapsed_ms: int) -> int:
+    """Cap client playback time by measured server elapsed time and cadence."""
+    server_elapsed_ms = max(0, min(LIVE_HEARTBEAT_MS, elapsed_ms))
+    return min(active_ms, server_elapsed_ms)
 
 
 def _contains_ranges(available: list[list[int]], requested: list[list[int]]) -> bool:
@@ -189,7 +196,7 @@ def start_live_viewing_session(
         # constraint is a second guard for concurrent login/device requests.
         User.objects.select_for_update().get(pk=user.pk)
         lecture_session = (
-            LiveLectureSession.objects.select_for_update()
+            LiveLectureSession.objects.select_for_update(of=("self",))
             .select_related("schedule__meeting__course_offering__academic_year_level__academic_year")
             .get(session_id=lecture_session.session_id)
         )
@@ -384,7 +391,7 @@ def apply_live_heartbeat(user, payload: object) -> dict:
     view = _view_session(user, viewer_session_id, token, check_access=False)
     with transaction.atomic():
         # Match start/stop lock order: lecture session, viewer lease, evidence.
-        lecture_session = LiveLectureSession.objects.select_for_update().select_related(
+        lecture_session = LiveLectureSession.objects.select_for_update(of=("self",)).select_related(
             "schedule__meeting__course_offering__academic_year_level__academic_year",
         ).get(pk=view.lecture_session_id)
         view = LiveViewingSession.objects.select_for_update().get(pk=view.pk)
@@ -401,7 +408,7 @@ def apply_live_heartbeat(user, payload: object) -> dict:
             _fail("heartbeat_sequence_conflict", 409)
 
         elapsed_ms = max(0, min(LIVE_HEARTBEAT_MS, int((now - view.last_heartbeat).total_seconds() * 1000)))
-        credited_ms = min(active_ms, elapsed_ms)
+        credited_ms = _heartbeat_credit_ms(active_ms, elapsed_ms)
         if _range_size(ranges) > credited_ms:
             _fail("invalid_live_heartbeat")
 
@@ -415,9 +422,14 @@ def apply_live_heartbeat(user, payload: object) -> dict:
                 lecture_session=view.lecture_session,
             )
         if ranges:
+            requested_media = Q()
+            for start, end in ranges:
+                requested_media |= Q(start_ms__lt=end, end_ms__gt=start)
             available = _merge_ranges([
                 [start, end]
-                for start, end in view.lecture_session.fragments.values_list("start_ms", "end_ms")
+                for start, end in LiveLectureFragment.objects.filter(
+                    session_id=view.lecture_session_id,
+                ).filter(requested_media).order_by("start_ms").values_list("start_ms", "end_ms")
             ])
             if not _contains_ranges(available, ranges):
                 _fail("live_media_range_unavailable", 409)
