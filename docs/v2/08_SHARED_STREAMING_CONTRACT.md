@@ -1,24 +1,24 @@
 # V2 shared streaming integration contract — implementation baseline
 
-Status: agreed API v1 request/response contract. Keep this document identical in both repositories. Runtime implementation and end-to-end verification remain pending; this specification does not claim the live API is deployed.
+Status: approved behavior, proposed API v1 field names and route layout. Both repositories must keep this document identical. Validate against actual existing code before adopting routes; agree any necessary changes and update both copies together. No live API exists merely because it is specified here.
 
 ## Sources and scope
 - Recorder: JoethonDev/lecture-automation, feature/lecture-automation-v2; production code baseline main @ 5f696f57e028bbf3166a531995148eba092ca860. All planning decisions in 00 and 06_LIVE_STREAMING.md.
-- LMS: JoethonDev/bibleinstitute, feature/lecture-automation-v2 based on integrated development codex/lms-expansion-aligned @ 3cebbc95 (3cebbc95d0b86e7cb09478379ba57273eb105a2d). Default root is older. Existing automation URL root is /api/automation/ (learning_platform/urls.py). Existing upload/publish routes stay intact. The existing calendar maps a date to an offering but does not map rooms/cameras; a local-admin schedule assignment must bind each meeting to a room and camera channel before recorder open is accepted. A single local-admin global enable switch defaults off.
+- LMS: JoethonDev/bibleinstitute, feature/lecture-automation-v2 based on integrated development codex/lms-expansion-aligned @ 3cebbc95 (3cebbc95d0b86e7cb09478379ba57273eb105a2d). Default root is older. Existing automation URL root is /api/automation/ (learning_platform/urls.py). Existing upload/publish routes stay intact.
 - Single static H.264 native 720p, 12 FPS, 1024 kbps video + 128 kbps mono AAC per room; no DVR audio. 30s local archive files, 6s target MPEG-TS HLS fragments. Audio archive is immutable. one global enable switch controlled by local admin, no additional per-room enable flag. Student active live access ends at actual terminal local stop; no grace. Final transport and archive repair can continue after stop.
 
 ## Logical endpoints — suggested concrete v1 names
 
 | Method and path | Meaning |
 |---|---|
-| POST /api/automation/live/sessions/ | Idempotent open/resume of a scheduled room lecture: 201 new, 200 exact retry. |
-| PUT /api/automation/live/sessions/{session_id}/segments/{sequence}/ | One closed live media fragment: 201 new durable write, 200 exact retry. |
-| GET /api/automation/live/sessions/{session_id}/status/ | Recorder-initiated pull of committed/missing sequence ranges, close and processing state; returns the status fixture below. Required source requests and final publication receipt are additive proposal pending agreement in 09. |
-| POST /api/automation/live/sessions/{session_id}/deadline/ | Persist the next effective deadline version, extending by at most 15 minutes. |
-| POST /api/automation/live/sessions/{session_id}/stop/ | Persist terminal capture stop independently of pending media; closes student live access when observed. |
-| POST /api/automation/live/sessions/{session_id}/complete/ | Persist the final expected manifest and actual coverage, including source gaps, transport gaps and repair provenance. |
+| POST /api/automation/live/sessions/ | Idempotent open or resume same room lecture |
+| PUT /api/automation/live/sessions/{session_id}/segments/{sequence}/ | One closed live media fragment; checksum and durable write confirmation |
+| GET /api/automation/live/sessions/{session_id}/status/ | Committed sequence ranges, missing/invalid ranges, close/processing/publication state |
+| POST /api/automation/live/sessions/{session_id}/deadline/ | Persist changed effective recording deadline (15 min extension), idempotent version |
+| POST /api/automation/live/sessions/{session_id}/stop/ | Terminal capture stop, independent of pending media; closes student live access |
+| POST /api/automation/live/sessions/{session_id}/complete/ | Final expected manifest and actual coverage, including reconciled repair artifacts |
 
-Every session route returns the same JSON status object shown below on success. `session_id` is the server-assigned UUID returned by open. Existing automation errors remain `{"error_code":"..."}`. Invalid input returns 400, unauthenticated requests 401, identity/sequence/version conflicts 409, and retryable disk pressure 503 with `Retry-After: 5`. Reuse the configured X-Key credential only for recorder ingest; no student token is accepted for ingest. Authentication is separate from student playback authorization. Limit requests to the admin-configured meeting, room and camera mapping and safe media/path constraints. Never log the secret or signed media URLs.
+These routes are a design proposal, not discoveries. Reuse existing X-Key automation secret after verifying correct scope; no student token for ingest. Authentication is separate from student playback authorization. Limit requests to authorized lecture mappings and safe configured media/path constraints. Never log secret or signed media URLs.
 
 ## Shared identity and timeline
 
@@ -40,13 +40,11 @@ Example open request (illustrative IDs and times):
   "audio": {"codec": "aac", "channels": 1, "bitrate_kbps": 128}
 }
 ```
-Use the existing LMS scheduling/calendar meeting and offering IDs instead of inventing offering identity. The local-admin schedule row binds that meeting to its room and source channel; the recorder's `room`, `channel`, `offering_id` and Cairo-local meeting date must all match it. The global setting must be enabled before a new capture is opened; disabling it applies to future opens and does not silently stop an active capture. Return stable session identity, committed ranges and accepted deadline version. Same identity and immutable metadata => same result. Conflict => explicit validation error. Do not use DVR ch 5 as authorization for a third lecture.
-
-Session control bodies are strict JSON objects. Deadline: `{"version":2,"effective_stop_utc":"2026-12-22T19:45:00Z"}`; open returns accepted version 1, each new version increments by one, and an exact retry is idempotent. Terminal stop: `{"version":1,"reason":"scheduled","actual_stop_utc":"2026-12-22T19:30:00Z","actual_elapsed_ms":13500000}`. `reason` is `scheduled` or `manual`; a conflicting second stop is rejected. Completion: `{"version":1,"revision":1,"expected_sequence_ranges":[[0,149]],"actual_duration_ms":900000,"source_gap_ranges_ms":[],"transport_gap_ranges_ms":[],"repair_provenance":[],"intended_parts":["part-1"]}`. Sequence ranges are sorted, inclusive and non-overlapping; media-time gap ranges are sorted half-open `[start_ms,end_ms)` intervals. `repair_provenance` is a bounded array of source records and `intended_parts` contains one or two stable part IDs. A later completion may add a revision after repair; a retry of the current revision must have identical normalized JSON.
+Use the existing LMS scheduling/calendar mapping and IDs instead of inventing offering identity. Return stable session identity, committed ranges and accepted deadline version. Same identity and immutable metadata => same result. Conflict => explicit validation error. Do not use DVR ch 5 as authorization for a third lecture.
 
 ## Fragment transfer fixture
 
-Every binary PUT has one compact UTF-8 JSON object in `X-Fragment-Metadata`; the encoded header is at most 2048 bytes. Do not send an array or a second body envelope: the request body is only the closed MPEG-TS bytes and `Content-Type` is exactly `video/mp2t`. SHA-256 is over those exact bytes. The server stores the exact normalized metadata object with the durable fragment receipt. Metadata fixture:
+Proposed binary PUT with metadata in bounded request headers or agreed envelope; choose one representation in both implementations. Content-Type video/mp2t; SHA-256 of exact bytes. Metadata fixture:
 ```json
 {
   "version": 1,
@@ -63,7 +61,7 @@ Every binary PUT has one compact UTF-8 JSON object in `X-Fragment-Metadata`; the
   "discontinuity": false
 }
 ```
-Use source labels to distinguish generated black/silence from actual media: `video_origin` is `camera` or `black`; `audio_origin` is `m-track`, `silence` or `missing`. Duration is 1,000-15,000 ms (6 seconds is the target); timestamps and sequence start at zero, and sequence is below 6,000 per session. The payload size must match the actual body and SHA-256. Enforce the byte bound from actual body size and duration: at most `min(8,388,608, ceil(3 * 1,152,000 * duration_ms / 8,000 + 262,144))`; the factor covers bounded keyframe/mux bursts over the approved 1,152 kbps combined stream target. Do not use the example size as the limit. Validate MPEG-TS decodability, duration, keyframe/codec and channel identity before live publication. Conflicting duplicate sequence/metadata/hash must not overwrite acknowledged media. Write to a temporary file on the persistent target filesystem, verify, fsync, atomically rename and durably commit metadata; reconcile orphan files/pending rows and lost ACK on restart. ACK means the exact content is durable and verified.
+Use source labels to distinguish generated black/silence from actual media. Payload size above is only example; max enforced using measured bitrate, real fragment duration + bounded margin. Never use example size as size limit. Validate media decodability, duration, keyframe/codec and channel identity. Conflicting duplicate ID/hash must not overwrite acknowledged media. Temporary file on target filesystem, verify then atomic rename and durable metadata commit; reconcile orphan file/pending rows and lost ACK on restart. ACK means persisted verified content.
 
 Example status response:
 ```json
@@ -79,13 +77,13 @@ Example status response:
   "safe_to_delete_local": false
 }
 ```
-Sequence ranges inclusive; media time ranges half-open. The error envelope is the existing LMS `{"error_code":"..."}` convention. Matching sequence/metadata/hash is idempotent success; conflicting identity or checksum is explicit validation/conflict; insufficient disk is retryable and includes `Retry-After: 5`; unauthorized/invalid input must not enter endless network retry. Retry transient delivery immediately then every 5 seconds, oldest missing first per room, one upload in flight per room and fair sharing. Local capture and protected archive must never wait for transport. At local <10 GiB, live remains enabled using bounded 120-second/byte-capped RAM; normal release on durable ACK, oldest queued unacknowledged eviction only on overflow with exact gap evidence. See 09.
+Sequence ranges inclusive; media time ranges half-open. Agree error envelope with existing API conventions. Matching sequence/metadata/hash is idempotent success; conflicting identity or checksum is explicit validation/conflict; insufficient disk is retryable; unauthorized/invalid input must not enter endless network retry. Retry transient delivery immediately then every 5 seconds, oldest missing first per room, one upload in flight per room and fair sharing. Local capture and protected archive must never wait for transport.
 
 ## Stop and completion are different
 
 Persist deadline version and terminal local stop (reason, actual UTC and elapsed ms), send independently of bulk media; retry control event when offline. VPS denies live manifest/segment/progress after terminal stop; player displays “Live lecture ended. Please wait for the recording.” Use persisted deadline on lost stop message, reconcile accepted extensions and actual stop on reconnect. Temporary camera or M-Track failure is not terminal; Windows recovery resumes same planned lecture. No post-stop attendance credit; reject stale player progress and reconcile delayed end notification against actual close. Already buffered bytes cannot be recalled. Backfill remaining media for recording only.
 
-Complete manifest declares expected fragments and exact missing intervals, source gap versus transport gap, actual duration, repair provenance, revision and intended parts. Never silently omit missing audio, or make a generated placeholder count as actual captured source. Use verified original-quality fragments for deterministic processing on the VPS; PC polls status, uploads only missing/requested original or repair media, or reports unavailable; when no source requested it waits for remote processing. VPS never calls the PC. Local Uploaded only from verified full publication receipt, not ingest ACK. See 09 for proposed additive status/receipt and media-request contract. Separate review hold for black replacement and both audio sources missing. No publication until all intended parts are verified and review holds cleared. Failed downstream jobs wait for operator retry. Corrections use existing confirmed new upload. Confirm R2, academic backup, publication and reference eligibility before cleanup; VPS temp +24h after all gates, local unused raw +24h, used raw manual, original audio manual only.
+Complete manifest declares expected fragments and exact missing intervals, source gap versus transport gap, actual duration, repair provenance, revision and intended parts. Never silently omit missing audio, or make a generated placeholder count as actual captured source. Use verified original-quality fragments for deterministic processing; transfer only necessary missing original/repair media, not duplicate full video. Separate review hold for black replacement and both audio sources missing. No publication until all intended parts are verified and review holds cleared. Failed downstream jobs wait for operator retry. Corrections use existing confirmed new upload. Confirm R2, academic backup, publication and reference eligibility before cleanup; VPS temp +24h after all gates, local unused raw +24h, used raw manual, original audio manual only.
 
 ## Student-side contract
 
@@ -103,13 +101,3 @@ Use existing Django enrollment and access checks; Nginx protected static manifes
 8. Test under both disk guards and real 100–200 viewer load (250 stress). One VPS processing job, defer under pressure. Test one full-length two-room rehearsal with faults and rollback.
 
 Before implementing, both models should review existing source/routes/tests and agree any adjustments to the proposed fixtures. Record commands and actual observed outcomes. Do not deploy or mutate production until explicit approval.
-
-
-## Latest approved lifecycle update (2026-12-22)
-
-[09_RAM_FALLBACK_AND_REMOTE_PROCESSING.md](09_RAM_FALLBACK_AND_REMOTE_PROCESSING.md) is normative for independent local-video saving, bounded 120-second/byte-capped RAM fallback, durable ACK, VPS disk-pressure rejection, recorder-initiated status/repair requests, VPS-only deterministic processing for V2 sessions and terminal Uploaded receipts. Its requirements supersede older disk-shedding and local-processing wording. Runtime implementation and validation remain pending.
-
-
-## Capture-synchronized source and local recovery (approved clarification)
-
-Normal ingress media is already muxed and synchronized at the PC (correct room camera plus M-Track channel). The VPS validates, orders and concatenates/remuxes on the original capture timeline; extract embedded audio only for deterministic analysis, cut both tracks together and publish. Do not run routine A/V combine, synchronization or a second independent audio upload. Exceptional raw DVR/FLAC gap repair uses verified existing timing only where required, preferably on the recorder, and submits a separately identified validated muxed repair. The PC retains its local original muxed A/V archive and immutable FLAC while storage permits, independent of transport buffer ACK; source retention and low-disk exception are in 09 section 6. Recover VPS gaps from local exact fragments or muxed archive first, then eligible DVR/FLAC repair; do not overwrite acknowledged sequence bytes with a different source. No new endpoint or schema is established by this clarification.
