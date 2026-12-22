@@ -161,6 +161,19 @@ def _playlist_window(
     return fragments, first_sequence
 
 
+def _resume_offset_ms(fragments: list[LiveLectureFragment], position_ms: int) -> int:
+    """Translate a capture-time cursor into HLS playlist time across gaps."""
+    offset_ms = 0
+    for fragment in fragments:
+        if fragment.start_ms <= position_ms < fragment.end_ms:
+            return offset_ms + position_ms - fragment.start_ms
+        if fragment.end_ms <= position_ms:
+            offset_ms += fragment.duration_ms
+        else:
+            _fail("live_waiting_for_media", 503)
+    _fail("live_waiting_for_media", 503)
+
+
 def start_live_viewing_session(
     user,
     lecture_session: LiveLectureSession,
@@ -297,18 +310,7 @@ def build_live_playlist(user, lecture_session_id, viewer_session_id: str, token:
         f"#EXT-X-MEDIA-SEQUENCE:{first_sequence}",
     ]
     if resume_position is not None and fragments:
-        resume_offset_ms = 0
-        for fragment in fragments:
-            if fragment.start_ms <= resume_position < fragment.end_ms:
-                resume_offset_ms += resume_position - fragment.start_ms
-                break
-            if fragment.end_ms <= resume_position:
-                resume_offset_ms += fragment.duration_ms
-            else:
-                _fail("live_waiting_for_media", 503)
-        else:
-            _fail("live_waiting_for_media", 503)
-        resume_offset = resume_offset_ms / 1000.0
+        resume_offset = _resume_offset_ms(fragments, resume_position) / 1000.0
         lines.append(f"#EXT-X-START:TIME-OFFSET={resume_offset:.3f},PRECISE=YES")
     for fragment in fragments:
         if fragment.discontinuity:
