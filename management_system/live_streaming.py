@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import fcntl
 import json
 import math
 import os
 import re
 import shutil
+import stat
+import subprocess
 import tempfile
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone as datetime_timezone
+from fractions import Fraction
 from pathlib import Path
 
 from django.conf import settings
@@ -22,7 +27,6 @@ from .models import (
     LiveLectureFragment,
     LiveLectureSchedule,
     LiveLectureSession,
-    LiveStreamingSettings,
     PublicationStatus,
 )
 
@@ -42,14 +46,15 @@ _PART_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,100}$")
 class LiveLectureError(Exception):
     """A safe machine-readable live-ingest rejection."""
 
-    def __init__(self, error_code: str, status: int = 400):
+    def __init__(self, error_code: str, status: int = 400, reason: str | None = None):
         super().__init__(error_code)
         self.error_code = error_code
         self.status = status
+        self.reason = reason
 
 
-def _fail(code: str, status: int = 400) -> None:
-    raise LiveLectureError(code, status)
+def _fail(code: str, status: int = 400, *, reason: str | None = None) -> None:
+    raise LiveLectureError(code, status, reason=reason)
 
 
 def _integer(value, *, minimum: int, maximum: int, code: str) -> int:
@@ -305,10 +310,6 @@ def open_live_session(payload: object) -> tuple[LiveLectureSession, bool]:
                 _fail("session_conflict", 409)
             return existing, False
 
-        settings_row = LiveStreamingSettings.objects.select_for_update().filter(singleton="default").first()
-        if settings_row is None or not settings_row.is_enabled:
-            _fail("live_streaming_disabled", 503)
-
         scheduled_start = _utc_datetime(normalized["scheduled_start_utc"], code="invalid_session")
         meeting_date = timezone.localdate(scheduled_start)
         schedule = LiveLectureSchedule.objects.select_for_update().select_related(
@@ -423,7 +424,105 @@ def _stored_file_matches(path: Path, *, size_bytes: int, digest: str) -> bool:
         return False
 
 
-def _write_fragment(path: Path, body: bytes) -> None:
+def _validate_fragment_transport_stream(path: Path, metadata: dict) -> None:
+    command = [
+        settings.FFPROBE_BINARY,
+        "-v", "error",
+        "-print_format", "json",
+        "-show_format",
+        "-show_streams",
+        "-show_frames",
+        "-show_entries",
+        "format=duration:stream=index,codec_type,codec_name,width,height,channels,avg_frame_rate:frame=media_type,key_frame",
+        "-err_detect", "crccheck+explode",
+        "-i", str(path),
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LiveLectureError(
+            "live_media_validation_unavailable", 503, "ffprobe_unavailable_or_timed_out",
+        ) from exc
+    if result.returncode or result.stderr.strip():
+        _fail("invalid_fragment_media", 400, reason="ffprobe_rejected_transport_stream")
+    try:
+        probe = json.loads(result.stdout)
+        streams = probe.get("streams") or []
+        format_duration = float((probe.get("format") or {}).get("duration") or 0)
+        frames = probe.get("frames") or []
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise LiveLectureError("invalid_fragment_media", 400, "ffprobe_result_invalid") from exc
+
+    videos = [stream for stream in streams if stream.get("codec_type") == "video"]
+    audios = [stream for stream in streams if stream.get("codec_type") == "audio"]
+    if len(videos) != 1:
+        _fail("invalid_fragment_media", 400, reason="video_stream_count_invalid")
+    video = videos[0]
+    try:
+        frame_rate = float(Fraction(video.get("avg_frame_rate", "0/1")))
+    except (TypeError, ValueError, ZeroDivisionError):
+        frame_rate = 0
+    if (
+        video.get("codec_name") != "h264"
+        or video.get("width") != 1280
+        or video.get("height") != 720
+        or not 11.5 <= frame_rate <= 12.5
+    ):
+        _fail("invalid_fragment_media", 400, reason="video_profile_mismatch")
+
+    first_video_frame = next(
+        (frame for frame in frames if frame.get("media_type") == "video"),
+        None,
+    )
+    if first_video_frame is None or first_video_frame.get("key_frame") != 1:
+        _fail("invalid_fragment_media", 400, reason="first_video_frame_not_keyframe")
+    video_frame_count = sum(frame.get("media_type") == "video" for frame in frames)
+    expected_video_frames = round(metadata["duration_ms"] * 12 / 1000)
+    if video_frame_count != expected_video_frames:
+        _fail("invalid_fragment_media", 400, reason="video_frame_count_mismatch")
+
+    if len(audios) > 1 or (metadata["audio_origin"] != "missing" and len(audios) != 1):
+        _fail("invalid_fragment_media", 400, reason="audio_stream_count_invalid")
+    if audios and (audios[0].get("codec_name") != "aac" or audios[0].get("channels") != 1):
+        _fail("invalid_fragment_media", 400, reason="audio_profile_mismatch")
+
+    measured_duration_ms = round(format_duration * 1000)
+    if measured_duration_ms <= 0 or abs(measured_duration_ms - metadata["duration_ms"]) > 1000:
+        _fail("invalid_fragment_media", 400, reason="fragment_duration_mismatch")
+
+
+@contextmanager
+def _storage_write_lock(root: Path):
+    """Serialize durable writes and free-space reservations across app workers."""
+    lock_path = root / ".ingest.lock"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = None
+    try:
+        descriptor = os.open(lock_path, flags, 0o600)
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError("storage lock is not a regular file")
+        os.fchmod(descriptor, 0o600)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+    except OSError as exc:
+        if descriptor is not None:
+            os.close(descriptor)
+        raise LiveLectureError("live_storage_unavailable", 503, "storage_lock_failed") from exc
+    try:
+        yield
+    finally:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(descriptor)
+
+
+def _prepare_fragment(path: Path, body: bytes) -> Path:
     try:
         free_bytes = shutil.disk_usage(path.parent.parent).free
     except OSError as exc:
@@ -440,6 +539,18 @@ def _write_fragment(path: Path, body: bytes) -> None:
             output.write(body)
             output.flush()
             os.fsync(output.fileno())
+        return temporary
+    except OSError as exc:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise LiveLectureError("live_storage_unavailable", 503) from exc
+
+
+def _commit_fragment_file(temporary: Path, path: Path) -> None:
+    try:
         os.replace(temporary, path)
         directory_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
@@ -447,11 +558,10 @@ def _write_fragment(path: Path, body: bytes) -> None:
         finally:
             os.close(directory_fd)
     except OSError as exc:
-        if temporary is not None:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise LiveLectureError("live_storage_unavailable", 503) from exc
 
 
@@ -498,86 +608,166 @@ def _refresh_attendance_state(session: LiveLectureSession) -> None:
     session.attendance_evidence.exclude(status=status).update(status=status)
 
 
+def _clip_attendance_at_stop(session: LiveLectureSession, elapsed_ms: int) -> None:
+    """Remove any reported future intervals once the local terminal time is known."""
+    for evidence in session.attendance_evidence.select_for_update().order_by("pk"):
+        original = evidence.watched_ranges_ms or []
+        clipped = [
+            [start, min(end, elapsed_ms)]
+            for start, end in original
+            if start < elapsed_ms
+        ]
+        if clipped == original and (
+            evidence.last_position_ms is None or evidence.last_position_ms <= elapsed_ms
+        ):
+            continue
+        evidence.watched_ranges_ms = clipped
+        evidence.unique_watched_ms = _range_size(clipped)
+        if evidence.last_position_ms is not None:
+            evidence.last_position_ms = min(evidence.last_position_ms, elapsed_ms)
+        evidence.status = LiveLectureAttendanceEvidence.Status.PENDING_REVIEW
+        evidence.save(update_fields=[
+            "watched_ranges_ms", "unique_watched_ms", "last_position_ms", "status", "updated_at",
+        ])
+
+
+def _validate_fragment_order(session: LiveLectureSession, sequence: int, metadata: dict) -> None:
+    if not _sequence_is_expected(session, sequence):
+        _fail("completion_manifest_conflict", 409)
+    previous = session.fragments.filter(sequence__lt=sequence).order_by("-sequence").values("end_ms").first()
+    following = session.fragments.filter(sequence__gt=sequence).order_by("sequence").values("start_ms").first()
+    if (previous and metadata["start_ms"] < previous["end_ms"]) or (
+        following and metadata["end_ms"] > following["start_ms"]
+    ):
+        _fail("fragment_timeline_conflict", 409)
+
+
 def ingest_fragment(
     session_id: uuid.UUID,
     sequence: int,
     metadata: object,
     body: bytes,
 ) -> tuple[LiveLectureSession, bool]:
-    """Verify and durably accept one immutable fragment under a session lock."""
+    """Validate media, then atomically persist a receipt and immutable file."""
     if not isinstance(body, bytes) or not body:
         _fail("invalid_fragment")
     normalized = _normalize_fragment_metadata(session_id, sequence, metadata, len(body))
     actual_digest = hashlib.sha256(body).hexdigest()
     if actual_digest != normalized["sha256"]:
         _fail("fragment_checksum_mismatch")
+    root = _storage_root()
+    path = root / str(session_id) / f"{sequence:04d}.ts"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+        if path.parent.is_symlink() or not path.parent.is_dir():
+            _fail("live_storage_unavailable", 503, reason="fragment_directory_invalid")
+        path.parent.chmod(0o755)
+    except OSError as exc:
+        raise LiveLectureError("live_storage_unavailable", 503, "fragment_directory_unavailable") from exc
 
-    with transaction.atomic():
-        session = _find_session(session_id, lock=True)
-        # One settings row serializes disk-reserve checks and fragment writes
-        # across rooms and web workers, so concurrent sessions cannot all
-        # consume the same free-space cushion.
-        storage_guard = LiveStreamingSettings.objects.select_for_update().filter(singleton="default").first()
-        if storage_guard is None:
-            _fail("live_streaming_disabled", 503)
-        if not _sequence_is_expected(session, sequence):
-            _fail("completion_manifest_conflict", 409)
-        previous = session.fragments.filter(sequence__lt=sequence).order_by("-sequence").values("end_ms").first()
-        following = session.fragments.filter(sequence__gt=sequence).order_by("sequence").values("start_ms").first()
-        if (previous and normalized["start_ms"] < previous["end_ms"]) or (
-            following and normalized["end_ms"] > following["start_ms"]
-        ):
-            _fail("fragment_timeline_conflict", 409)
-
-        path = fragment_storage_path(session.session_id, sequence)
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-            if path.parent.is_symlink() or not path.parent.is_dir():
-                _fail("live_storage_unavailable", 503)
-            path.parent.chmod(0o755)
-        except OSError as exc:
-            raise LiveLectureError("live_storage_unavailable", 503) from exc
-        existing = LiveLectureFragment.objects.filter(session=session, sequence=sequence).first()
+    with _storage_write_lock(root):
+        existing = LiveLectureFragment.objects.select_related("session").filter(
+            session_id=session_id,
+            sequence=sequence,
+        ).first()
         if existing:
             if existing.metadata != normalized:
                 _fail("fragment_conflict", 409)
             if _stored_file_matches(path, size_bytes=len(body), digest=actual_digest):
-                return session, False
+                return existing.session, False
             if path.exists() or path.is_symlink():
                 _fail("fragment_storage_corrupt", 409)
-            _write_fragment(path, body)
-            return session, False
+            temporary = _prepare_fragment(path, body)
+            try:
+                # This exact immutable receipt was validated before its first
+                # acknowledgement; a missing byte-for-byte file can be restored.
+                _commit_fragment_file(temporary, path)
+                temporary = None
+                return existing.session, False
+            finally:
+                if temporary is not None:
+                    try:
+                        temporary.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
-        if path.exists() or path.is_symlink():
-            if not _stored_file_matches(path, size_bytes=len(body), digest=actual_digest):
-                _fail("fragment_storage_conflict", 409)
-        else:
-            _write_fragment(path, body)
-
-        fragment = LiveLectureFragment(
-            session=session,
-            sequence=sequence,
-            generation=normalized["generation"],
-            start_ms=normalized["start_ms"],
-            end_ms=normalized["end_ms"],
-            duration_ms=normalized["duration_ms"],
-            size_bytes=normalized["size_bytes"],
-            sha256=normalized["sha256"],
-            video_origin=normalized["video_origin"],
-            audio_origin=normalized["audio_origin"],
-            discontinuity=normalized["discontinuity"],
-            metadata=normalized,
-        )
-        fragment.full_clean()
+        preflight = _find_session(session_id)
+        if not _sequence_is_expected(preflight, sequence):
+            _fail("completion_manifest_conflict", 409)
+        temporary = _prepare_fragment(path, body)
+        committed_path = False
         try:
-            fragment.save(force_insert=True)
-        except IntegrityError as exc:
-            raise LiveLectureError("fragment_conflict", 409) from exc
-        session.committed_ranges = _merge_sequence(session.committed_ranges or [], sequence)
-        session.processing_state = _refresh_processing_state(session)
-        session.save(update_fields=["committed_ranges", "processing_state", "updated_at"])
-        _refresh_attendance_state(session)
-        return session, True
+            _validate_fragment_transport_stream(temporary, normalized)
+            try:
+                with transaction.atomic():
+                    session = _find_session(session_id, lock=True)
+                    _validate_fragment_order(session, sequence, normalized)
+                    existing = LiveLectureFragment.objects.filter(session=session, sequence=sequence).first()
+                    if existing:
+                        if existing.metadata != normalized:
+                            _fail("fragment_conflict", 409)
+                        if _stored_file_matches(path, size_bytes=len(body), digest=actual_digest):
+                            return session, False
+                        if path.exists() or path.is_symlink():
+                            _fail("fragment_storage_corrupt", 409)
+                        _commit_fragment_file(temporary, path)
+                        temporary = None
+                        return session, False
+
+                    if path.exists() or path.is_symlink():
+                        if not _stored_file_matches(path, size_bytes=len(body), digest=actual_digest):
+                            _fail("fragment_storage_conflict", 409)
+                    else:
+                        _commit_fragment_file(temporary, path)
+                        temporary = None
+                        committed_path = True
+
+                    fragment = LiveLectureFragment(
+                        session=session,
+                        sequence=sequence,
+                        generation=normalized["generation"],
+                        start_ms=normalized["start_ms"],
+                        end_ms=normalized["end_ms"],
+                        duration_ms=normalized["duration_ms"],
+                        size_bytes=normalized["size_bytes"],
+                        sha256=normalized["sha256"],
+                        video_origin=normalized["video_origin"],
+                        audio_origin=normalized["audio_origin"],
+                        discontinuity=normalized["discontinuity"],
+                        metadata=normalized,
+                    )
+                    fragment.full_clean()
+                    try:
+                        fragment.save(force_insert=True)
+                    except IntegrityError as exc:
+                        raise LiveLectureError("fragment_conflict", 409) from exc
+                    session.committed_ranges = _merge_sequence(session.committed_ranges or [], sequence)
+                    session.processing_state = _refresh_processing_state(session)
+                    session.save(update_fields=["committed_ranges", "processing_state", "updated_at"])
+                    _refresh_attendance_state(session)
+                return session, True
+            except Exception:
+                if committed_path:
+                    # The file rename may outlive a rolled-back database write.
+                    # Keep it only if the matching receipt became durable.
+                    receipt = LiveLectureFragment.objects.filter(
+                        session_id=session_id,
+                        sequence=sequence,
+                        sha256=actual_digest,
+                        size_bytes=len(body),
+                    ).exists()
+                    if not receipt:
+                        try:
+                            path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                raise
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 def extend_live_deadline(session_id: uuid.UUID, payload: object) -> LiveLectureSession:
@@ -638,6 +828,7 @@ def stop_live_session(session_id: uuid.UUID, payload: object) -> LiveLectureSess
             "capture_state", "live_state", "actual_stop_utc", "actual_elapsed_ms",
             "stop_metadata", "updated_at",
         ])
+        _clip_attendance_at_stop(session, elapsed_ms)
         return session
 
 
