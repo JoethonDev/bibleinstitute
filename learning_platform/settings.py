@@ -623,6 +623,9 @@ MEDIA_WORK_DIR = os.getenv("MEDIA_WORK_DIR", "/var/lib/lms-media-processing")
 # separate from disposable FFmpeg work directories and is never exposed as a
 # public static volume.
 LIVE_STREAM_DIR = "/var/lib/lms-live-streaming"
+# Deployment-only fail-closed gate. Keep false until live ingest, playback,
+# processing, publication, backup and cleanup acceptance is complete.
+LIVE_STREAMING_DEPLOYMENT_ENABLED = _env_bool("LIVE_STREAMING_DEPLOYMENT_ENABLED", False)
 # Support-chat audio uploads are validated synchronously in the web process, so
 # ffprobe (not the full FFmpeg pipeline) is present in the runtime image too.
 FFPROBE_BINARY = os.getenv("FFPROBE_BINARY", "ffprobe")

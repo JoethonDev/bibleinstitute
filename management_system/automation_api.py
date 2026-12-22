@@ -513,7 +513,7 @@ def calendar_events(request):
             LiveStreamingSettings.objects.filter(singleton="default")
             .values_list("is_enabled", flat=True)
             .first()
-        )
+        ) and settings.LIVE_STREAMING_DEPLOYMENT_ENABLED
         return JsonResponse(
             [
                 _event_values(meeting, live_streaming_enabled=live_streaming_enabled)

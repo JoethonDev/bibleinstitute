@@ -293,6 +293,8 @@ def _find_session(session_id: uuid.UUID, *, lock: bool = False) -> LiveLectureSe
 
 def open_live_session(payload: object) -> tuple[LiveLectureSession, bool]:
     """Open or resume a local capture identity against the admin schedule map."""
+    if not settings.LIVE_STREAMING_DEPLOYMENT_ENABLED:
+        _fail("live_streaming_disabled", 503)
     normalized = _normalize_open_payload(payload)
     with transaction.atomic():
         existing = LiveLectureSession.objects.select_for_update().filter(

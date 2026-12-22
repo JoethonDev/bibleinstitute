@@ -10,6 +10,7 @@ import secrets
 from datetime import timedelta
 from urllib.parse import urlencode
 
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 from django.urls import reverse
@@ -93,6 +94,8 @@ def _lecture_session_for_offering(offering_id: int) -> LiveLectureSession | None
 
 def current_live_session_for_offering(user, offering_id: int) -> LiveLectureSession | None:
     """Return a currently active lecture only to an actively enrolled student."""
+    if not settings.LIVE_STREAMING_DEPLOYMENT_ENABLED:
+        return None
     if not getattr(user, "is_authenticated", False) or not user.role or user.role.role != "student":
         return None
     session = _lecture_session_for_offering(offering_id)
@@ -112,7 +115,8 @@ def _check_student_access(user, lecture_session: LiveLectureSession) -> None:
 
 def _session_is_live(lecture_session: LiveLectureSession, now) -> bool:
     return bool(
-        lecture_session.capture_state == LiveLectureSession.CaptureState.RECORDING
+        settings.LIVE_STREAMING_DEPLOYMENT_ENABLED
+        and lecture_session.capture_state == LiveLectureSession.CaptureState.RECORDING
         and lecture_session.live_state == LiveLectureSession.LiveState.ACTIVE
         and lecture_session.actual_stop_utc is None
         and now < lecture_session.effective_stop_utc
