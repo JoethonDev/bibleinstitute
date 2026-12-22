@@ -18,6 +18,7 @@ from management_system.live_timing.media import (
     concatenate_muxed_sources,
     encode_muxed_interval,
     ffmpeg_interval_args,
+    remux_muxed_sources,
 )
 from management_system.live_timing.source import RECORDER_SOURCE_COMMIT, UPSTREAM_SOURCE_BLOBS
 from management_system.live_timing.voice_activity import VoiceInterval
@@ -88,6 +89,23 @@ class LocalMuxedMediaTests(unittest.TestCase):
             timeout=60,
             check=True,
         )
+        cls.reset_sources = []
+        for index, frequency in enumerate((440, 660), start=1):
+            source = cls.root / f"generation-{index}.ts"
+            subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                    "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=12",
+                    "-f", "lavfi", "-i", f"sine=frequency={frequency}:sample_rate=48000",
+                    "-t", "3", "-c:v", "libx264", "-preset", "ultrafast", "-g", "12",
+                    "-keyint_min", "12", "-sc_threshold", "0", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-ac", "1", "-f", "mpegts", str(source),
+                ],
+                capture_output=True,
+                timeout=60,
+                check=True,
+            )
+            cls.reset_sources.append(source)
 
     @classmethod
     def tearDownClass(cls):
@@ -122,6 +140,55 @@ class LocalMuxedMediaTests(unittest.TestCase):
         self.assertTrue(any(stream["codec_type"] == "video" for stream in result["streams"]))
         self.assertTrue(any(stream["codec_type"] == "audio" for stream in result["streams"]))
         self.assertLessEqual(abs(float(result["format"]["duration"]) - 4.0), 0.75)
+
+    def test_generation_reset_remux_restores_manifest_timeline_and_aligned_cut(self):
+        raw_joined = self.root / "reset-byte-concat.ts"
+        concatenate_muxed_sources(self.reset_sources, raw_joined)
+        raw_probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", str(raw_joined)],
+            capture_output=True, timeout=15, check=True, text=True,
+        )
+        self.assertLess(float(json.loads(raw_probe.stdout)["format"]["duration"]), 4.0)
+
+        normalized = self.root / "reset-normalized.ts"
+        size, digest = remux_muxed_sources(
+            [(self.reset_sources[0], 3000), (self.reset_sources[1], 3000)], normalized,
+        )
+        self.assertGreater(size, 188)
+        self.assertEqual(digest, hashlib.sha256(normalized.read_bytes()).hexdigest())
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(normalized)],
+            capture_output=True, timeout=15, check=True, text=True,
+        )
+        result = json.loads(probe.stdout)
+        self.assertIn("mpegts", result["format"]["format_name"])
+        self.assertLessEqual(abs(float(result["format"]["duration"]) - 6.0), 0.25)
+        for stream_selector in ("v:0", "a:0"):
+            packets = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", stream_selector, "-show_packets",
+                 "-show_entries", "packet=dts_time", "-of", "json", str(normalized)],
+                capture_output=True, timeout=15, check=True, text=True,
+            )
+            timestamps = [float(packet["dts_time"]) for packet in json.loads(packets.stdout)["packets"]]
+            self.assertTrue(timestamps)
+            self.assertEqual(timestamps, sorted(timestamps))
+
+        decoded = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(normalized),
+             "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"],
+            capture_output=True, timeout=30,
+        )
+        self.assertEqual(decoded.returncode, 0, decoded.stderr.decode("utf-8", "replace"))
+        cut = self.root / "reset-cut.ts"
+        encode_muxed_interval("ffmpeg", normalized, cut, 2000, 4000, timeout_seconds=60)
+        cut_probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(cut)],
+            capture_output=True, timeout=15, check=True, text=True,
+        )
+        cut_result = json.loads(cut_probe.stdout)
+        self.assertLessEqual(abs(float(cut_result["format"]["duration"]) - 2.0), 0.75)
+        self.assertTrue(any(stream["codec_type"] == "video" for stream in cut_result["streams"]))
+        self.assertTrue(any(stream["codec_type"] == "audio" for stream in cut_result["streams"]))
 
     def test_core_runs_on_real_muxed_fixture_and_holds_short_sample_for_review(self):
         probe = subprocess.run(
