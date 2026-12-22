@@ -108,3 +108,8 @@ Before implementing, both models should review existing source/routes/tests and 
 ## Latest approved lifecycle update (2026-12-22)
 
 [09_RAM_FALLBACK_AND_REMOTE_PROCESSING.md](09_RAM_FALLBACK_AND_REMOTE_PROCESSING.md) is normative for independent local-video saving, bounded 120-second/byte-capped RAM fallback, durable ACK, VPS disk-pressure rejection, recorder-initiated status/repair requests, VPS-only deterministic processing for V2 sessions and terminal Uploaded receipts. Its requirements supersede older disk-shedding and local-processing wording. Runtime implementation and validation remain pending.
+
+
+## Capture-synchronized source and local recovery (approved clarification)
+
+Normal ingress media is already muxed and synchronized at the PC (correct room camera plus M-Track channel). The VPS validates, orders and concatenates/remuxes on the original capture timeline; extract embedded audio only for deterministic analysis, cut both tracks together and publish. Do not run routine A/V combine, synchronization or a second independent audio upload. Exceptional raw DVR/FLAC gap repair uses verified existing timing only where required, preferably on the recorder, and submits a separately identified validated muxed repair. The PC retains its local original muxed A/V archive and immutable FLAC while storage permits, independent of transport buffer ACK; source retention and low-disk exception are in 09 section 6. Recover VPS gaps from local exact fragments or muxed archive first, then eligible DVR/FLAC repair; do not overwrite acknowledged sequence bytes with a different source. No new endpoint or schema is established by this clarification.
