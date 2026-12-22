@@ -624,7 +624,8 @@ MEDIA_WORK_DIR = os.getenv("MEDIA_WORK_DIR", "/var/lib/lms-media-processing")
 # public static volume.
 LIVE_STREAM_DIR = "/var/lib/lms-live-streaming"
 # Deployment-only fail-closed gate. Keep false until live ingest, playback,
-# processing, publication, backup and cleanup acceptance is complete.
+# processing, publication, backup and cleanup acceptance is complete. Routine
+# operator enablement remains in the recorder.
 LIVE_STREAMING_DEPLOYMENT_ENABLED = _env_bool("LIVE_STREAMING_DEPLOYMENT_ENABLED", False)
 # Support-chat audio uploads are validated synchronously in the web process, so
 # ffprobe (not the full FFmpeg pipeline) is present in the runtime image too.
