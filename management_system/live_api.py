@@ -48,7 +48,7 @@ def _fragment_metadata(request) -> dict:
         if len(header.encode("utf-8")) > MAX_METADATA_BYTES:
             raise LiveLectureError("invalid_fragment_metadata", 400, "metadata_header_too_large")
         metadata = json.loads(header)
-    except (UnicodeEncodeError, TypeError, ValueError) as exc:
+    except (UnicodeEncodeError, TypeError, ValueError, RecursionError) as exc:
         raise LiveLectureError("invalid_fragment_metadata", 400, "metadata_header_invalid_json") from exc
     if not isinstance(metadata, dict):
         raise LiveLectureError("invalid_fragment_metadata", 400, "metadata_must_be_object")
