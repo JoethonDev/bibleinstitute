@@ -4185,32 +4185,6 @@ class LoginRateWindow(models.Model):
         return f"{self.scope}:{self.count}@{self.window_start:%Y-%m-%d %H:%M}"
 
 
-class LiveStreamingSettings(models.Model):
-    """The single local-admin switch for accepting new live captures."""
-
-    singleton = models.CharField(max_length=20, unique=True, default="default", editable=False)
-    is_enabled = models.BooleanField(default=False)
-    updated_at = models.DateTimeField(auto_now=True)
-    updated_by = models.ForeignKey(
-        User,
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name="live_streaming_settings_updates",
-    )
-
-    class Meta:
-        verbose_name = _("Live Streaming Settings")
-        verbose_name_plural = _("Live Streaming Settings")
-
-    def __str__(self):
-        return str(_("Live Streaming Settings"))
-
-    @classmethod
-    def load(cls) -> "LiveStreamingSettings":
-        return cls.objects.get_or_create(singleton="default")[0]
-
-
 class LiveLectureSchedule(models.Model):
     """Bind an existing scheduled offering meeting to its capture room/source."""
 
