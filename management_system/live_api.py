@@ -27,10 +27,61 @@ logger = logging.getLogger(__name__)
 
 
 def _live_error(exc: LiveLectureError) -> JsonResponse:
+    logger.warning(
+        "live ingest request rejected: code=%s reason=%s",
+        exc.error_code,
+        exc.reason or "domain_validation",
+    )
     response = _error(exc.error_code, exc.status)
     if exc.status == 503:
         response["Retry-After"] = "5"
     return response
+
+
+def _fragment_metadata(request) -> dict:
+    if request.META.get("CONTENT_TYPE", "").strip().lower() != "video/mp2t":
+        raise LiveLectureError("invalid_fragment_content_type", 400, "unsupported_content_type")
+    header = request.META.get("HTTP_X_FRAGMENT_METADATA")
+    if not isinstance(header, str):
+        raise LiveLectureError("invalid_fragment_metadata", 400, "metadata_header_missing")
+    try:
+        if len(header.encode("utf-8")) > MAX_METADATA_BYTES:
+            raise LiveLectureError("invalid_fragment_metadata", 400, "metadata_header_too_large")
+        metadata = json.loads(header)
+    except (UnicodeEncodeError, TypeError, ValueError) as exc:
+        raise LiveLectureError("invalid_fragment_metadata", 400, "metadata_header_invalid_json") from exc
+    if not isinstance(metadata, dict):
+        raise LiveLectureError("invalid_fragment_metadata", 400, "metadata_must_be_object")
+    declared_size = metadata.get("size_bytes")
+    if not isinstance(declared_size, int) or isinstance(declared_size, bool) or declared_size <= 0:
+        raise LiveLectureError("invalid_fragment_metadata", 400, "metadata_size_invalid")
+    if declared_size > MAX_FRAGMENT_BYTES:
+        raise LiveLectureError("fragment_too_large", 413, "metadata_size_exceeds_limit")
+    content_length = request.META.get("CONTENT_LENGTH")
+    if content_length:
+        try:
+            length = int(content_length)
+        except (TypeError, ValueError) as exc:
+            raise LiveLectureError("fragment_size_mismatch", 400, "content_length_invalid") from exc
+        if length > MAX_FRAGMENT_BYTES:
+            raise LiveLectureError("fragment_too_large", 413, "content_length_exceeds_limit")
+        if length != declared_size:
+            raise LiveLectureError("fragment_size_mismatch", 400, "content_length_differs_from_metadata")
+    return metadata
+
+
+def _fragment_upload_payload(request) -> tuple[dict, bytes]:
+    """Parse one bounded metadata header and one bounded binary request body."""
+    metadata = _fragment_metadata(request)
+    try:
+        body = request.read(MAX_FRAGMENT_BYTES + 1)
+    except OSError as exc:
+        raise LiveLectureError("live_storage_unavailable", 503, "request_body_read_failed") from exc
+    if len(body) > MAX_FRAGMENT_BYTES:
+        raise LiveLectureError("fragment_too_large", 413, "request_body_exceeds_limit")
+    if len(body) != metadata["size_bytes"]:
+        raise LiveLectureError("fragment_size_mismatch", 400, "body_differs_from_metadata")
+    return metadata, body
 
 
 def _live_session(session_id: uuid.UUID) -> LiveLectureSession:
@@ -53,41 +104,8 @@ def live_session_open(request):
 
 @automation_endpoint("PUT")
 def live_fragment_upload(request, session_id: uuid.UUID, sequence: int):
-    if request.META.get("CONTENT_TYPE", "").strip().lower() != "video/mp2t":
-        return _error("invalid_fragment_content_type", 400)
-    header = request.META.get("HTTP_X_FRAGMENT_METADATA")
-    if not isinstance(header, str):
-        return _error("invalid_fragment_metadata", 400)
     try:
-        if len(header.encode("utf-8")) > MAX_METADATA_BYTES:
-            return _error("invalid_fragment_metadata", 400)
-        metadata = json.loads(header)
-    except (UnicodeEncodeError, TypeError, ValueError, json.JSONDecodeError):
-        return _error("invalid_fragment_metadata", 400)
-    if not isinstance(metadata, dict):
-        return _error("invalid_fragment_metadata", 400)
-    declared_size = metadata.get("size_bytes")
-    if not isinstance(declared_size, int) or isinstance(declared_size, bool) or declared_size <= 0:
-        return _error("invalid_fragment_metadata", 400)
-    if declared_size > MAX_FRAGMENT_BYTES:
-        return _error("fragment_too_large", 413)
-    content_length = request.META.get("CONTENT_LENGTH")
-    if content_length:
-        try:
-            if int(content_length) != declared_size:
-                return _error("fragment_size_mismatch", 400)
-        except (TypeError, ValueError):
-            return _error("invalid_fragment", 400)
-    try:
-        body = request.read(MAX_FRAGMENT_BYTES + 1)
-    except OSError:
-        logger.warning("live fragment body read failed")
-        response = _error("live_storage_unavailable", 503)
-        response["Retry-After"] = "5"
-        return response
-    if len(body) > MAX_FRAGMENT_BYTES:
-        return _error("fragment_too_large", 413)
-    try:
+        metadata, body = _fragment_upload_payload(request)
         session, created = ingest_fragment(session_id, sequence, metadata, body)
         return JsonResponse(live_status(session), status=201 if created else 200)
     except LiveLectureError as exc:
