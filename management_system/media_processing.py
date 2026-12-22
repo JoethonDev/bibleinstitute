@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import json
+import hashlib
 import logging
 import os
 import shutil
@@ -35,6 +36,7 @@ from .media_storage import (
     upload_output_file,
     verify_staging_object,
 )
+from .live_timing.media import ffmpeg_interval_args
 from .models import (
     MediaAttachmentStatus,
     Lesson,
@@ -1462,6 +1464,8 @@ def _run_hls(
     segment_seconds: float | None = None,
     cancellation_check=None,
     deadline: float | None = None,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
 ) -> tuple[str, list[str]]:
     """Encode one HLS rendition from a local source.
 
@@ -1476,6 +1480,7 @@ def _run_hls(
     segment_seconds = segment_seconds or limits["segment_seconds"]
     playlist = os.path.join(output_dir, f"{base_name}.m3u8")
     segment_pattern = os.path.join(output_dir, f"{base_name}_%03d.ts")
+    interval_args = ffmpeg_interval_args(start_ms, end_ms)
     muxer = [
         "-f", "hls", "-hls_time", str(segment_seconds),
         "-hls_list_size", "0", "-hls_playlist_type", "vod", "-hls_flags", "independent_segments",
@@ -1487,7 +1492,7 @@ def _run_hls(
         command = [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
             "-filter_threads", str(threads),
-            "-i", input_path,
+            "-i", input_path, *interval_args,
             "-map", "0:v:0", "-map", "0:a:0?",
             "-c:v", "libx264", "-crf", str(limits["video_crf"]), "-preset", limits["video_preset"],
             "-maxrate", _scaled_bitrate(limits["video_maxrate"], rate_scale),
@@ -1505,6 +1510,7 @@ def _run_hls(
     else:
         command = [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", input_path,
+            *interval_args,
             "-map", "0:a:0", "-vn", "-c:a", "copy",
             *muxer,
         ]
@@ -1530,6 +1536,8 @@ def _encode_hls_with_size_cap(
     probe: MediaProbe | None = None,
     cancellation_check=None,
     deadline: float | None = None,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
 ) -> tuple[str, list[str]]:
     """Encode HLS with an adaptive segment-size target.
 
@@ -1581,6 +1589,8 @@ def _encode_hls_with_size_cap(
             segment_seconds=seconds,
             cancellation_check=cancellation_check,
             deadline=deadline,
+            start_ms=start_ms,
+            end_ms=end_ms,
         )
         oversized = _oversized_segments(output_dir, names, limits["max_segment_bytes"])
         if not oversized:
@@ -1604,6 +1614,8 @@ def _prepare_audio(
     progress_callback=None,
     cancellation_check=None,
     deadline: float | None = None,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
 ) -> str:
     """Return the AAC audio source used for the audio HLS and MP3 outputs.
 
@@ -1616,6 +1628,7 @@ def _prepare_audio(
     output = os.path.join(work_dir, "audio-intermediate.m4a")
     command = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", source_path,
+        *ffmpeg_interval_args(start_ms, end_ms),
         "-map", "0:a:0", "-vn",
         *audio_encode_args(probe, media_limits()),
         "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", output,
@@ -1726,6 +1739,26 @@ def _attach_outputs(job: MediaProcessingJob, manifest_key: str, audio_manifest_k
             raise MediaProcessingError(_("The lesson media links are invalid."), "attachment_invalid_links") from exc
         if not isinstance(links, list):
             raise MediaProcessingError(_("The lesson media links are invalid."), "attachment_invalid_links")
+        if job.live_processing_job_id:
+            previous_ids: set[str] = set()
+            previous_jobs = MediaProcessingJob.objects.filter(
+                live_processing_job__session_id=job.live_processing_job.session_id,
+                lesson_id=lesson.pk,
+                part_id=job.part_id,
+            ).exclude(pk=job.pk).values_list(
+                "manifest_key", "audio_manifest_key", "download_key",
+            )
+            for video_manifest, audio_manifest, download in previous_jobs:
+                previous_ids.update(value for value in (video_manifest, audio_manifest, download) if value)
+            if previous_ids:
+                links = [
+                    link for link in links
+                    if not (
+                        isinstance(link, dict)
+                        and link.get("part_id") == job.part_id
+                        and (link.get("id") in previous_ids or link.get("download_id") in previous_ids)
+                    )
+                ]
         existing_ids = {link.get("id") for link in links if isinstance(link, dict) and link.get("id")}
         existing_downloads = {
             link.get("download_id")
@@ -1882,15 +1915,48 @@ def run_media_job(
     try:
         with TemporaryDirectory(prefix=f"media-{job.public_id}-", dir=work_root) as work_dir:
             source_path = os.path.join(work_dir, "source")
+            start_ms = None
+            end_ms = None
             if cancellation_check:
                 cancellation_check()
-            verify_staging_object(job.source_key, expected_size=job.source_size)
-            download_staging_object(
-                job.source_key,
-                source_path,
-                expected_size=job.source_size,
-                cancellation_check=cancellation_check,
-            )
+            if job.live_processing_job_id:
+                live_job = job.live_processing_job
+                source_path = live_job.source_path
+                source_root = os.path.realpath(work_root)
+                resolved_source = os.path.realpath(source_path)
+                try:
+                    within_work_volume = os.path.commonpath([source_root, resolved_source]) == source_root
+                except ValueError:
+                    within_work_volume = False
+                if (
+                    not within_work_volume
+                    or os.path.islink(source_path)
+                    or not os.path.isfile(resolved_source)
+                    or os.path.getsize(resolved_source) != live_job.source_size_bytes
+                ):
+                    raise MediaProcessingError("Live lecture source is unavailable.", "live_source_unavailable")
+                live_digest = hashlib.sha256()
+                with open(resolved_source, "rb") as live_source:
+                    while True:
+                        if cancellation_check:
+                            cancellation_check()
+                        chunk = live_source.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        live_digest.update(chunk)
+                if live_digest.hexdigest() != live_job.source_sha256:
+                    raise MediaProcessingError("Live lecture source checksum changed.", "live_source_changed")
+                start_ms, end_ms = job.live_part_start_ms, job.live_part_end_ms
+                if start_ms is None or end_ms is None or end_ms <= start_ms:
+                    raise MediaProcessingError("Live lecture part interval is invalid.", "live_interval_invalid")
+            else:
+                verify_staging_object(job.source_key, expected_size=job.source_size)
+                download_staging_object(
+                    job.source_key,
+                    source_path,
+                    expected_size=job.source_size,
+                    cancellation_check=cancellation_check,
+                )
             if heartbeat_callback:
                 heartbeat_callback(MediaProcessingPhase.PROBE, 5)
             probe = probe_source(
@@ -1898,6 +1964,9 @@ def run_media_job(
                 job.source_kind,
                 cancellation_check=cancellation_check,
             )
+            if start_ms is not None and end_ms is not None and end_ms > round(probe.duration * 1000):
+                raise MediaProcessingError("Live lecture part is outside its source.", "live_interval_invalid")
+            effective_duration = (end_ms - start_ms) / 1000 if start_ms is not None else probe.duration
             if heartbeat_callback:
                 heartbeat_callback(MediaProcessingPhase.ENCODE, 10)
             if job.source_kind == "document":
@@ -1944,14 +2013,16 @@ def run_media_job(
                             source_path,
                             probe,
                             work_dir,
-                            probe.duration,
+                            effective_duration,
                             stage_progress,
                             audio_cancellation_check,
                             deadline=deadline,
+                            start_ms=start_ms,
+                            end_ms=end_ms,
                         )
                         audio_playlist, audio_names = _encode_hls_with_size_cap(
                             audio_path, audio_output_dir, f"{job.output_base_name}_audio",
-                            "a:0", probe.duration, stage_progress, probe=probe,
+                            "a:0", effective_duration, stage_progress, probe=probe,
                             cancellation_check=audio_cancellation_check,
                             deadline=deadline,
                         )
@@ -2002,9 +2073,11 @@ def run_media_job(
                         video_started = time.monotonic()
                         manifest_path, video_names = _encode_hls_with_size_cap(
                             source_path, video_output_dir, job.output_base_name, "v:0",
-                            probe.duration, progress_callback, probe=probe,
+                            effective_duration, progress_callback, probe=probe,
                             cancellation_check=video_cancellation_check,
                             deadline=deadline,
+                            start_ms=start_ms,
+                            end_ms=end_ms,
                         )
                         stage_seconds["video"] = time.monotonic() - video_started
                         if manifest_path:
