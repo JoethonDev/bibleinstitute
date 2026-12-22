@@ -254,9 +254,9 @@
             if (!search) return;
             var select = document.getElementById(search.getAttribute('aria-controls'));
             if (!select || !select.matches('[data-exceptional-student-options]')) return;
-            var query = search.value.trim().toLocaleLowerCase();
+            var query = search.value.trim();
             Array.prototype.forEach.call(select.options, function (option) {
-                option.hidden = Boolean(query) && !option.selected && !option.text.toLocaleLowerCase().includes(query);
+                option.hidden = Boolean(query) && !option.selected && !arabicSearchMatches(option.text, query);
             });
         });
         document.addEventListener('click', function (event) {

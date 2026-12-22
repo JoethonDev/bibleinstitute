@@ -1,5 +1,25 @@
 # Current implementation handoff
 
+## Exceptional quiz opening student search (22 December 2026)
+
+The exceptional-opening student search was reported returning zero matches.
+The per-student window feature already accepts openings before the normal quiz
+opening date; the client-side filter in `admin_shell.js` used a raw
+`toLocaleLowerCase().includes()` check and skipped the shared Arabic
+normalization already loaded on the admin shell.
+
+Fix: the filter now uses `arabicSearchMatches` from `arabic_search.js`, folding
+alef/hamza variants, alef maksura/yaa, taa marbuta, harakat/tatweel, NFKC and
+case. Selected students stay visible while filtering. No server, model, form,
+template or translated-string change.
+
+Changed file: `management_system/static/js/admin_shell.js`.
+Verification: `manage.py check` clean; scoped `audit_text_encoding --path
+management_system/static/js` passed; `git diff --check` clean. No local Node or
+Playwright runtime was available for a browser run. Next safe step: search an
+Arabic student name in the exceptional-opening form and confirm matching
+options remain visible.
+
 ## Quiz dashboard row actions restored (6 December 2026)
 
 Regression: the quiz dashboard sets `submission_view=True`, and the condensed
