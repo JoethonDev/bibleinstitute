@@ -3277,6 +3277,15 @@ class MediaProcessingJob(models.Model):
         related_name="media_processing_jobs",
     )
     part_id = models.CharField(max_length=100, blank=True, default="")
+    live_processing_job = models.ForeignKey(
+        "LiveLectureProcessingJob",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="media_jobs",
+    )
+    live_part_start_ms = models.PositiveBigIntegerField(null=True, blank=True)
+    live_part_end_ms = models.PositiveBigIntegerField(null=True, blank=True)
     # Worker instance that claimed the current attempt (container hostname by
     # default). Cleared when the job goes back to the queue, so a redeploy can
     # prove which jobs the previous container owned instead of guessing from
@@ -3365,6 +3374,20 @@ class MediaProcessingJob(models.Model):
             models.Index(
                 fields=["cleanup_status", "cleanup_started_at"],
                 name="media_cleanup_state_start_idx",
+            ),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["live_processing_job", "part_id"],
+                condition=Q(live_processing_job__isnull=False),
+                name="live_media_job_part_uniq",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(live_part_start_ms__isnull=True, live_part_end_ms__isnull=True)
+                    | Q(live_part_start_ms__isnull=False, live_part_end_ms__gt=F("live_part_start_ms"))
+                ),
+                name="live_media_job_interval_valid",
             ),
         ]
         ordering = ["-created_at", "-pk"]
@@ -4248,9 +4271,19 @@ class LiveLectureSchedule(models.Model):
             if any(
                 not isinstance(value, str)
                 or not re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", value)
+                or value.startswith("automation-")
                 for value in self.intended_parts
             ) or len(set(self.intended_parts)) != len(self.intended_parts):
-                raise ValidationError({"intended_parts": _("Part IDs must be unique safe identifiers.")})
+                raise ValidationError({"intended_parts": _("Part IDs must be unique safe identifiers outside the automation namespace.")})
+        if self.lesson_id and self.lesson.status != PublicationStatus.DRAFT:
+            raise ValidationError({"lesson": _("Live processing requires a draft lesson.")})
+        if self.lesson_id and not LiveLectureSession.objects.filter(schedule=self).exists():
+            try:
+                links = json.loads(self.lesson.links or "[]")
+            except (TypeError, ValueError, json.JSONDecodeError) as exc:
+                raise ValidationError({"lesson": _("The mapped lesson has invalid media links.")}) from exc
+            if links:
+                raise ValidationError({"lesson": _("Choose an empty draft lesson for live processing.")})
 
     def save(self, *args, **kwargs):
         if self.meeting_id:
@@ -4433,6 +4466,13 @@ class LiveLectureSourceRequest(models.Model):
                 ),
                 name="live_request_source_shape",
             ),
+            models.CheckConstraint(
+                condition=(
+                    Q(source_kind="original_fragment", sequence__lt=6000)
+                    | Q(source_kind="muxed_repair", end_ms__gt=F("start_ms"))
+                ),
+                name="live_request_interval_valid",
+            ),
         ]
         indexes = [models.Index(fields=["session", "revision", "state", "created_at"], name="live_request_pending_idx")]
 
@@ -4460,12 +4500,26 @@ class LiveLectureProcessingJob(models.Model):
     revision = models.PositiveIntegerField()
     lesson = models.ForeignKey("Lesson", on_delete=models.PROTECT, null=True, blank=True)
     part_ids = models.JSONField(default=list, blank=True)
+    source_path = models.CharField(max_length=1024, blank=True, default="")
+    source_size_bytes = models.PositiveBigIntegerField(null=True, blank=True)
+    source_sha256 = models.CharField(max_length=64, blank=True, default="")
     state = models.CharField(max_length=24, choices=State.choices, default=State.WAITING_FOR_SOURCES)
     stage = models.CharField(max_length=64, blank=True, default="")
     progress_percent = models.PositiveSmallIntegerField(null=True, blank=True)
     timing_version = models.CharField(max_length=64, blank=True, default="")
     timing_source_sha256 = models.CharField(max_length=64, blank=True, default="")
     timing_report = models.JSONField(default=dict, blank=True)
+    approved_keep_ranges_ms = models.JSONField(default=list, blank=True)
+    r2_verified_receipt = models.JSONField(null=True, blank=True)
+    academic_backup_receipt = models.JSONField(null=True, blank=True)
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="reviewed_live_processing_jobs",
+    )
     error_code = models.CharField(max_length=80, blank=True, default="")
     publication_receipt = models.JSONField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
