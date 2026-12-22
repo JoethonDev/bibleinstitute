@@ -106,9 +106,12 @@
                 : null;
             const ranges = [];
             if (requestedActiveMs > 0 && currentPosition !== null && previousPositionMs !== null) {
-                const end = currentPosition;
                 const start = previousPositionMs;
-                if (end > start && end - start <= requestedActiveMs + 2000) ranges.push([start, end]);
+                const positionDelta = currentPosition - start;
+                if (positionDelta > 0 && positionDelta <= requestedActiveMs + 2000) {
+                    const creditedEnd = Math.min(currentPosition, start + requestedActiveMs);
+                    if (creditedEnd > start) ranges.push([start, creditedEnd]);
+                }
             }
             if (currentPosition !== null) previousPositionMs = currentPosition;
             sequence += 1;
@@ -158,6 +161,22 @@
                 }
                 setMessage(gettext('Live media could not be opened. Please retry.'));
                 return false;
+            }
+            // A resumed cursor may wait for missing fragments to backfill.
+            // Refresh the playlist origin immediately before first playback.
+            if (video.paused && viewer) {
+                try {
+                    const statusResponse = await fetch(statusUrl(), {
+                        credentials: 'same-origin',
+                        cache: 'no-store',
+                        headers: { 'X-Live-Viewing-Token': viewer.token }
+                    });
+                    if (statusResponse.ok) {
+                        const status = await statusResponse.json();
+                        const start = Number(status.timeline_start_ms);
+                        if (Number.isFinite(start) && start >= 0) timelineStartMs = start;
+                    }
+                } catch (_) {}
             }
             if (window.videojs) {
                 if (!player) player = window.videojs(video, { controls: true, liveui: true, fluid: true, preload: 'none' });
