@@ -512,6 +512,12 @@ def ingest_fragment(
 
     with transaction.atomic():
         session = _find_session(session_id, lock=True)
+        # One settings row serializes disk-reserve checks and fragment writes
+        # across rooms and web workers, so concurrent sessions cannot all
+        # consume the same free-space cushion.
+        storage_guard = LiveStreamingSettings.objects.select_for_update().filter(singleton="default").first()
+        if storage_guard is None:
+            _fail("live_streaming_disabled", 503)
         if not _sequence_is_expected(session, sequence):
             _fail("completion_manifest_conflict", 409)
         previous = session.fragments.filter(sequence__lt=sequence).order_by("-sequence").values("end_ms").first()

@@ -134,6 +134,7 @@ class Migration(migrations.Migration):
                 ("id", models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name="ID")),
                 ("watched_ranges_ms", models.JSONField(blank=True, default=list)),
                 ("unique_watched_ms", models.PositiveBigIntegerField(default=0)),
+                ("last_position_ms", models.PositiveBigIntegerField(blank=True, null=True)),
                 ("status", models.CharField(choices=[("pending_threshold", _("Pending live attendance threshold")), ("pending_review", _("Pending operator review"))], default="pending_threshold", max_length=24)),
                 ("updated_at", models.DateTimeField(auto_now=True)),
                 ("lecture_session", models.ForeignKey(on_delete=django.db.models.deletion.PROTECT, related_name="attendance_evidence", to="management_system.livelecturesession")),

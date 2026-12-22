@@ -192,6 +192,10 @@
                 }
                 viewer = await response.json();
                 timelineStartMs = Number(viewer.timeline_start_ms) || 0;
+                previousPositionMs = viewer.resume_position_ms !== null
+                    && Number.isFinite(Number(viewer.resume_position_ms))
+                    ? Number(viewer.resume_position_ms)
+                    : null;
                 stopped = false;
                 const opened = await loadManifest();
                 if (!opened && !stopped) {

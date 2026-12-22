@@ -38,7 +38,10 @@ def live_lecture_join(request, offering_id: int, lecture_session_id):
     if lecture_session is None or lecture_session.session_id != lecture_session_id:
         raise Http404
     try:
-        viewer, token, timeline_start_ms = start_live_viewing_session(request.user, lecture_session)
+        viewer, token, timeline_start_ms, resume_position_ms = start_live_viewing_session(
+            request.user,
+            lecture_session,
+        )
     except LivePlaybackError as exc:
         return _live_error(exc)
     response = JsonResponse({
@@ -46,6 +49,7 @@ def live_lecture_join(request, offering_id: int, lecture_session_id):
         "viewer_session_id": viewer.session_id,
         "token": token,
         "timeline_start_ms": timeline_start_ms,
+        "resume_position_ms": resume_position_ms,
         "manifest_url": reverse("live-lecture-manifest", args=[lecture_session.session_id]),
         "status_url": reverse("live-lecture-view-status", args=[lecture_session.session_id]),
         "heartbeat_url": reverse("live-lecture-heartbeat"),

@@ -21,10 +21,15 @@ Implemented in this worktree: separate machine-authenticated, idempotent
 session/fragment/status/deadline/stop/complete routes using the exact 08 v1
 contract; an explicit local-admin meeting/room/channel schedule and one global
 default-off switch; checksummed fragment receipts and atomic durable writes on
-a named volume; plus an HLS manifest/player path gated by current enrollment,
+a named volume; backward-compatible calendar events containing stable meeting
+and offering IDs, local date, and the optional configured room/channel mapping;
+plus an HLS manifest/player path gated by current enrollment,
 an opaque cookie lease and an Nginx internal X-Accel file route. A second
 student device replaces the previous live lease, each lease expires after 60
 seconds, and bounded unique watched intervals persist as attendance evidence.
+The last reported live position is retained separately from the unique watched
+interval union and used to resume on a later join. A singleton settings-row
+lock serializes free-space checks and fragment writes across concurrent rooms.
 Evidence stays pending because there is no approved live attendance threshold.
 The exact fragment metadata is one compact JSON object in
 `X-Fragment-Metadata`, capped at 2,048 encoded bytes. Nginx reads the shared
@@ -44,11 +49,14 @@ is absent from the current calendar schema. Add only the smallest explicit
 schedule assignment that binds an existing meeting to a room and source channel;
 do not infer it from client data. Authorization boundaries are the existing
 automation key for recorder ingest and existing offering access for any student
-surface. Lock the session row for sequence uniqueness and stop/deadline updates;
-write each short fragment to a same-volume temporary file, fsync and atomically
-rename before committing its receipt. Bound request memory and enforce a 10 GiB
-free-space reserve. Exact shared metadata header/response contract is being
-aligned in docs/v2/08 with the recorder repository.
+surface. The calendar model has no meeting start/end time, so recorder times
+remain locally configured; it must match the stable meeting ID and Cairo-local
+date rather than display titles. Lock the session row for sequence uniqueness and stop/deadline updates,
+then lock the singleton settings row to serialize disk-reserve checks across
+sessions; write each short fragment to a same-volume temporary file, fsync and
+atomically rename before committing its receipt. Bound request memory and
+enforce a 10 GiB free-space reserve. The shared metadata header/response
+contract in docs/v2/08 is byte-identical to the recorder implementation branch.
 
 Verification observed so far: `python -m compileall -q` over the changed
 Python modules and migration succeeded; `node --check

@@ -58,6 +58,7 @@ from .media_storage import (
 from .models import (
     AcademicYearLevelMeeting,
     Lesson,
+    LiveStreamingSettings,
     MediaAttachmentStatus,
     MediaCleanupStatus,
     MediaProcessingJob,
@@ -213,12 +214,28 @@ def _parse_date(value: Any) -> dt.date:
         raise AutomationApiError("invalid_date", 400) from exc
 
 
-def _event_values(meeting: AcademicYearLevelMeeting) -> dict[str, str]:
+def _event_values(
+    meeting: AcademicYearLevelMeeting,
+    *,
+    live_streaming_enabled: bool = False,
+) -> dict[str, Any]:
     scope = meeting.academic_year_level
+    live_schedule = getattr(meeting, "live_schedule", None)
     return {
         "course": meeting.course_offering.course.name,
         "academic_year": scope.academic_year.name,
         "level": scope.level.display_name,
+        # Keep the original display fields above stable while adding exact IDs
+        # and the explicit live source assignment for recorder discovery.
+        "date": meeting.meeting_date.isoformat(),
+        "meeting_id": str(meeting.pk),
+        "offering_id": meeting.course_offering_id,
+        "live_lecture": (
+            {"room": live_schedule.room, "channel": live_schedule.channel}
+            if live_schedule is not None
+            else None
+        ),
+        "live_streaming_enabled": live_streaming_enabled,
     }
 
 
@@ -227,6 +244,7 @@ def _meetings_for_date(meeting_date: dt.date):
         "academic_year_level__academic_year",
         "academic_year_level__level",
         "course_offering__course",
+        "live_schedule",
     ).filter(
         meeting_date=meeting_date,
         course_offering__academic_year_level_id=F("academic_year_level_id"),
@@ -491,7 +509,18 @@ def _lesson_status_contract(lesson: Lesson, jobs: list[MediaProcessingJob]) -> d
 def calendar_events(request):
     try:
         selected_date = _parse_date(request.GET.get("date")) if request.GET.get("date") else timezone.localdate()
-        return JsonResponse([_event_values(meeting) for meeting in _meetings_for_date(selected_date)], safe=False)
+        live_streaming_enabled = bool(
+            LiveStreamingSettings.objects.filter(singleton="default")
+            .values_list("is_enabled", flat=True)
+            .first()
+        )
+        return JsonResponse(
+            [
+                _event_values(meeting, live_streaming_enabled=live_streaming_enabled)
+                for meeting in _meetings_for_date(selected_date)
+            ],
+            safe=False,
+        )
     except AutomationApiError as exc:
         return _error(exc.error_code, exc.status)
 

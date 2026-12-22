@@ -119,22 +119,39 @@ def _session_is_live(lecture_session: LiveLectureSession, now) -> bool:
     )
 
 
-def _playlist_window(lecture_session: LiveLectureSession) -> tuple[list[LiveLectureFragment], int]:
+def _playlist_window(
+    lecture_session: LiveLectureSession,
+    position_ms: int | None = None,
+) -> tuple[list[LiveLectureFragment], int]:
     ranges = lecture_session.committed_ranges or []
     if not ranges:
         return [], 0
     start, end = ranges[-1]
     first_sequence = max(start, end - LIVE_PLAYLIST_SEGMENTS + 1)
+    if position_ms is not None:
+        resume_fragment = lecture_session.fragments.filter(
+            start_ms__lte=position_ms,
+            end_ms__gt=position_ms,
+            sequence__gte=start,
+            sequence__lte=end,
+        ).order_by("sequence").first()
+        if resume_fragment is not None:
+            first_sequence = max(start, resume_fragment.sequence - 2)
     fragments = list(
         lecture_session.fragments.filter(sequence__gte=first_sequence, sequence__lte=end)
+        .filter(sequence__lte=first_sequence + LIVE_PLAYLIST_SEGMENTS - 1)
         .order_by("sequence")
     )
-    if not fragments or len(fragments) != end - first_sequence + 1:
+    expected_count = min(end, first_sequence + LIVE_PLAYLIST_SEGMENTS - 1) - first_sequence + 1
+    if not fragments or len(fragments) != expected_count:
         return [], first_sequence
     return fragments, first_sequence
 
 
-def start_live_viewing_session(user, lecture_session: LiveLectureSession) -> tuple[LiveViewingSession, str, int]:
+def start_live_viewing_session(
+    user,
+    lecture_session: LiveLectureSession,
+) -> tuple[LiveViewingSession, str, int, int | None]:
     """Replace the student's prior live lease and issue a one-use bearer secret."""
     now = timezone.now()
     _check_student_access(user, lecture_session)
@@ -174,13 +191,14 @@ def start_live_viewing_session(user, lecture_session: LiveLectureSession) -> tup
             evidence.status = LiveLectureAttendanceEvidence.Status.PENDING_REVIEW
             evidence.save(update_fields=["status", "updated_at"])
 
-    _fragments, first_sequence = _playlist_window(lecture_session)
+    resume_position = evidence.last_position_ms
+    _fragments, first_sequence = _playlist_window(lecture_session, resume_position)
     first_start = (
         lecture_session.fragments.filter(sequence=first_sequence).values_list("start_ms", flat=True).first()
         if first_sequence or lecture_session.committed_ranges
         else 0
     )
-    return view, token, int(first_start or 0)
+    return view, token, int(first_start or 0), resume_position
 
 
 def _view_session(user, viewer_session_id: str, token: str) -> LiveViewingSession:
@@ -239,7 +257,12 @@ def build_live_playlist(user, lecture_session_id, viewer_session_id: str, token:
     if str(view.lecture_session_id) != str(lecture_session_id):
         _fail("forbidden", 403)
     lecture_session = view.lecture_session
-    fragments, first_sequence = _playlist_window(lecture_session)
+    evidence = LiveLectureAttendanceEvidence.objects.filter(
+        student=view.student,
+        lecture_session=lecture_session,
+    ).first()
+    resume_position = evidence.last_position_ms if evidence else None
+    fragments, first_sequence = _playlist_window(lecture_session, resume_position)
     if not fragments:
         _fail("live_waiting_for_media", 503)
     target_duration = max(1, math.ceil(max(fragment.duration_ms for fragment in fragments) / 1000))
@@ -250,6 +273,15 @@ def build_live_playlist(user, lecture_session_id, viewer_session_id: str, token:
         f"#EXT-X-TARGETDURATION:{target_duration}",
         f"#EXT-X-MEDIA-SEQUENCE:{first_sequence}",
     ]
+    if resume_position is not None and fragments:
+        playlist_start_ms = fragments[0].start_ms
+        playlist_end_ms = fragments[-1].end_ms
+        playlist_duration_seconds = (playlist_end_ms - playlist_start_ms) / 1000.0
+        resume_offset = max(0.0, min(
+            max(0.0, playlist_duration_seconds - 0.001),
+            (resume_position - playlist_start_ms) / 1000.0,
+        ))
+        lines.append(f"#EXT-X-START:TIME-OFFSET={resume_offset:.3f},PRECISE=YES")
     for fragment in fragments:
         if fragment.discontinuity:
             lines.append("#EXT-X-DISCONTINUITY")
@@ -355,9 +387,12 @@ def apply_live_heartbeat(user, payload: object) -> dict:
                 _fail("live_media_range_unavailable", 409)
             evidence.watched_ranges_ms = _merge_ranges((evidence.watched_ranges_ms or []) + ranges)
             evidence.unique_watched_ms = _range_size(evidence.watched_ranges_ms)
+            evidence.last_position_ms = ranges[-1][1]
             if view.lecture_session.complete_manifest.get("source_gap_ranges_ms") or view.lecture_session.complete_manifest.get("transport_gap_ranges_ms"):
                 evidence.status = LiveLectureAttendanceEvidence.Status.PENDING_REVIEW
-            evidence.save(update_fields=["watched_ranges_ms", "unique_watched_ms", "status", "updated_at"])
+            evidence.save(update_fields=[
+                "watched_ranges_ms", "unique_watched_ms", "last_position_ms", "status", "updated_at",
+            ])
 
         elapsed_ms = max(0, min(LIVE_HEARTBEAT_MS, int((now - view.last_heartbeat).total_seconds() * 1000)))
         credited_ms = min(active_ms, elapsed_ms)

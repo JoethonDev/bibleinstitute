@@ -4446,6 +4446,7 @@ class LiveLectureAttendanceEvidence(models.Model):
     )
     watched_ranges_ms = models.JSONField(default=list, blank=True)
     unique_watched_ms = models.PositiveBigIntegerField(default=0)
+    last_position_ms = models.PositiveBigIntegerField(null=True, blank=True)
     status = models.CharField(max_length=24, choices=Status.choices, default=Status.PENDING_THRESHOLD)
     updated_at = models.DateTimeField(auto_now=True)
 
