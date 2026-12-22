@@ -11,6 +11,8 @@ from .automation_api import (
 )
 from .live_api import (
     live_fragment_upload,
+    live_repair_upload,
+    live_source_unavailable,
     live_session_complete,
     live_session_deadline,
     live_session_open,
@@ -36,6 +38,16 @@ urlpatterns = [
         "live/sessions/<uuid:session_id>/segments/<int:sequence>/",
         live_fragment_upload,
         name="automation-live-fragment-upload",
+    ),
+    path(
+        "live/sessions/<uuid:session_id>/repairs/<str:request_id>/",
+        live_repair_upload,
+        name="automation-live-repair-upload",
+    ),
+    path(
+        "live/sessions/<uuid:session_id>/source-requests/<str:request_id>/unavailable/",
+        live_source_unavailable,
+        name="automation-live-source-unavailable",
     ),
     path(
         "live/sessions/<uuid:session_id>/status/",
