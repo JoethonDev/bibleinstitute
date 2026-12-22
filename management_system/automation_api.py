@@ -58,7 +58,6 @@ from .media_storage import (
 from .models import (
     AcademicYearLevelMeeting,
     Lesson,
-    LiveStreamingSettings,
     MediaAttachmentStatus,
     MediaCleanupStatus,
     MediaProcessingJob,
@@ -509,11 +508,9 @@ def _lesson_status_contract(lesson: Lesson, jobs: list[MediaProcessingJob]) -> d
 def calendar_events(request):
     try:
         selected_date = _parse_date(request.GET.get("date")) if request.GET.get("date") else timezone.localdate()
-        live_streaming_enabled = bool(
-            LiveStreamingSettings.objects.filter(singleton="default")
-            .values_list("is_enabled", flat=True)
-            .first()
-        ) and settings.LIVE_STREAMING_DEPLOYMENT_ENABLED
+        # This is deployment readiness for the recorder. Routine enablement
+        # remains on its local admin UI; the server gate only fails closed.
+        live_streaming_enabled = settings.LIVE_STREAMING_DEPLOYMENT_ENABLED
         return JsonResponse(
             [
                 _event_values(meeting, live_streaming_enabled=live_streaming_enabled)
