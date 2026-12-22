@@ -636,19 +636,28 @@ MEDIA_JOB_TIMEOUT_SECONDS = int(os.getenv("MEDIA_JOB_TIMEOUT_SECONDS", str(2 * 6
 # One wall-clock budget covers every adaptive encode, audio stage and retry
 # attempt of a media job.
 MEDIA_JOB_BUDGET_SECONDS = int(os.getenv("MEDIA_JOB_BUDGET_SECONDS", str(4 * 60 * 60)))
+# V2 live lectures can buffer a four-hour room session. These limits apply
+# only to live-processing jobs; the recorded-upload limits above stay intact.
+LIVE_MEDIA_MAX_SOURCE_SIZE_BYTES = int(os.getenv("LIVE_MEDIA_MAX_SOURCE_SIZE_BYTES", str(3 * 1024 ** 3)))
+LIVE_MEDIA_MAX_DURATION_SECONDS = int(os.getenv("LIVE_MEDIA_MAX_DURATION_SECONDS", str(5 * 60 * 60)))
+LIVE_MEDIA_JOB_TIMEOUT_SECONDS = int(os.getenv("LIVE_MEDIA_JOB_TIMEOUT_SECONDS", str(8 * 60 * 60)))
+LIVE_MEDIA_JOB_BUDGET_SECONDS = int(os.getenv("LIVE_MEDIA_JOB_BUDGET_SECONDS", str(8 * 60 * 60)))
+LIVE_MEDIA_REMUX_TIMEOUT_SECONDS = int(os.getenv("LIVE_MEDIA_REMUX_TIMEOUT_SECONDS", str(30 * 60)))
+LIVE_MEDIA_MIN_FREE_DISK_BYTES = int(os.getenv("LIVE_MEDIA_MIN_FREE_DISK_BYTES", str(16 * 1024 ** 3)))
+LIVE_ACADEMIC_MEDIA_BACKUP_BUCKET = os.getenv("LIVE_ACADEMIC_MEDIA_BACKUP_BUCKET", "").strip()
 # Derive the worker limits from the budget so raising it cannot be cut short
 # by a stale hardcoded Celery limit.
 CELERY_TASK_ANNOTATIONS = {
     "management_system.media_tasks.process_media_job": {
-        "soft_time_limit": MEDIA_JOB_BUDGET_SECONDS + 1800,
-        "time_limit": MEDIA_JOB_BUDGET_SECONDS + 2100,
+        "soft_time_limit": max(MEDIA_JOB_BUDGET_SECONDS, LIVE_MEDIA_JOB_BUDGET_SECONDS) + 1800,
+        "time_limit": max(MEDIA_JOB_BUDGET_SECONDS, LIVE_MEDIA_JOB_BUDGET_SECONDS) + 2100,
     },
 }
 # The Redis transport restores an unacknowledged message after its visibility
 # timeout. That must outlive the longest media job, otherwise a running
 # encode is delivered a second time.
 CELERY_BROKER_TRANSPORT_OPTIONS = {
-    "visibility_timeout": MEDIA_JOB_TIMEOUT_SECONDS + 1800,
+    "visibility_timeout": max(MEDIA_JOB_TIMEOUT_SECONDS, LIVE_MEDIA_JOB_TIMEOUT_SECONDS) + 1800,
 }
 # Signed playback capability lifetime. The viewing session token and the
 # per-segment manifest tokens are both minted for this window; the client still

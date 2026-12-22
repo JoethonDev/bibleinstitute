@@ -37,11 +37,13 @@ class LiveStreamingValidationTests(SimpleTestCase):
         cls.wrong_fps_ts = cls.media_dir / "wrong-fps.ts"
         cls.stereo_ts = cls.media_dir / "stereo.ts"
         cls.non_keyframe_ts = cls.media_dir / "non-keyframe.ts"
+        cls.subsecond_tail_ts = cls.media_dir / "subsecond-tail.ts"
 
         cls._make_media(cls.valid_ts, fps=12, channels=1, container="mpegts")
         cls._make_media(cls.mp4_named_ts, fps=12, channels=1, container="mp4")
         cls._make_media(cls.wrong_fps_ts, fps=25, channels=1, container="mpegts")
         cls._make_media(cls.stereo_ts, fps=12, channels=2, container="mpegts")
+        cls._make_media(cls.subsecond_tail_ts, fps=12, channels=1, container="mpegts", duration_seconds="0.996")
         subprocess.run(
             [
                 "ffmpeg", "-v", "error", "-i", str(cls.valid_ts), "-ss", "1", "-t", "5",
@@ -57,13 +59,13 @@ class LiveStreamingValidationTests(SimpleTestCase):
         super().tearDownClass()
 
     @staticmethod
-    def _make_media(path: Path, *, fps: int, channels: int, container: str) -> None:
+    def _make_media(path: Path, *, fps: int, channels: int, container: str, duration_seconds: str = "6") -> None:
         subprocess.run(
             [
                 "ffmpeg", "-v", "error",
                 "-f", "lavfi", "-i", f"testsrc=size=1280x720:rate={fps}",
                 "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
-                "-t", "6", "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "1024k",
+                "-t", duration_seconds, "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "1024k",
                 "-g", str(fps * 2), "-keyint_min", str(fps * 2), "-sc_threshold", "0",
                 "-force_key_frames", "expr:gte(t,n_forced*2)",
                 "-c:a", "aac", "-b:a", "128k", "-ac", str(channels),
@@ -86,6 +88,26 @@ class LiveStreamingValidationTests(SimpleTestCase):
             {"duration_ms": 6000, "audio_origin": "m-track"},
         )
         self._assert_media_rejected(self.mp4_named_ts)
+
+    def test_accepts_real_996ms_mpegts_tail_without_rounding(self):
+        body = self.subsecond_tail_ts.read_bytes()
+        metadata = {
+            "version": 1,
+            "session_id": str(uuid4()),
+            "sequence": 1,
+            "generation": 2,
+            "start_ms": 6000,
+            "end_ms": 6996,
+            "duration_ms": 996,
+            "size_bytes": len(body),
+            "sha256": hashlib.sha256(body).hexdigest(),
+            "video_origin": "camera",
+            "audio_origin": "m-track",
+            "discontinuity": False,
+        }
+        normalized = _normalize_fragment_metadata(metadata["session_id"], 1, metadata, len(body))
+        self.assertEqual(normalized["end_ms"] - normalized["start_ms"], 996)
+        _validate_fragment_transport_stream(self.subsecond_tail_ts, normalized)
 
     def test_rejects_wrong_video_rate_and_audio_channel_count(self):
         self._assert_media_rejected(self.wrong_fps_ts)

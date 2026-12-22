@@ -710,7 +710,7 @@ def _normalize_fragment_metadata(session_id: uuid.UUID, sequence: int, metadata:
         _fail("invalid_fragment_metadata")
     generation = _integer(metadata["generation"], minimum=0, maximum=65_535, code="invalid_fragment_metadata")
     start_ms = _integer(metadata["start_ms"], minimum=0, maximum=2_147_483_647, code="invalid_fragment_metadata")
-    duration_ms = _integer(metadata["duration_ms"], minimum=1000, maximum=MAX_FRAGMENT_DURATION_MS, code="invalid_fragment_metadata")
+    duration_ms = _integer(metadata["duration_ms"], minimum=1, maximum=MAX_FRAGMENT_DURATION_MS, code="invalid_fragment_metadata")
     end_ms = _integer(metadata["end_ms"], minimum=1, maximum=2_147_483_647, code="invalid_fragment_metadata")
     if end_ms != start_ms + duration_ms:
         _fail("invalid_fragment_metadata")
@@ -841,7 +841,7 @@ def _validate_fragment_transport_stream(path: Path, metadata: dict) -> None:
         _fail("invalid_fragment_media", 400, reason="audio_profile_mismatch")
 
     measured_duration_ms = round(format_duration * 1000)
-    if measured_duration_ms <= 0 or abs(measured_duration_ms - metadata["duration_ms"]) > 1000:
+    if measured_duration_ms <= 0 or abs(measured_duration_ms - metadata["duration_ms"]) > 250:
         _fail("invalid_fragment_media", 400, reason="fragment_duration_mismatch")
 
 

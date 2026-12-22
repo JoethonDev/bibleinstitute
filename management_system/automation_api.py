@@ -230,7 +230,11 @@ def _event_values(
         "meeting_id": str(meeting.pk),
         "offering_id": meeting.course_offering_id,
         "live_lecture": (
-            {"room": live_schedule.room, "channel": live_schedule.channel}
+            {
+                "room": live_schedule.room,
+                "channel": live_schedule.channel,
+                "intended_parts": list(live_schedule.intended_parts or []),
+            }
             if live_schedule is not None
             else None
         ),

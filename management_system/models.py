@@ -4399,7 +4399,7 @@ class LiveLectureFragment(models.Model):
         constraints = [
             models.UniqueConstraint(fields=["session", "sequence"], name="live_fragment_session_sequence_uniq"),
             models.CheckConstraint(condition=Q(sequence__lt=6000), name="live_fragment_sequence_limit"),
-            models.CheckConstraint(condition=Q(duration_ms__gte=1000, duration_ms__lte=15000), name="live_fragment_duration_range"),
+            models.CheckConstraint(condition=Q(duration_ms__gte=1, duration_ms__lte=15000), name="live_fragment_duration_range"),
             models.CheckConstraint(condition=Q(size_bytes__gt=0), name="live_fragment_size_positive"),
             models.CheckConstraint(
                 condition=Q(end_ms=F("start_ms") + F("duration_ms")),

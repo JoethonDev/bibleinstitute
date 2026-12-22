@@ -268,9 +268,14 @@ class LiveLectureProcessingJobAdmin(AcademicContentReadOnlyAdmin):
         "job_id", "session", "revision", "lesson", "part_ids", "source_path",
         "source_size_bytes", "source_sha256", "state", "stage", "progress_percent",
         "timing_version", "timing_source_sha256", "timing_report", "error_code",
-        "publication_receipt", "created_at", "updated_at", "reviewed_at", "reviewed_by",
+        "r2_verified_receipt", "academic_backup_receipt", "publication_receipt",
+        "created_at", "updated_at", "reviewed_at", "reviewed_by",
     ]
-    actions = ["queue_reviewed_live_processing", "retry_selected_live_media_jobs"]
+    actions = [
+        "queue_reviewed_live_processing",
+        "retry_selected_live_media_jobs",
+        "retry_live_academic_backup_and_publication",
+    ]
 
     def has_add_permission(self, request):
         return False
@@ -311,6 +316,26 @@ class LiveLectureProcessingJobAdmin(AcademicContentReadOnlyAdmin):
                 retried += int(retry_live_media_job(child.pk))
         if retried:
             self.message_user(request, _("Queued %(count)d live media retry/retries.") % {"count": retried})
+
+    @admin.action(description=_("Retry live academic backup and publication"))
+    def retry_live_academic_backup_and_publication(self, request, queryset):
+        from .live_processing import schedule_live_backup_and_publication
+
+        queued = 0
+        for job in queryset:
+            if job.r2_verified_receipt:
+                schedule_live_backup_and_publication(job.pk)
+                queued += 1
+            else:
+                self.message_user(
+                    request,
+                    _("%(session)s has no verified R2 receipt.") % {
+                        "session": job.session.recording_session_id,
+                    },
+                    level=messages.ERROR,
+                )
+        if queued:
+            self.message_user(request, _("Queued %(count)d live backup/publication retry/retries.") % {"count": queued})
 
 
 @admin.register(LiveViewingSession)

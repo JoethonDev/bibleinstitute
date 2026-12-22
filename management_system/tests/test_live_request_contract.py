@@ -2,16 +2,80 @@
 
 from types import SimpleNamespace
 from uuid import UUID
+from datetime import date
 from unittest.mock import patch
 
 from django.test import SimpleTestCase
 
-from management_system.live_processing import _source_specs_ready
-from management_system.live_streaming import _source_request_specs
-from management_system.models import LiveLectureSourceRequest
+from management_system.live_processing import _source_specs_ready, remote_processing_status
+from management_system.live_streaming import _normalize_completion, _source_request_specs
+from management_system.automation_api import _event_values
+from management_system.models import (
+    LiveLectureProcessingJob,
+    LiveLectureSourceRequest,
+    MediaAttachmentStatus,
+    MediaProcessingStatus,
+)
 
 
 class LiveSourceRequestContractTests(SimpleTestCase):
+    def test_calendar_exposes_admin_part_ids_without_inference(self):
+        meeting = SimpleNamespace(
+            academic_year_level=SimpleNamespace(
+                academic_year=SimpleNamespace(name="2026"),
+                level=SimpleNamespace(display_name="Level 1"),
+            ),
+            course_offering=SimpleNamespace(
+                course=SimpleNamespace(name="Course"),
+                pk=23,
+            ),
+            course_offering_id=23,
+            meeting_date=date(2026, 12, 22),
+            pk=99,
+            live_schedule=SimpleNamespace(room=1, channel=7, intended_parts=["part-a", "part-b"]),
+        )
+        event = _event_values(meeting, live_streaming_enabled=True)
+        self.assertEqual(event["live_lecture"]["intended_parts"], ["part-a", "part-b"])
+
+    def test_status_keeps_backup_blocker_stage_and_error_after_children_succeed(self):
+        child = SimpleNamespace(
+            status=MediaProcessingStatus.SUCCEEDED,
+            attachment_status=MediaAttachmentStatus.ATTACHED,
+            phase="complete",
+            progress=100,
+        )
+        job = SimpleNamespace(
+            revision=3,
+            job_id=UUID("00000000-0000-0000-0000-000000000010"),
+            lesson_id=41,
+            part_ids=["part-a"],
+            state=LiveLectureProcessingJob.State.REVIEW_REQUIRED,
+            stage="academic_backup_unconfigured",
+            progress_percent=100,
+            error_code="live_academic_backup_unconfigured",
+            publication_receipt=None,
+            media_jobs=SimpleNamespace(only=lambda *_fields: [child]),
+        )
+        session = SimpleNamespace(complete_revision=3)
+        status = remote_processing_status(job, session, [])
+        self.assertEqual(status["stage"], "academic_backup_unconfigured")
+        self.assertEqual(status["error_code"], "live_academic_backup_unconfigured")
+        self.assertEqual(status["state"], LiveLectureProcessingJob.State.REVIEW_REQUIRED)
+
+    def test_completion_metadata_accepts_more_than_legacy_three_hour_limit(self):
+        duration_ms = 3 * 60 * 60 * 1000 + 1_000
+        completion = _normalize_completion({
+            "version": 1,
+            "revision": 2,
+            "expected_sequence_ranges": [[0, 1800]],
+            "actual_duration_ms": duration_ms,
+            "source_gap_ranges_ms": [],
+            "transport_gap_ranges_ms": [],
+            "repair_provenance": [],
+            "intended_parts": ["part-1"],
+        })
+        self.assertEqual(completion["actual_duration_ms"], duration_ms)
+
     def test_original_request_has_stable_id_and_no_inferred_times(self):
         session = SimpleNamespace(
             session_id=UUID("00000000-0000-0000-0000-000000000001"),

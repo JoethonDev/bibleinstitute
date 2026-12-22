@@ -207,6 +207,18 @@ def media_limits() -> dict[str, Any]:
     }
 
 
+def live_media_limits() -> dict[str, int]:
+    """Return additive V2-only limits; recorded uploads keep ``media_limits``."""
+    return {
+        "max_source_size": int(getattr(settings, "LIVE_MEDIA_MAX_SOURCE_SIZE_BYTES", 3 * 1024**3)),
+        "max_duration": int(getattr(settings, "LIVE_MEDIA_MAX_DURATION_SECONDS", 5 * 60 * 60)),
+        "job_timeout": int(getattr(settings, "LIVE_MEDIA_JOB_TIMEOUT_SECONDS", 8 * 60 * 60)),
+        "job_budget": int(getattr(settings, "LIVE_MEDIA_JOB_BUDGET_SECONDS", 8 * 60 * 60)),
+        "remux_timeout": int(getattr(settings, "LIVE_MEDIA_REMUX_TIMEOUT_SECONDS", 30 * 60)),
+        "minimum_free_disk_bytes": int(getattr(settings, "LIVE_MEDIA_MIN_FREE_DISK_BYTES", 16 * 1024**3)),
+    }
+
+
 def _cgroup_cpu_allowance() -> float | None:
     """Return the container CPU allowance from cgroup v2/v1, if one is set."""
     with suppress(OSError, ValueError):
@@ -1104,17 +1116,57 @@ def publish_attached_lesson(job_id: Any) -> MediaProcessingJob:
     job = MediaProcessingJob.objects.select_for_update().get(pk=job_id)
     if not job.lesson_id:
         return job
-    if not is_automation_job(job):
+    live_parent = None
+    is_live_job = bool(job.live_processing_job_id)
+    if is_live_job:
+        from .models import LiveLectureProcessingJob
+
+        live_parent = LiveLectureProcessingJob.objects.select_for_update().get(pk=job.live_processing_job_id)
+        r2_receipt = live_parent.r2_verified_receipt or {}
+        backup_receipt = live_parent.academic_backup_receipt or {}
+        if (
+            r2_receipt.get("revision") != live_parent.revision
+            or r2_receipt.get("lesson_id") != str(live_parent.lesson_id)
+            or r2_receipt.get("part_ids") != live_parent.part_ids
+            or not isinstance(r2_receipt.get("output_object_count"), int)
+            or r2_receipt.get("output_object_count", 0) < 1
+            or not r2_receipt.get("output_keys_sha256")
+            or backup_receipt.get("revision") != live_parent.revision
+            or backup_receipt.get("lesson_id") != str(live_parent.lesson_id)
+            or backup_receipt.get("part_ids") != live_parent.part_ids
+            or not backup_receipt.get("bucket")
+            or backup_receipt.get("output_keys_sha256") != r2_receipt.get("output_keys_sha256")
+            or not backup_receipt.get("output_objects_sha256")
+            or not backup_receipt.get("manifest_key")
+            or not backup_receipt.get("manifest_sha256")
+        ):
+            raise MediaProcessingError("Live outputs do not have verified backup receipts.", PUBLICATION_FAILED_ERROR)
+    elif not is_automation_job(job):
         raise MediaProcessingError("Media job is not owned by automation.", PUBLICATION_FAILED_ERROR)
     if (
         job.status != MediaProcessingStatus.SUCCEEDED
         or job.attachment_status != MediaAttachmentStatus.ATTACHED
-        or not job.staging_deleted_at
+        or (not is_live_job and not job.staging_deleted_at)
     ):
         raise MediaProcessingError("Media job is not ready for publication.", PUBLICATION_FAILED_ERROR)
     if job.cleanup_status != MediaCleanupStatus.NOT_REQUESTED:
         raise MediaProcessingError("Media upload cleanup has been requested.", PUBLICATION_FAILED_ERROR)
-    if not automation_lesson_media_complete(job.lesson_id, exclude_job_id=job.pk):
+    if is_live_job:
+        children = list(live_parent.media_jobs.order_by("part_id", "pk"))
+        expected_parts = live_parent.part_ids if isinstance(live_parent.part_ids, list) else []
+        if (
+            len(expected_parts) not in {1, 2}
+            or {child.part_id for child in children} != set(expected_parts)
+            or len(children) != len(expected_parts)
+            or any(
+                child.lesson_id != live_parent.lesson_id
+                or child.status != MediaProcessingStatus.SUCCEEDED
+                or child.attachment_status != MediaAttachmentStatus.ATTACHED
+                for child in children
+            )
+        ):
+            raise MediaProcessingError("Live media parts are still processing.", PUBLICATION_FAILED_ERROR)
+    elif not automation_lesson_media_complete(job.lesson_id, exclude_job_id=job.pk):
         # A multi-file lecture publishes once, after every source file is ready.
         raise MediaProcessingError("Media files are still processing.", PUBLICATION_FAILED_ERROR)
 
@@ -1126,7 +1178,7 @@ def publish_attached_lesson(job_id: Any) -> MediaProcessingJob:
             PUBLICATION_FAILED_ERROR,
         )
     if lesson.status == PublicationStatus.DRAFT:
-        if job.error_code not in PUBLICATION_ERROR_CODES:
+        if job.error_code not in PUBLICATION_ERROR_CODES and not is_live_job:
             raise MediaProcessingError("Media job has no pending publication.", PUBLICATION_FAILED_ERROR)
         lesson.status = PublicationStatus.PUBLISHED
         lesson.publication_event_version += 1
@@ -1142,6 +1194,42 @@ def publish_attached_lesson(job_id: Any) -> MediaProcessingJob:
     # The transaction decorator commits before this function returns. The
     # caller performs notification fan-out after that commit.
     return job
+
+
+def publish_live_lesson(job_id: Any) -> MediaProcessingJob:
+    """Publish a V2 lesson only after R2 and academic-backup receipts exist."""
+    prepared = publish_attached_lesson(job_id)
+    if prepared.error_code in PUBLICATION_ERROR_CODES:
+        published = finish_lesson_publication(job_id)
+    else:
+        published = prepared
+    if not published.live_processing_job_id or published.lesson.status != PublicationStatus.PUBLISHED:
+        raise MediaProcessingError("Live lesson publication did not complete.", PUBLICATION_FAILED_ERROR)
+    from .models import LiveLectureProcessingJob
+
+    with transaction.atomic():
+        parent = LiveLectureProcessingJob.objects.select_for_update().get(pk=published.live_processing_job_id)
+        if not parent.r2_verified_receipt or not parent.academic_backup_receipt:
+            raise MediaProcessingError("Live publication receipts are missing.", PUBLICATION_FAILED_ERROR)
+        if parent.state != LiveLectureProcessingJob.State.PUBLISHED or not parent.publication_receipt:
+            now = timezone.now()
+            parent.publication_receipt = {
+                "revision": parent.revision,
+                "lesson_id": str(parent.lesson_id),
+                "part_ids": list(parent.part_ids or []),
+                "r2_verified": True,
+                "academic_backup_verified": True,
+                "published_at_utc": now.isoformat().replace("+00:00", "Z"),
+            }
+            parent.state = LiveLectureProcessingJob.State.PUBLISHED
+            parent.stage = "published"
+            parent.progress_percent = 100
+            parent.error_code = ""
+            parent.save(update_fields=[
+                "publication_receipt", "state", "stage", "progress_percent", "error_code", "updated_at",
+            ])
+    published.refresh_from_db()
+    return published
 
 
 def finish_lesson_publication(job_id: Any) -> MediaProcessingJob:
@@ -1341,7 +1429,14 @@ def _terminate_process(process) -> None:
             pass
 
 
-def probe_source(source_path: str, source_kind: str, *, cancellation_check=None) -> MediaProbe:
+def probe_source(
+    source_path: str,
+    source_kind: str,
+    *,
+    cancellation_check=None,
+    max_duration_seconds: int | None = None,
+    timeout_seconds: int | None = None,
+) -> MediaProbe:
     """Inspect a downloaded source with ffprobe and enforce basic limits."""
     if cancellation_check:
         cancellation_check()
@@ -1357,9 +1452,10 @@ def probe_source(source_path: str, source_kind: str, *, cancellation_check=None)
     command = _binary_command("ffprobe", [
         "-v", "error", "-print_format", "json", "-show_format", "-show_streams", source_path,
     ])
+    limits = media_limits()
     completed = _run_probe_command(
         command,
-        timeout=media_limits()["job_timeout"],
+        timeout=timeout_seconds if timeout_seconds is not None else limits["job_timeout"],
         cancellation_check=cancellation_check,
     )
     if completed.returncode:
@@ -1382,7 +1478,8 @@ def probe_source(source_path: str, source_kind: str, *, cancellation_check=None)
             return 0.0
 
     duration = max(format_duration, stream_duration(video), stream_duration(audio))
-    if duration <= 0 or duration > media_limits()["max_duration"]:
+    duration_limit = max_duration_seconds if max_duration_seconds is not None else limits["max_duration"]
+    if duration <= 0 or duration > duration_limit:
         raise MediaProcessingError(_("The media duration exceeds the allowed limit."), "duration_limit")
     if source_kind == "video" and not video:
         raise MediaProcessingError(_("The video source has no video stream."), "missing_video_stream")
@@ -1466,6 +1563,7 @@ def _run_hls(
     deadline: float | None = None,
     start_ms: int | None = None,
     end_ms: int | None = None,
+    limits: dict[str, Any] | None = None,
 ) -> tuple[str, list[str]]:
     """Encode one HLS rendition from a local source.
 
@@ -1476,7 +1574,7 @@ def _run_hls(
     intermediate is segmented separately for the audio player and MP3.
     """
     os.makedirs(output_dir, exist_ok=True)
-    limits = media_limits()
+    limits = limits or media_limits()
     segment_seconds = segment_seconds or limits["segment_seconds"]
     playlist = os.path.join(output_dir, f"{base_name}.m3u8")
     segment_pattern = os.path.join(output_dir, f"{base_name}_%03d.ts")
@@ -1538,6 +1636,7 @@ def _encode_hls_with_size_cap(
     deadline: float | None = None,
     start_ms: int | None = None,
     end_ms: int | None = None,
+    limits: dict[str, Any] | None = None,
 ) -> tuple[str, list[str]]:
     """Encode HLS with an adaptive segment-size target.
 
@@ -1547,7 +1646,7 @@ def _encode_hls_with_size_cap(
     exceeded: the size check is an operational quality target, not a reason to
     reject an otherwise valid uploaded source.
     """
-    limits = media_limits()
+    limits = limits or media_limits()
     target_seconds = limits["segment_seconds"]
     attempts = []
     for rate_scale, seconds in (
@@ -1591,6 +1690,7 @@ def _encode_hls_with_size_cap(
             deadline=deadline,
             start_ms=start_ms,
             end_ms=end_ms,
+            limits=limits,
         )
         oversized = _oversized_segments(output_dir, names, limits["max_segment_bytes"])
         if not oversized:
@@ -1616,6 +1716,7 @@ def _prepare_audio(
     deadline: float | None = None,
     start_ms: int | None = None,
     end_ms: int | None = None,
+    limits: dict[str, Any] | None = None,
 ) -> str:
     """Return the AAC audio source used for the audio HLS and MP3 outputs.
 
@@ -1625,17 +1726,18 @@ def _prepare_audio(
     """
     if probe.source_kind == "audio" and source_path.lower().endswith(".mp3") and probe.audio_codec == "mp3":
         return source_path
+    limits = limits or media_limits()
     output = os.path.join(work_dir, "audio-intermediate.m4a")
     command = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", source_path,
         *ffmpeg_interval_args(start_ms, end_ms),
         "-map", "0:a:0", "-vn",
-        *audio_encode_args(probe, media_limits()),
+        *audio_encode_args(probe, limits),
         "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", output,
     ]
     _run_command(
         command,
-        timeout=_attempt_timeout(media_limits()["job_timeout"], deadline),
+        timeout=_attempt_timeout(limits["job_timeout"], deadline),
         progress_callback=progress_callback,
         duration=duration,
         cancellation_check=cancellation_check,
@@ -1665,14 +1767,16 @@ def _make_mp3(
     progress_callback=None,
     cancellation_check=None,
     deadline: float | None = None,
+    limits: dict[str, Any] | None = None,
 ) -> str:
+    limits = limits or media_limits()
     output = os.path.join(work_dir, "downloadable.mp3")
     if source_kind == "audio" and source_path.lower().endswith(".mp3"):
         _copy_file_with_cancellation(source_path, output, cancellation_check)
         return output
     _run_command(
-        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", audio_path, "-vn", "-c:a", "libmp3lame", "-b:a", media_limits()["mp3_bitrate"], "-progress", "pipe:1", "-nostats", output],
-        timeout=_attempt_timeout(media_limits()["job_timeout"], deadline),
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", audio_path, "-vn", "-c:a", "libmp3lame", "-b:a", limits["mp3_bitrate"], "-progress", "pipe:1", "-nostats", output],
+        timeout=_attempt_timeout(limits["job_timeout"], deadline),
         progress_callback=progress_callback,
         duration=duration,
         cancellation_check=cancellation_check,
@@ -1879,7 +1983,9 @@ def run_media_job(
     created_keys: list[str] = []
     # One wall-clock budget covers every adaptive re-encode, so a repeated
     # oversize retry cannot hold a media slot for hours.
-    deadline = time.monotonic() + media_limits()["job_budget"]
+    is_live_job = bool(job.live_processing_job_id)
+    limits = {**media_limits(), **(live_media_limits() if is_live_job else {})}
+    deadline = time.monotonic() + limits["job_budget"]
     base_cancellation_check = cancellation_check
 
     def deadline_cancellation_check() -> None:
@@ -1935,6 +2041,14 @@ def run_media_job(
                     or os.path.getsize(resolved_source) != live_job.source_size_bytes
                 ):
                     raise MediaProcessingError("Live lecture source is unavailable.", "live_source_unavailable")
+                source_size = os.path.getsize(resolved_source)
+                if source_size > limits["max_source_size"]:
+                    raise MediaProcessingError("Live lecture source exceeds the V2 source limit.", "live_source_size_limit")
+                if (
+                    capacity["free_disk_bytes"] is not None
+                    and capacity["free_disk_bytes"] < source_size + limits["minimum_free_disk_bytes"]
+                ):
+                    raise MediaProcessingError("Live media work volume is below its configured reserve.", "live_media_storage_pressure")
                 live_digest = hashlib.sha256()
                 with open(resolved_source, "rb") as live_source:
                     while True:
@@ -1963,6 +2077,10 @@ def run_media_job(
                 source_path,
                 job.source_kind,
                 cancellation_check=cancellation_check,
+                **({
+                    "max_duration_seconds": limits["max_duration"],
+                    "timeout_seconds": limits["job_timeout"],
+                } if is_live_job else {}),
             )
             if start_ms is not None and end_ms is not None and end_ms > round(probe.duration * 1000):
                 raise MediaProcessingError("Live lecture part is outside its source.", "live_interval_invalid")
@@ -2019,12 +2137,14 @@ def run_media_job(
                             deadline=deadline,
                             start_ms=start_ms,
                             end_ms=end_ms,
+                            limits=limits,
                         )
                         audio_playlist, audio_names = _encode_hls_with_size_cap(
                             audio_path, audio_output_dir, f"{job.output_base_name}_audio",
                             "a:0", effective_duration, stage_progress, probe=probe,
                             cancellation_check=audio_cancellation_check,
                             deadline=deadline,
+                            limits=limits,
                         )
                         mp3_path = _make_mp3(
                             audio_path,
@@ -2035,6 +2155,7 @@ def run_media_job(
                             stage_progress,
                             audio_cancellation_check,
                             deadline=deadline,
+                            limits=limits,
                         )
                         audio_outputs.update(
                             playlist=audio_playlist,
@@ -2078,6 +2199,7 @@ def run_media_job(
                             deadline=deadline,
                             start_ms=start_ms,
                             end_ms=end_ms,
+                            limits=limits,
                         )
                         stage_seconds["video"] = time.monotonic() - video_started
                         if manifest_path:

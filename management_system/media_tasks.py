@@ -47,9 +47,11 @@ from .media_processing import (
     transition_job,
 )
 from .live_processing import (
+    backup_and_publish_live_outputs,
     process_live_lecture_revision,
     record_verified_r2_outputs,
     release_live_v2_lock,
+    schedule_live_backup_and_publication,
     try_acquire_live_v2_lock,
 )
 from .media_storage import (
@@ -61,6 +63,7 @@ from .models import (
     LectureProgress,
     LectureProgressEvent,
     LectureWatchSession,
+    LiveLectureProcessingJob,
     MediaAttachmentStatus,
     MediaCleanupStatus,
     MediaProcessingJob,
@@ -537,7 +540,8 @@ def process_media_job(self, public_id: str):
             },
         )
         if job.live_processing_job_id and not attachment_error:
-            record_verified_r2_outputs(job.live_processing_job_id)
+            if record_verified_r2_outputs(job.live_processing_job_id):
+                schedule_live_backup_and_publication(job.live_processing_job_id)
         return result
 
     except MediaJobLeaseLost:
@@ -603,12 +607,24 @@ def process_media_job(self, public_id: str):
 
 @shared_task(
     bind=True,
+    acks_late=True,
+    reject_on_worker_lost=True,
     name="management_system.media_tasks.process_live_lecture",
     max_retries=0,
 )
 def process_live_lecture(self, session_id: str, revision: int):
     """Run one idempotent live revision through timing and media review."""
     return process_live_lecture_revision(session_id, revision)
+
+
+@shared_task(
+    acks_late=True,
+    reject_on_worker_lost=True,
+    name="management_system.media_tasks.backup_live_outputs",
+)
+def backup_live_outputs(processing_job_id: int):
+    """Verify academic backup copies and finish publication when configured."""
+    return {"published": backup_and_publish_live_outputs(processing_job_id)}
 
 
 @shared_task(
@@ -656,7 +672,8 @@ def retry_media_attachment(public_id: str):
             finished.error_message = PUBLICATION_PENDING_MESSAGE
         finished.save(update_fields=["staging_deleted_at", "error_code", "error_message"])
     if finished.live_processing_job_id:
-        record_verified_r2_outputs(finished.live_processing_job_id)
+        if record_verified_r2_outputs(finished.live_processing_job_id):
+            schedule_live_backup_and_publication(finished.live_processing_job_id)
     if is_automation_job(finished) and automation_lesson_media_complete(
         finished.lesson_id, exclude_job_id=finished.pk
     ):
@@ -1115,6 +1132,33 @@ def recover_pending_media_jobs(limit: int = 100):
     queued_count = 0
     failed_count = 0
     cleanup_queued_count = 0
+    live_processing_recovered = 0
+    live_processing_ids = list(
+        LiveLectureProcessingJob.objects.filter(
+            state=LiveLectureProcessingJob.State.QUEUED,
+            updated_at__lte=now - timedelta(seconds=60),
+            media_jobs__isnull=True,
+        ).order_by("pk").values_list("pk", "session_id", "revision")[:limit]
+    )
+    for live_job_pk, session_id, revision in live_processing_ids:
+        should_dispatch = False
+        with transaction.atomic():
+            live_job = LiveLectureProcessingJob.objects.select_for_update().filter(
+                pk=live_job_pk,
+                state=LiveLectureProcessingJob.State.QUEUED,
+                updated_at__lte=now - timedelta(seconds=60),
+            ).first()
+            if live_job is not None and not live_job.media_jobs.exists():
+                live_job.updated_at = now
+                live_job.save(update_fields=["updated_at"])
+                should_dispatch = True
+        if should_dispatch:
+            current_app.send_task(
+                "management_system.media_tasks.process_live_lecture",
+                args=[str(session_id), revision],
+                queue="media",
+            )
+            live_processing_recovered += 1
     candidate_ids = list(
         MediaProcessingJob.objects.filter(
             status=MediaProcessingStatus.AWAITING_UPLOAD,
@@ -1321,7 +1365,7 @@ def recover_pending_media_jobs(limit: int = 100):
             )
             publication_recovered += 1
 
-    if queued_count or failed_count or cleanup_queued_count or attachment_recovered or publication_recovered:
+    if queued_count or failed_count or cleanup_queued_count or attachment_recovered or publication_recovered or live_processing_recovered:
         logger.info(
             "pending media jobs recovered",
             extra={
@@ -1331,6 +1375,7 @@ def recover_pending_media_jobs(limit: int = 100):
                 "cleanup_queued": cleanup_queued_count,
                 "attachment_recovered": attachment_recovered,
                 "publication_recovered": publication_recovered,
+                "live_processing_recovered": live_processing_recovered,
             },
         )
     return {
@@ -1339,6 +1384,7 @@ def recover_pending_media_jobs(limit: int = 100):
         "cleanup_queued": cleanup_queued_count,
         "attachment_recovered": attachment_recovered,
         "publication_recovered": publication_recovered,
+        "live_processing_recovered": live_processing_recovered,
     }
 
 
@@ -1370,6 +1416,7 @@ def retry_automation_publication(public_id: str):
 __all__ = [
     "process_media_job",
     "process_live_lecture",
+    "backup_live_outputs",
     "cleanup_media_upload",
     "enqueue_media_cleanup",
     "recover_pending_media_jobs",
