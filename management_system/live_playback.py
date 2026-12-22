@@ -96,7 +96,7 @@ def current_live_session_for_offering(user, offering_id: int) -> LiveLectureSess
     """Return a currently active lecture only to an actively enrolled student."""
     if not settings.LIVE_STREAMING_DEPLOYMENT_ENABLED:
         return None
-    if not getattr(user, "is_authenticated", False) or not user.role or user.role.role != "student":
+    if not user.is_authenticated or not user.role or user.role.role != "student":
         return None
     session = _lecture_session_for_offering(offering_id)
     if session is None:
@@ -106,7 +106,7 @@ def current_live_session_for_offering(user, offering_id: int) -> LiveLectureSess
 
 
 def _check_student_access(user, lecture_session: LiveLectureSession) -> None:
-    if not getattr(user, "is_authenticated", False) or not user.role or user.role.role != "student":
+    if not user.is_authenticated or not user.role or user.role.role != "student":
         _fail("forbidden", 403)
     offering = lecture_session.schedule.meeting.course_offering
     if not user_can_write_offering_activity(user, offering):
@@ -136,11 +136,20 @@ def _playlist_window(
         resume_fragment = lecture_session.fragments.filter(
             start_ms__lte=position_ms,
             end_ms__gt=position_ms,
-            sequence__gte=start,
-            sequence__lte=end,
         ).order_by("sequence").first()
-        if resume_fragment is not None:
-            first_sequence = max(start, resume_fragment.sequence - 2)
+        if resume_fragment is None:
+            # A resume cursor in a media gap must wait for a backfill or an
+            # explicit later resume. Do not jump the student to the live edge.
+            return [], 0
+        containing_range = next(
+            ((range_start, range_end) for range_start, range_end in ranges
+             if range_start <= resume_fragment.sequence <= range_end),
+            None,
+        )
+        if containing_range is None:
+            return [], 0
+        start, end = containing_range
+        first_sequence = max(start, resume_fragment.sequence - 2)
     fragments = list(
         lecture_session.fragments.filter(sequence__gte=first_sequence, sequence__lte=end)
         .filter(sequence__lte=first_sequence + LIVE_PLAYLIST_SEGMENTS - 1)
@@ -158,7 +167,6 @@ def start_live_viewing_session(
 ) -> tuple[LiveViewingSession, str, int, int | None]:
     """Replace the student's prior live lease and issue a one-use bearer secret."""
     now = timezone.now()
-    _check_student_access(user, lecture_session)
     if not _session_is_live(lecture_session, now):
         _fail("live_ended", 410)
 
@@ -196,17 +204,19 @@ def start_live_viewing_session(
             evidence.save(update_fields=["status", "updated_at"])
 
     resume_position = evidence.last_position_ms
-    _fragments, first_sequence = _playlist_window(lecture_session, resume_position)
-    first_start = (
-        lecture_session.fragments.filter(sequence=first_sequence).values_list("start_ms", flat=True).first()
-        if first_sequence or lecture_session.committed_ranges
-        else 0
-    )
-    return view, token, int(first_start or 0), resume_position
+    fragments, _first_sequence = _playlist_window(lecture_session, resume_position)
+    first_start = fragments[0].start_ms if fragments else (resume_position or 0)
+    return view, token, int(first_start), resume_position
 
 
-def _view_session(user, viewer_session_id: str, token: str) -> LiveViewingSession:
-    if not getattr(user, "is_authenticated", False):
+def _view_session(
+    user,
+    viewer_session_id: str,
+    token: str,
+    *,
+    check_access: bool = True,
+) -> LiveViewingSession:
+    if not user.is_authenticated:
         _fail("unauthenticated", 401)
     if not isinstance(viewer_session_id, str) or len(viewer_session_id) > 64:
         _fail("session_not_found", 404)
@@ -224,7 +234,8 @@ def _view_session(user, viewer_session_id: str, token: str) -> LiveViewingSessio
     digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
     if not hmac.compare_digest(digest, view.token_hash):
         _fail("forbidden", 403)
-    _check_student_access(user, view.lecture_session)
+    if check_access:
+        _check_student_access(user, view.lecture_session)
     return view
 
 
@@ -246,12 +257,20 @@ def live_view_status(user, lecture_session_id, viewer_session_id: str, token: st
     lecture_session = view.lecture_session
     ended = not _session_is_live(lecture_session, now)
     expired = view.ended_at is not None or now >= view.expires_at
+    evidence = LiveLectureAttendanceEvidence.objects.filter(
+        student=view.student,
+        lecture_session=lecture_session,
+    ).first()
+    resume_position = evidence.last_position_ms if evidence else None
+    fragments, _first_sequence = _playlist_window(lecture_session, resume_position)
+    timeline_start_ms = fragments[0].start_ms if fragments else (resume_position or 0)
     return {
         "version": 1,
         "live_state": "ended" if ended else "active",
         "viewer_state": "expired" if expired else "active",
         "effective_stop_utc": lecture_session.effective_stop_utc.isoformat(),
         "actual_stop_utc": lecture_session.actual_stop_utc.isoformat() if lecture_session.actual_stop_utc else None,
+        "timeline_start_ms": timeline_start_ms,
         "safe_to_delete_local": False,
     }
 
@@ -348,8 +367,6 @@ def _normalize_heartbeat(payload: object) -> tuple[str, str, int, int, list[list
             _fail("invalid_live_heartbeat")
         ranges.append([start, end])
     normalized_ranges = _merge_ranges(ranges)
-    if _range_size(normalized_ranges) > active_ms + 2000:
-        _fail("invalid_live_heartbeat")
     canonical = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     digest = hashlib.sha256(canonical).hexdigest()
     return viewer_session_id, token, sequence, active_ms, normalized_ranges, digest
@@ -357,13 +374,16 @@ def _normalize_heartbeat(payload: object) -> tuple[str, str, int, int, list[list
 
 def apply_live_heartbeat(user, payload: object) -> dict:
     viewer_session_id, token, sequence, active_ms, ranges, digest = _normalize_heartbeat(payload)
-    view = _view_session(user, viewer_session_id, token)
-    now = timezone.now()
+    view = _view_session(user, viewer_session_id, token, check_access=False)
     with transaction.atomic():
-        view = LiveViewingSession.objects.select_for_update().select_related(
-            "lecture_session__schedule__meeting__course_offering__academic_year_level__academic_year",
-        ).get(pk=view.pk)
-        _check_student_access(user, view.lecture_session)
+        # Match start/stop lock order: lecture session, viewer lease, evidence.
+        lecture_session = LiveLectureSession.objects.select_for_update().select_related(
+            "schedule__meeting__course_offering__academic_year_level__academic_year",
+        ).get(pk=view.lecture_session_id)
+        view = LiveViewingSession.objects.select_for_update().get(pk=view.pk)
+        view.lecture_session = lecture_session
+        now = timezone.now()
+        _check_student_access(user, lecture_session)
         if view.ended_at is not None or now >= view.expires_at:
             _fail("viewer_expired", 401)
         if not _session_is_live(view.lecture_session, now):
@@ -372,6 +392,11 @@ def apply_live_heartbeat(user, payload: object) -> dict:
             return view.last_acknowledgement
         if sequence <= view.heartbeat_sequence:
             _fail("heartbeat_sequence_conflict", 409)
+
+        elapsed_ms = max(0, min(LIVE_HEARTBEAT_MS, int((now - view.last_heartbeat).total_seconds() * 1000)))
+        credited_ms = min(active_ms, elapsed_ms)
+        if _range_size(ranges) > credited_ms:
+            _fail("invalid_live_heartbeat")
 
         evidence = LiveLectureAttendanceEvidence.objects.select_for_update().filter(
             student=user,
@@ -398,8 +423,6 @@ def apply_live_heartbeat(user, payload: object) -> dict:
                 "watched_ranges_ms", "unique_watched_ms", "last_position_ms", "status", "updated_at",
             ])
 
-        elapsed_ms = max(0, min(LIVE_HEARTBEAT_MS, int((now - view.last_heartbeat).total_seconds() * 1000)))
-        credited_ms = min(active_ms, elapsed_ms)
         view.last_heartbeat = now
         view.expires_at = now + timedelta(seconds=LIVE_LEASE_SECONDS)
         view.heartbeat_sequence = sequence
