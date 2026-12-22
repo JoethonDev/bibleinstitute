@@ -28,6 +28,12 @@ from django.db.models import Q
 from django.utils import timezone
 from django.utils.translation import gettext as _
 
+from .live_streaming import (
+    academic_backup_receipt_valid,
+    live_output_keys,
+    publication_receipt_published_at,
+    r2_verified_receipt_valid,
+)
 from .media_storage import (
     MediaOperationCancelled,
     STAGING_UPLOAD_URL_TTL_SECONDS,
@@ -1122,23 +1128,41 @@ def publish_attached_lesson(job_id: Any) -> MediaProcessingJob:
         from .models import LiveLectureProcessingJob
 
         live_parent = LiveLectureProcessingJob.objects.select_for_update().get(pk=job.live_processing_job_id)
-        r2_receipt = live_parent.r2_verified_receipt or {}
-        backup_receipt = live_parent.academic_backup_receipt or {}
+        expected_parts = live_parent.part_ids if isinstance(live_parent.part_ids, list) else []
+        children = list(live_parent.media_jobs.order_by("part_id", "pk"))
+        keys = live_output_keys(children)
+        key_digest = hashlib.sha256("\n".join(keys).encode("utf-8")).hexdigest() if keys else ""
         if (
-            r2_receipt.get("revision") != live_parent.revision
-            or r2_receipt.get("lesson_id") != str(live_parent.lesson_id)
-            or r2_receipt.get("part_ids") != live_parent.part_ids
-            or not isinstance(r2_receipt.get("output_object_count"), int)
-            or r2_receipt.get("output_object_count", 0) < 1
-            or not r2_receipt.get("output_keys_sha256")
-            or backup_receipt.get("revision") != live_parent.revision
-            or backup_receipt.get("lesson_id") != str(live_parent.lesson_id)
-            or backup_receipt.get("part_ids") != live_parent.part_ids
-            or not backup_receipt.get("bucket")
-            or backup_receipt.get("output_keys_sha256") != r2_receipt.get("output_keys_sha256")
-            or not backup_receipt.get("output_objects_sha256")
-            or not backup_receipt.get("manifest_key")
-            or not backup_receipt.get("manifest_sha256")
+            job.lesson_id != live_parent.lesson_id
+            or job.part_id not in expected_parts
+            or not expected_parts
+            or len(expected_parts) not in {1, 2}
+            or len(children) != len(expected_parts)
+            or {child.part_id for child in children} != set(expected_parts)
+            or any(
+                child.lesson_id != live_parent.lesson_id
+                or child.status != MediaProcessingStatus.SUCCEEDED
+                or child.attachment_status != MediaAttachmentStatus.ATTACHED
+                for child in children
+            )
+            or not keys
+            or not r2_verified_receipt_valid(
+                live_parent.r2_verified_receipt,
+                revision=live_parent.revision,
+                lesson_id=live_parent.lesson_id,
+                part_ids=live_parent.part_ids,
+                output_keys_sha256=key_digest,
+                media_job_ids=[str(child.public_id) for child in children],
+            )
+            or not academic_backup_receipt_valid(
+                live_parent.academic_backup_receipt,
+                revision=live_parent.revision,
+                lesson_id=live_parent.lesson_id,
+                part_ids=live_parent.part_ids,
+                session_id=live_parent.session_id,
+                output_keys_sha256=key_digest,
+                output_object_count=len(keys),
+            )
         ):
             raise MediaProcessingError("Live outputs do not have verified backup receipts.", PUBLICATION_FAILED_ERROR)
     elif not is_automation_job(job):
@@ -1209,11 +1233,53 @@ def publish_live_lesson(job_id: Any) -> MediaProcessingJob:
 
     with transaction.atomic():
         parent = LiveLectureProcessingJob.objects.select_for_update().get(pk=published.live_processing_job_id)
-        if not parent.r2_verified_receipt or not parent.academic_backup_receipt:
+        expected_parts = parent.part_ids if isinstance(parent.part_ids, list) else []
+        children = list(parent.media_jobs.order_by("part_id", "pk"))
+        keys = live_output_keys(children)
+        key_digest = hashlib.sha256("\n".join(keys).encode("utf-8")).hexdigest() if keys else ""
+        if (
+            parent.lesson_id != published.lesson_id
+            or not expected_parts
+            or len(expected_parts) not in {1, 2}
+            or len(children) != len(expected_parts)
+            or {child.part_id for child in children} != set(expected_parts)
+            or any(
+                child.lesson_id != parent.lesson_id
+                or child.status != MediaProcessingStatus.SUCCEEDED
+                or child.attachment_status != MediaAttachmentStatus.ATTACHED
+                for child in children
+            )
+            or not keys
+            or not r2_verified_receipt_valid(
+                parent.r2_verified_receipt,
+                revision=parent.revision,
+                lesson_id=parent.lesson_id,
+                part_ids=parent.part_ids,
+                output_keys_sha256=key_digest,
+                media_job_ids=[str(child.public_id) for child in children],
+            )
+            or not academic_backup_receipt_valid(
+                parent.academic_backup_receipt,
+                revision=parent.revision,
+                lesson_id=parent.lesson_id,
+                part_ids=parent.part_ids,
+                session_id=parent.session_id,
+                output_keys_sha256=key_digest,
+                output_object_count=len(keys),
+            )
+        ):
             raise MediaProcessingError("Live publication receipts are missing.", PUBLICATION_FAILED_ERROR)
-        if parent.state != LiveLectureProcessingJob.State.PUBLISHED or not parent.publication_receipt:
+        if parent.state == LiveLectureProcessingJob.State.PUBLISHED:
+            if publication_receipt_published_at(
+                parent.publication_receipt,
+                revision=parent.revision,
+                lesson_id=parent.lesson_id,
+                part_ids=parent.part_ids,
+            ) is None:
+                raise MediaProcessingError("Live publication receipt is invalid.", PUBLICATION_FAILED_ERROR)
+        else:
             now = timezone.now()
-            parent.publication_receipt = {
+            receipt = {
                 "revision": parent.revision,
                 "lesson_id": str(parent.lesson_id),
                 "part_ids": list(parent.part_ids or []),
@@ -1221,6 +1287,14 @@ def publish_live_lesson(job_id: Any) -> MediaProcessingJob:
                 "academic_backup_verified": True,
                 "published_at_utc": now.isoformat().replace("+00:00", "Z"),
             }
+            if publication_receipt_published_at(
+                receipt,
+                revision=parent.revision,
+                lesson_id=parent.lesson_id,
+                part_ids=parent.part_ids,
+            ) is None:
+                raise MediaProcessingError("Live publication receipt is invalid.", PUBLICATION_FAILED_ERROR)
+            parent.publication_receipt = receipt
             parent.state = LiveLectureProcessingJob.State.PUBLISHED
             parent.stage = "published"
             parent.progress_percent = 100

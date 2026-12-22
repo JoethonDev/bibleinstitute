@@ -20,14 +20,21 @@ from pathlib import Path
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from .models import (
+    Lesson,
     LiveLectureAttendanceEvidence,
     LiveLectureFragment,
+    LiveLectureProcessingJob,
     LiveLectureSchedule,
     LiveLectureSession,
     LiveLectureSourceRequest,
+    LiveViewingSession,
+    MediaAttachmentStatus,
+    MediaProcessingJob,
+    MediaProcessingStatus,
     PublicationStatus,
 )
 
@@ -82,6 +89,300 @@ def _iso_utc(value: datetime) -> str:
     return value.astimezone(datetime_timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def parse_utc_timestamp(value: object) -> datetime | None:
+    """Parse one strict timedelta-zero UTC timestamp or return None."""
+    try:
+        return _utc_datetime(value, code="invalid_utc_timestamp")
+    except LiveLectureError:
+        return None
+
+
+def _bounded_text(value: object, *, maximum: int) -> str | None:
+    if not isinstance(value, str) or not 1 <= len(value) <= maximum:
+        return None
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        return None
+    return value
+
+
+def _valid_part_id_list(value: object) -> list[str] | None:
+    if not isinstance(value, list) or not 1 <= len(value) <= 2:
+        return None
+    if any(not isinstance(part, str) or not _PART_ID_RE.fullmatch(part) for part in value):
+        return None
+    if len(set(value)) != len(value):
+        return None
+    return list(value)
+
+
+def publication_receipt_published_at(
+    receipt: object,
+    *,
+    revision: int,
+    lesson_id: object,
+    part_ids: object,
+) -> datetime | None:
+    """Return the verified UTC publication time for one exact receipt shape."""
+    keys = {
+        "revision", "lesson_id", "part_ids", "r2_verified",
+        "academic_backup_verified", "published_at_utc",
+    }
+    if not isinstance(receipt, dict) or set(receipt) != keys:
+        return None
+    if type(receipt.get("revision")) is not int or receipt["revision"] != revision or revision < 1:
+        return None
+    lesson_text = _bounded_text(receipt.get("lesson_id"), maximum=100)
+    if lesson_id is None or lesson_text is None or lesson_text != str(lesson_id):
+        return None
+    expected_parts = _valid_part_id_list(part_ids)
+    receipt_parts = _valid_part_id_list(receipt.get("part_ids"))
+    if expected_parts is None or receipt_parts != expected_parts:
+        return None
+    if receipt.get("r2_verified") is not True or receipt.get("academic_backup_verified") is not True:
+        return None
+    return parse_utc_timestamp(receipt.get("published_at_utc"))
+
+
+def r2_verified_receipt_valid(
+    receipt: object,
+    *,
+    revision: int,
+    lesson_id: object,
+    part_ids: object,
+    output_keys_sha256: str,
+    media_job_ids: list[str] | None = None,
+) -> bool:
+    """Validate the persisted R2 verification receipt against current outputs."""
+    keys = {
+        "version", "revision", "lesson_id", "part_ids", "media_job_ids",
+        "output_object_count", "output_keys_sha256", "verification_method",
+        "verified_at_utc",
+    }
+    if not isinstance(receipt, dict) or set(receipt) != keys:
+        return False
+    if receipt.get("version") != 1 or isinstance(receipt.get("version"), bool):
+        return False
+    if type(receipt.get("revision")) is not int or receipt["revision"] != revision or revision < 1:
+        return False
+    lesson_text = _bounded_text(receipt.get("lesson_id"), maximum=100)
+    expected_parts = _valid_part_id_list(part_ids)
+    if (
+        lesson_id is None
+        or lesson_text is None
+        or lesson_text != str(lesson_id)
+        or expected_parts is None
+        or _valid_part_id_list(receipt.get("part_ids")) != expected_parts
+    ):
+        return False
+    jobs = receipt.get("media_job_ids")
+    if (
+        not isinstance(jobs, list)
+        or len(jobs) != len(expected_parts)
+        or any(_bounded_text(item, maximum=100) is None for item in jobs)
+        or len(set(jobs)) != len(jobs)
+    ):
+        return False
+    if media_job_ids is not None and jobs != list(media_job_ids):
+        return False
+    count = receipt.get("output_object_count")
+    if type(count) is not int or not 1 <= count <= 10000:
+        return False
+    if receipt.get("output_keys_sha256") != output_keys_sha256:
+        return False
+    if _bounded_text(receipt.get("verification_method"), maximum=200) is None:
+        return False
+    return parse_utc_timestamp(receipt.get("verified_at_utc")) is not None
+
+
+def academic_backup_receipt_valid(
+    receipt: object,
+    *,
+    revision: int,
+    lesson_id: object,
+    part_ids: object,
+    session_id: object,
+    output_keys_sha256: str,
+    output_object_count: int,
+) -> bool:
+    """Validate the academic backup receipt against current outputs and revision."""
+    keys = {
+        "version", "revision", "lesson_id", "part_ids", "bucket", "prefix",
+        "output_object_count", "total_size_bytes", "output_keys_sha256",
+        "output_objects_sha256", "manifest_key", "manifest_sha256",
+        "verification_method", "verified_at_utc",
+    }
+    if not isinstance(receipt, dict) or set(receipt) != keys:
+        return False
+    if receipt.get("version") != 1 or isinstance(receipt.get("version"), bool):
+        return False
+    if type(receipt.get("revision")) is not int or receipt["revision"] != revision or revision < 1:
+        return False
+    lesson_text = _bounded_text(receipt.get("lesson_id"), maximum=100)
+    expected_parts = _valid_part_id_list(part_ids)
+    if (
+        lesson_id is None
+        or lesson_text is None
+        or lesson_text != str(lesson_id)
+        or expected_parts is None
+        or _valid_part_id_list(receipt.get("part_ids")) != expected_parts
+    ):
+        return False
+    bucket = receipt.get("bucket")
+    if (
+        not isinstance(bucket, str)
+        or not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket)
+        or bucket in {
+            str(getattr(settings, "R2_BUCKET_NAME", "") or "").strip(),
+            str(getattr(settings, "BACKUP_R2_BUCKET", "") or "").strip(),
+        }
+    ):
+        return False
+    prefix = f"live-academic/{session_id}/r{revision}/"
+    if receipt.get("prefix") != prefix:
+        return False
+    if (
+        type(receipt.get("output_object_count")) is not int
+        or receipt["output_object_count"] != output_object_count
+        or output_object_count < 1
+        or type(receipt.get("total_size_bytes")) is not int
+        or receipt["total_size_bytes"] < output_object_count
+    ):
+        return False
+    if receipt.get("output_keys_sha256") != output_keys_sha256:
+        return False
+    for field in ("output_objects_sha256", "manifest_sha256"):
+        value = receipt.get(field)
+        if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
+            return False
+    if receipt.get("manifest_key") != f"{prefix}MANIFEST.json":
+        return False
+    if _bounded_text(receipt.get("verification_method"), maximum=200) is None:
+        return False
+    return parse_utc_timestamp(receipt.get("verified_at_utc")) is not None
+
+
+def live_output_keys(children) -> list[str]:
+    """Return the sorted unique output keys owned by the live media children."""
+    return sorted({
+        key
+        for child in children
+        for key in [
+            *(child.output_keys or []),
+            child.manifest_key,
+            child.audio_manifest_key,
+            child.download_key,
+        ]
+        if isinstance(key, str) and key
+    })
+
+
+def live_safe_to_delete_local(
+    session: LiveLectureSession,
+    job: LiveLectureProcessingJob | None,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Return True only for 24h-eligible disposable local live spool cleanup.
+
+    Original audio and used raw media are never covered by this eligibility.
+    """
+    now = now or timezone.now()
+    if job is None or not session.complete_revision:
+        return False
+    if job.session_id != session.session_id or job.revision != session.complete_revision:
+        return False
+    if job.state != LiveLectureProcessingJob.State.PUBLISHED:
+        return False
+    schedule = session.schedule
+    expected_lesson_id = schedule.lesson_id
+    expected_parts = list(schedule.intended_parts or [])
+    if (
+        not expected_lesson_id
+        or job.lesson_id != expected_lesson_id
+        or not 1 <= len(expected_parts) <= 2
+        or job.part_ids != expected_parts
+    ):
+        return False
+    if not Lesson.objects.filter(pk=expected_lesson_id, status=PublicationStatus.PUBLISHED).exists():
+        return False
+    published_at = publication_receipt_published_at(
+        job.publication_receipt,
+        revision=session.complete_revision,
+        lesson_id=expected_lesson_id,
+        part_ids=expected_parts,
+    )
+    if published_at is None or now - published_at < timedelta(hours=24):
+        return False
+    children = list(job.media_jobs.order_by("part_id", "pk"))
+    if (
+        len(children) != len(expected_parts)
+        or {child.part_id for child in children} != set(expected_parts)
+        or any(
+            child.lesson_id != expected_lesson_id
+            or child.status != MediaProcessingStatus.SUCCEEDED
+            or child.attachment_status != MediaAttachmentStatus.ATTACHED
+            for child in children
+        )
+    ):
+        return False
+    keys = live_output_keys(children)
+    if not keys:
+        return False
+    key_digest = hashlib.sha256("\n".join(keys).encode("utf-8")).hexdigest()
+    if (
+        not r2_verified_receipt_valid(
+            job.r2_verified_receipt,
+            revision=session.complete_revision,
+            lesson_id=expected_lesson_id,
+            part_ids=expected_parts,
+            output_keys_sha256=key_digest,
+            media_job_ids=[str(child.public_id) for child in children],
+        )
+        or not academic_backup_receipt_valid(
+            job.academic_backup_receipt,
+            revision=session.complete_revision,
+            lesson_id=expected_lesson_id,
+            part_ids=expected_parts,
+            session_id=session.session_id,
+            output_keys_sha256=key_digest,
+            output_object_count=len(keys),
+        )
+    ):
+        return False
+    if (
+        session.capture_state != LiveLectureSession.CaptureState.STOPPED
+        or session.live_state != LiveLectureSession.LiveState.ENDED
+        or session.actual_stop_utc is None
+    ):
+        return False
+    if LiveViewingSession.objects.filter(
+        lecture_session=session,
+        ended_at__isnull=True,
+        expires_at__gt=now,
+    ).exists():
+        return False
+    if LiveLectureProcessingJob.objects.filter(session=session).filter(
+        Q(state=LiveLectureProcessingJob.State.WAITING_FOR_SOURCES)
+        | Q(state=LiveLectureProcessingJob.State.QUEUED)
+        | Q(state=LiveLectureProcessingJob.State.PROCESSING)
+    ).exists():
+        return False
+    if MediaProcessingJob.objects.filter(live_processing_job__session=session).filter(
+        Q(status=MediaProcessingStatus.QUEUED)
+        | Q(status=MediaProcessingStatus.PROCESSING)
+        | Q(status=MediaProcessingStatus.UPLOADING)
+        | Q(status=MediaProcessingStatus.VERIFYING)
+        | Q(status=MediaProcessingStatus.AWAITING_UPLOAD)
+    ).exists():
+        return False
+    if LiveLectureSourceRequest.objects.filter(
+        session=session,
+        state=LiveLectureSourceRequest.State.PENDING,
+    ).exists():
+        return False
+    return True
+
+
 def _normalize_open_payload(payload: object) -> dict:
     keys = {
         "version", "recording_session_id", "capture_run_id", "room", "channel",
@@ -134,6 +435,10 @@ def _normalize_open_payload(payload: object) -> dict:
         "video": video.copy(),
         "audio": audio.copy(),
     }
+
+
+def _range_size(ranges: list[list[int]]) -> int:
+    return sum(end - start for start, end in ranges)
 
 
 def _merge_sequence(ranges: list, sequence: int) -> list[list[int]]:
@@ -308,9 +613,10 @@ def live_status(session: LiveLectureSession, operation_receipt: dict | None = No
         "live_state": session.live_state,
         "processing_state": session.processing_state,
         "accepted_deadline_version": session.accepted_deadline_version,
-        # R2, academic backup, publication, terminal close and references must
-        # all be verified before an upstream spool can be removed.
-        "safe_to_delete_local": False,
+        # R2, academic backup, publication, terminal close, lease expiry,
+        # reference checks and 24h retention must all pass before local spool
+        # cleanup is eligible; protected original/raw media is never included.
+        "safe_to_delete_local": live_safe_to_delete_local(session, processing),
         "remote_processing": remote_processing,
         "operation_receipt": operation_receipt,
     }

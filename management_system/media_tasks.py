@@ -47,6 +47,9 @@ from .media_processing import (
     transition_job,
 )
 from .live_processing import (
+    BACKUP_PENDING_STAGES,
+    LIVE_BACKUP_DISPATCH_GRACE_SECONDS,
+    LIVE_PROCESSING_DISPATCH_GRACE_SECONDS,
     backup_and_publish_live_outputs,
     process_live_lecture_revision,
     record_verified_r2_outputs,
@@ -624,7 +627,8 @@ def process_live_lecture(self, session_id: str, revision: int):
 )
 def backup_live_outputs(processing_job_id: int):
     """Verify academic backup copies and finish publication when configured."""
-    return {"published": backup_and_publish_live_outputs(processing_job_id)}
+    status = backup_and_publish_live_outputs(processing_job_id)
+    return {"status": status, "published": status == "published"}
 
 
 @shared_task(
@@ -1133,20 +1137,25 @@ def recover_pending_media_jobs(limit: int = 100):
     failed_count = 0
     cleanup_queued_count = 0
     live_processing_recovered = 0
-    live_processing_ids = list(
-        LiveLectureProcessingJob.objects.filter(
-            state=LiveLectureProcessingJob.State.QUEUED,
-            updated_at__lte=now - timedelta(seconds=60),
-            media_jobs__isnull=True,
-        ).order_by("pk").values_list("pk", "session_id", "revision")[:limit]
-    )
+    live_processing_failed = 0
+    live_backup_recovered = 0
+    live_dispatch_grace = timedelta(seconds=LIVE_PROCESSING_DISPATCH_GRACE_SECONDS)
+    live_processing_ids = []
+    if settings.LIVE_STREAMING_DEPLOYMENT_ENABLED:
+        live_processing_ids = list(
+            LiveLectureProcessingJob.objects.filter(
+                state=LiveLectureProcessingJob.State.QUEUED,
+                updated_at__lte=now - live_dispatch_grace,
+                media_jobs__isnull=True,
+            ).order_by("pk").values_list("pk", "session_id", "revision")[:limit]
+        )
     for live_job_pk, session_id, revision in live_processing_ids:
         should_dispatch = False
         with transaction.atomic():
-            live_job = LiveLectureProcessingJob.objects.select_for_update().filter(
+            live_job = LiveLectureProcessingJob.objects.select_for_update(of=("self",)).filter(
                 pk=live_job_pk,
                 state=LiveLectureProcessingJob.State.QUEUED,
-                updated_at__lte=now - timedelta(seconds=60),
+                updated_at__lte=now - live_dispatch_grace,
             ).first()
             if live_job is not None and not live_job.media_jobs.exists():
                 live_job.updated_at = now
@@ -1159,6 +1168,86 @@ def recover_pending_media_jobs(limit: int = 100):
                 queue="media",
             )
             live_processing_recovered += 1
+
+    # Source assembly that lost its worker before creating child media jobs is
+    # left failed for explicit operator retry; never automatically rerun it.
+    owner_stale_before = now - timedelta(
+        seconds=int(getattr(settings, "LIVE_PROCESSING_OWNER_STALE_SECONDS", 3600)),
+    )
+    processing_ids = list(
+        LiveLectureProcessingJob.objects.filter(
+            state=LiveLectureProcessingJob.State.PROCESSING,
+            media_jobs__isnull=True,
+        ).order_by("pk").values_list("pk", flat=True)[:limit]
+    )
+    for processing_pk in processing_ids:
+        owner_lost_context = None
+        with transaction.atomic():
+            live_job = LiveLectureProcessingJob.objects.select_for_update(of=("self",)).filter(
+                pk=processing_pk,
+                state=LiveLectureProcessingJob.State.PROCESSING,
+                media_jobs__isnull=True,
+            ).first()
+            if live_job is None:
+                continue
+            owner_alive = (
+                media_worker_liveness(live_job.owner_id)
+                if live_job.owner_id else None
+            )
+            if owner_alive is True:
+                continue
+            heartbeat = live_job.heartbeat_at or live_job.updated_at
+            if owner_alive is not False and heartbeat and heartbeat > owner_stale_before:
+                continue
+            owner_lost_context = {
+                "processing_job_id": str(live_job.job_id),
+                "session_id": str(live_job.session_id),
+                "revision": live_job.revision,
+                "owner_id": live_job.owner_id,
+                "previous_stage": live_job.stage,
+            }
+            live_job.state = LiveLectureProcessingJob.State.FAILED
+            live_job.stage = "source_assembly"
+            live_job.progress_percent = None
+            live_job.error_code = "live_processing_owner_lost"
+            live_job.save(update_fields=[
+                "state", "stage", "progress_percent", "error_code", "updated_at",
+            ])
+        if owner_lost_context is not None:
+            live_processing_failed += 1
+            logger.warning(
+                "live processing owner lost; manual retry required",
+                extra={"event": "live_processing_owner_lost", **owner_lost_context},
+            )
+
+    # Re-dispatch pending backup/publication work only when the V2 lock is
+    # free and the previous dispatch is stale, avoiding duplicate queue work.
+    backup_lock = try_acquire_live_v2_lock()
+    if backup_lock is not None:
+        try:
+            backup_cutoff = now - timedelta(seconds=LIVE_BACKUP_DISPATCH_GRACE_SECONDS)
+            backup_ids = list(
+                LiveLectureProcessingJob.objects.filter(
+                    state=LiveLectureProcessingJob.State.REVIEW_REQUIRED,
+                    stage__in=sorted(BACKUP_PENDING_STAGES),
+                    r2_verified_receipt__isnull=False,
+                ).filter(
+                    Q(backup_dispatched_at__isnull=True)
+                    | Q(backup_dispatched_at__lte=backup_cutoff)
+                ).order_by("pk").values_list("pk", flat=True)[:limit]
+            )
+        finally:
+            release_live_v2_lock(backup_lock)
+        for backup_pk in backup_ids:
+            try:
+                if schedule_live_backup_and_publication(backup_pk):
+                    live_backup_recovered += 1
+            except Exception:
+                logger.warning(
+                    "live backup dispatch recovery failed",
+                    extra={"event": "live_backup_recovery_failed", "processing_job_id": backup_pk},
+                    exc_info=True,
+                )
     candidate_ids = list(
         MediaProcessingJob.objects.filter(
             status=MediaProcessingStatus.AWAITING_UPLOAD,
@@ -1365,7 +1454,7 @@ def recover_pending_media_jobs(limit: int = 100):
             )
             publication_recovered += 1
 
-    if queued_count or failed_count or cleanup_queued_count or attachment_recovered or publication_recovered or live_processing_recovered:
+    if queued_count or failed_count or cleanup_queued_count or attachment_recovered or publication_recovered or live_processing_recovered or live_processing_failed or live_backup_recovered:
         logger.info(
             "pending media jobs recovered",
             extra={
@@ -1376,6 +1465,8 @@ def recover_pending_media_jobs(limit: int = 100):
                 "attachment_recovered": attachment_recovered,
                 "publication_recovered": publication_recovered,
                 "live_processing_recovered": live_processing_recovered,
+                "live_processing_failed": live_processing_failed,
+                "live_backup_recovered": live_backup_recovered,
             },
         )
     return {
@@ -1385,6 +1476,8 @@ def recover_pending_media_jobs(limit: int = 100):
         "attachment_recovered": attachment_recovered,
         "publication_recovered": publication_recovered,
         "live_processing_recovered": live_processing_recovered,
+        "live_processing_failed": live_processing_failed,
+        "live_backup_recovered": live_backup_recovered,
     }
 
 

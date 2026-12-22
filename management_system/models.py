@@ -4510,6 +4510,9 @@ class LiveLectureProcessingJob(models.Model):
     timing_source_sha256 = models.CharField(max_length=64, blank=True, default="")
     timing_report = models.JSONField(default=dict, blank=True)
     approved_keep_ranges_ms = models.JSONField(default=list, blank=True)
+    # Review evidence is persisted with the job so an operator can act on
+    # exact missing-audio/black/silence intervals without reloading fragments.
+    review_evidence = models.JSONField(default=dict, blank=True)
     r2_verified_receipt = models.JSONField(null=True, blank=True)
     academic_backup_receipt = models.JSONField(null=True, blank=True)
     reviewed_at = models.DateTimeField(null=True, blank=True)
@@ -4520,6 +4523,10 @@ class LiveLectureProcessingJob(models.Model):
         blank=True,
         related_name="reviewed_live_processing_jobs",
     )
+    owner_id = models.CharField(max_length=128, blank=True, default="")
+    heartbeat_at = models.DateTimeField(null=True, blank=True)
+    attempt_count = models.PositiveSmallIntegerField(default=0)
+    backup_dispatched_at = models.DateTimeField(null=True, blank=True)
     error_code = models.CharField(max_length=80, blank=True, default="")
     publication_receipt = models.JSONField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)

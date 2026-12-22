@@ -260,19 +260,21 @@ class LiveLectureSourceRequestAdmin(AcademicContentReadOnlyAdmin):
 
 @admin.register(LiveLectureProcessingJob)
 class LiveLectureProcessingJobAdmin(AcademicContentReadOnlyAdmin):
-    list_display = ["session", "revision", "state", "stage", "progress_percent", "updated_at"]
-    list_filter = ["state", "timing_version"]
-    search_fields = ["session__recording_session_id", "job_id", "error_code"]
+    list_display = ["session", "revision", "state", "stage", "progress_percent", "error_code", "updated_at"]
+    list_filter = ["state", "stage", "timing_version"]
+    search_fields = ["session__recording_session_id", "job_id", "error_code", "owner_id"]
     list_select_related = ["session", "lesson"]
     readonly_fields = [
         "job_id", "session", "revision", "lesson", "part_ids", "source_path",
         "source_size_bytes", "source_sha256", "state", "stage", "progress_percent",
-        "timing_version", "timing_source_sha256", "timing_report", "error_code",
-        "r2_verified_receipt", "academic_backup_receipt", "publication_receipt",
+        "timing_version", "timing_source_sha256", "timing_report", "review_evidence",
+        "error_code", "r2_verified_receipt", "academic_backup_receipt", "publication_receipt",
+        "owner_id", "heartbeat_at", "attempt_count", "backup_dispatched_at",
         "created_at", "updated_at", "reviewed_at", "reviewed_by",
     ]
     actions = [
         "queue_reviewed_live_processing",
+        "retry_failed_live_processing",
         "retry_selected_live_media_jobs",
         "retry_live_academic_backup_and_publication",
     ]
@@ -306,6 +308,26 @@ class LiveLectureProcessingJobAdmin(AcademicContentReadOnlyAdmin):
         if queued:
             self.message_user(request, _("Queued %(count)d reviewed live lecture(s).") % {"count": queued})
 
+    @admin.action(description=_("Retry failed live source processing"))
+    def retry_failed_live_processing(self, request, queryset):
+        from .live_processing import LiveProcessingError, retry_failed_live_processing_job
+
+        queued = 0
+        for job in queryset.select_related("session"):
+            try:
+                queued += int(retry_failed_live_processing_job(job.pk, request.user))
+            except LiveProcessingError as exc:
+                self.message_user(
+                    request,
+                    _("%(session)s was not retried: %(reason)s") % {
+                        "session": job.session.recording_session_id,
+                        "reason": exc.code,
+                    },
+                    level=messages.ERROR,
+                )
+        if queued:
+            self.message_user(request, _("Queued %(count)d failed live source retry/retries.") % {"count": queued})
+
     @admin.action(description=_("Retry failed media jobs for selected live lectures"))
     def retry_selected_live_media_jobs(self, request, queryset):
         from .live_processing import retry_live_media_job
@@ -322,11 +344,12 @@ class LiveLectureProcessingJobAdmin(AcademicContentReadOnlyAdmin):
         from .live_processing import schedule_live_backup_and_publication
 
         queued = 0
-        for job in queryset:
-            if job.r2_verified_receipt:
-                schedule_live_backup_and_publication(job.pk)
+        for job in queryset.select_related("session"):
+            if job.state == LiveLectureProcessingJob.State.PUBLISHED and job.publication_receipt:
+                continue
+            if schedule_live_backup_and_publication(job.pk, force=True):
                 queued += 1
-            else:
+            elif not job.r2_verified_receipt:
                 self.message_user(
                     request,
                     _("%(session)s has no verified R2 receipt.") % {

@@ -219,7 +219,12 @@ def start_live_viewing_session(
             student=user,
             lecture_session=lecture_session,
         )
-        if lecture_session.complete_manifest.get("source_gap_ranges_ms") or lecture_session.complete_manifest.get("transport_gap_ranges_ms"):
+        if (
+            lecture_session.complete_manifest.get("source_gap_ranges_ms")
+            or lecture_session.complete_manifest.get("transport_gap_ranges_ms")
+            or lecture_session.fragments.filter(video_origin="black").exists()
+            or lecture_session.fragments.exclude(audio_origin="m-track").exists()
+        ):
             evidence.status = LiveLectureAttendanceEvidence.Status.PENDING_REVIEW
             evidence.save(update_fields=["status", "updated_at"])
 

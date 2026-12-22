@@ -627,6 +627,9 @@ LIVE_STREAM_DIR = "/var/lib/lms-live-streaming"
 # processing, publication, backup and cleanup acceptance is complete. Routine
 # operator enablement remains in the recorder.
 LIVE_STREAMING_DEPLOYMENT_ENABLED = _env_bool("LIVE_STREAMING_DEPLOYMENT_ENABLED", False)
+# A V2 source owner whose worker liveness is unavailable is considered lost
+# after this heartbeat lease, while authenticated dead workers recover at once.
+LIVE_PROCESSING_OWNER_STALE_SECONDS = int(os.getenv("LIVE_PROCESSING_OWNER_STALE_SECONDS", str(60 * 60)))
 # Support-chat audio uploads are validated synchronously in the web process, so
 # ffprobe (not the full FFmpeg pipeline) is present in the runtime image too.
 FFPROBE_BINARY = os.getenv("FFPROBE_BINARY", "ffprobe")
