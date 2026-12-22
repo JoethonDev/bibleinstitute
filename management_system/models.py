@@ -4198,6 +4198,17 @@ class LiveLectureSchedule(models.Model):
     meeting_date = models.DateField(editable=False)
     room = models.PositiveSmallIntegerField()
     channel = models.PositiveSmallIntegerField()
+    # Processing is enabled only for an explicit lesson in this meeting's
+    # offering. Empty values keep capture available while the course team
+    # completes the mapping; they never guess a lesson from its title.
+    lesson = models.ForeignKey(
+        "Lesson",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="live_lecture_schedules",
+    )
+    intended_parts = models.JSONField(default=list, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -4227,6 +4238,19 @@ class LiveLectureSchedule(models.Model):
                 raise ValidationError({"room": _("A live schedule already uses this room on the meeting date.")})
             if other_schedules.filter(channel=self.channel).exists():
                 raise ValidationError({"channel": _("A live schedule already uses this camera channel on the meeting date.")})
+        if self.lesson_id and self.lesson.course_offering_id != self.meeting.course_offering_id:
+            raise ValidationError({"lesson": _("The mapped lesson must belong to the scheduled meeting's offering.")})
+        if not isinstance(self.intended_parts, list) or len(self.intended_parts) > 2:
+            raise ValidationError({"intended_parts": _("Choose one or two intended lesson parts.")})
+        if self.intended_parts:
+            if self.lesson_id is None or len(self.intended_parts) not in {1, 2}:
+                raise ValidationError({"intended_parts": _("Map a lesson before choosing one or two parts.")})
+            if any(
+                not isinstance(value, str)
+                or not re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", value)
+                for value in self.intended_parts
+            ) or len(set(self.intended_parts)) != len(self.intended_parts):
+                raise ValidationError({"intended_parts": _("Part IDs must be unique safe identifiers.")})
 
     def save(self, *args, **kwargs):
         if self.meeting_id:
@@ -4360,6 +4384,107 @@ class LiveLectureFragment(models.Model):
         super().clean()
         if self.duration_ms and self.end_ms != self.start_ms + self.duration_ms:
             raise ValidationError({"end_ms": _("The fragment end must match its start and duration.")})
+
+
+class LiveLectureSourceRequest(models.Model):
+    """One bounded recorder-pulled request and its durable response receipt."""
+
+    class SourceKind(models.TextChoices):
+        ORIGINAL_FRAGMENT = "original_fragment", _("Original fragment")
+        MUXED_REPAIR = "muxed_repair", _("Muxed repair")
+
+    class State(models.TextChoices):
+        PENDING = "pending", _("Pending")
+        RECEIVED = "received", _("Received")
+        UNAVAILABLE = "unavailable", _("Unavailable")
+
+    session = models.ForeignKey(
+        LiveLectureSession,
+        on_delete=models.PROTECT,
+        related_name="source_requests",
+    )
+    revision = models.PositiveIntegerField()
+    request_id = models.CharField(max_length=100)
+    source_kind = models.CharField(max_length=24, choices=SourceKind.choices)
+    sequence = models.PositiveSmallIntegerField(null=True, blank=True)
+    start_ms = models.PositiveBigIntegerField(null=True, blank=True)
+    end_ms = models.PositiveBigIntegerField(null=True, blank=True)
+    reason = models.CharField(max_length=24)
+    max_size_bytes = models.PositiveIntegerField(default=8 * 1024 * 1024)
+    expected_sha256 = models.CharField(max_length=64, null=True, blank=True)
+    state = models.CharField(max_length=16, choices=State.choices, default=State.PENDING)
+    received_sha256 = models.CharField(max_length=64, blank=True, default="")
+    received_size_bytes = models.PositiveIntegerField(null=True, blank=True)
+    received_metadata = models.JSONField(default=dict, blank=True)
+    unavailable_reason = models.CharField(max_length=32, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["created_at", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["session", "revision", "request_id"], name="live_request_identity_uniq"),
+            models.CheckConstraint(condition=Q(revision__gt=0), name="live_request_revision_positive"),
+            models.CheckConstraint(condition=Q(max_size_bytes__gt=0, max_size_bytes__lte=8 * 1024 * 1024), name="live_request_size_bound"),
+            models.CheckConstraint(
+                condition=(
+                    Q(source_kind="original_fragment", sequence__isnull=False, start_ms__isnull=True, end_ms__isnull=True)
+                    | Q(source_kind="muxed_repair", sequence__isnull=True, start_ms__isnull=False, end_ms__isnull=False)
+                ),
+                name="live_request_source_shape",
+            ),
+        ]
+        indexes = [models.Index(fields=["session", "revision", "state", "created_at"], name="live_request_pending_idx")]
+
+    def __str__(self):
+        return f"{self.session_id} {self.request_id} ({self.state})"
+
+
+class LiveLectureProcessingJob(models.Model):
+    """Idempotent V2 processing/review state for one session revision."""
+
+    class State(models.TextChoices):
+        WAITING_FOR_SOURCES = "waiting_for_sources", _("Waiting for sources")
+        QUEUED = "queued", _("Queued")
+        PROCESSING = "processing", _("Processing")
+        REVIEW_REQUIRED = "review_required", _("Review required")
+        FAILED = "failed", _("Failed")
+        PUBLISHED = "published", _("Published")
+
+    job_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    session = models.ForeignKey(
+        LiveLectureSession,
+        on_delete=models.PROTECT,
+        related_name="processing_jobs",
+    )
+    revision = models.PositiveIntegerField()
+    lesson = models.ForeignKey("Lesson", on_delete=models.PROTECT, null=True, blank=True)
+    part_ids = models.JSONField(default=list, blank=True)
+    state = models.CharField(max_length=24, choices=State.choices, default=State.WAITING_FOR_SOURCES)
+    stage = models.CharField(max_length=64, blank=True, default="")
+    progress_percent = models.PositiveSmallIntegerField(null=True, blank=True)
+    timing_version = models.CharField(max_length=64, blank=True, default="")
+    timing_source_sha256 = models.CharField(max_length=64, blank=True, default="")
+    timing_report = models.JSONField(default=dict, blank=True)
+    error_code = models.CharField(max_length=80, blank=True, default="")
+    publication_receipt = models.JSONField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["session", "revision"], name="live_processing_revision_uniq"),
+            models.CheckConstraint(condition=Q(revision__gt=0), name="live_processing_revision_positive"),
+            models.CheckConstraint(
+                condition=Q(progress_percent__isnull=True) | Q(progress_percent__lte=100),
+                name="live_processing_progress_bound",
+            ),
+        ]
+        indexes = [models.Index(fields=["state", "updated_at"], name="live_processing_state_idx")]
+
+    def __str__(self):
+        return f"{self.session_id} revision {self.revision} ({self.state})"
 
 
 class LiveViewingSession(models.Model):
