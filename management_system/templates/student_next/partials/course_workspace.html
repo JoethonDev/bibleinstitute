@@ -48,6 +48,10 @@
     {% if management_preview %}<span class="sn-pill sn-pill--warning">{% translate "Preview" %}</span>{% endif %}
   </div>
 
+  {% if live_session and not management_preview %}
+    {% include "partials/live_lecture_player.html" %}
+  {% endif %}
+
   <div class="sn-layout-main-aside">
     <div class="sn-stack">
       <section class="sn-card sn-content-card">

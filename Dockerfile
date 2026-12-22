@@ -40,8 +40,8 @@ RUN DJANGO_SECRET_KEY=build-only-static-derivatives \
     python manage.py build_static_image_derivatives && \
     groupadd --gid 10001 lms && \
     useradd --uid 10001 --gid 10001 --create-home lms && \
-    mkdir -p /app/collectstatic /var/lib/lms-media-processing && \
-    chown -R lms:lms /app /var/lib/lms-media-processing
+    mkdir -p /app/collectstatic /var/lib/lms-media-processing /var/lib/lms-live-streaming && \
+    chown -R lms:lms /app /var/lib/lms-media-processing /var/lib/lms-live-streaming
 
 EXPOSE 8000
 

@@ -141,6 +141,7 @@ from .utils.reports import build_report_page_rows, iter_report_data, report_enro
 from .utils.student_data import student_course_progress_data, student_next_actions
 from .student_experience.calendar import build_calendar_context, next_student_meeting
 from .student_experience.course import build_course_context
+from .live_playback import current_live_session_for_offering
 from .student_experience.lesson import build_lesson_context
 from .student_experience.learning import build_learning_context
 from .student_experience.quizzes import quiz_home_summary
@@ -1094,6 +1095,11 @@ def view_course_details(request, offering_id):
         "course": offering.course,
         **course_navigation(offering, include_drafts=management_preview),
         "management_preview": management_preview,
+        "live_session": (
+            None
+            if management_preview
+            else current_live_session_for_offering(user, offering.pk)
+        ),
     })
 
 @login_required(login_url=LOGIN_URL)

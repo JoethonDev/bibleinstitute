@@ -4183,3 +4183,286 @@ class LoginRateWindow(models.Model):
 
     def __str__(self):
         return f"{self.scope}:{self.count}@{self.window_start:%Y-%m-%d %H:%M}"
+
+
+class LiveStreamingSettings(models.Model):
+    """The single local-admin switch for accepting new live captures."""
+
+    singleton = models.CharField(max_length=20, unique=True, default="default", editable=False)
+    is_enabled = models.BooleanField(default=False)
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="live_streaming_settings_updates",
+    )
+
+    class Meta:
+        verbose_name = _("Live Streaming Settings")
+        verbose_name_plural = _("Live Streaming Settings")
+
+    def __str__(self):
+        return str(_("Live Streaming Settings"))
+
+    @classmethod
+    def load(cls) -> "LiveStreamingSettings":
+        return cls.objects.get_or_create(singleton="default")[0]
+
+
+class LiveLectureSchedule(models.Model):
+    """Bind an existing scheduled offering meeting to its capture room/source."""
+
+    meeting = models.OneToOneField(
+        AcademicYearLevelMeeting,
+        on_delete=models.PROTECT,
+        related_name="live_schedule",
+    )
+    # Materialized for database-enforced room/channel uniqueness across all
+    # academic scopes on the same scheduled date.
+    meeting_date = models.DateField(editable=False)
+    room = models.PositiveSmallIntegerField()
+    channel = models.PositiveSmallIntegerField()
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["meeting_date", "room"]
+        constraints = [
+            models.UniqueConstraint(fields=["meeting_date", "room"], name="live_schedule_date_room_uniq"),
+            models.UniqueConstraint(fields=["meeting_date", "channel"], name="live_schedule_date_channel_uniq"),
+            models.CheckConstraint(condition=Q(room__gt=0), name="live_schedule_room_positive"),
+            models.CheckConstraint(condition=Q(channel__gt=0), name="live_schedule_channel_positive"),
+        ]
+        verbose_name = _("Live Lecture Schedule")
+        verbose_name_plural = _("Live Lecture Schedules")
+
+    def __str__(self):
+        return f"{self.meeting_date} - room {self.room} / channel {self.channel}"
+
+    def clean(self):
+        super().clean()
+        if not self.meeting_id:
+            return
+        if self.meeting_date and self.meeting_date != self.meeting.meeting_date:
+            raise ValidationError({"meeting": _("The live schedule date must match the academic meeting date.")})
+        if self.pk:
+            other_schedules = LiveLectureSchedule.objects.filter(meeting_date=self.meeting.meeting_date).exclude(pk=self.pk)
+            if other_schedules.filter(room=self.room).exists():
+                raise ValidationError({"room": _("A live schedule already uses this room on the meeting date.")})
+            if other_schedules.filter(channel=self.channel).exists():
+                raise ValidationError({"channel": _("A live schedule already uses this camera channel on the meeting date.")})
+
+    def save(self, *args, **kwargs):
+        if self.meeting_id:
+            self.meeting_date = self.meeting.meeting_date
+        self.full_clean()
+        return super().save(*args, **kwargs)
+
+
+class LiveLectureSession(models.Model):
+    """Durable identity and terminal state for one scheduled room capture."""
+
+    class CaptureState(models.TextChoices):
+        RECORDING = "recording", _("Recording")
+        STOPPED = "stopped", _("Stopped")
+
+    class LiveState(models.TextChoices):
+        ACTIVE = "active", _("Active")
+        ENDED = "ended", _("Ended")
+
+    class ProcessingState(models.TextChoices):
+        NOT_READY = "not_ready", _("Not ready")
+        READY = "ready_for_processing", _("Ready for processing")
+        REVIEW = "review_required", _("Review required")
+
+    session_id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    recording_session_id = models.CharField(max_length=128, unique=True)
+    capture_run_id = models.CharField(max_length=128)
+    schedule = models.OneToOneField(
+        LiveLectureSchedule,
+        on_delete=models.PROTECT,
+        related_name="live_session",
+    )
+    request_metadata = models.JSONField(default=dict)
+    # Inclusive sequence ranges, merged under the session row lock with each
+    # durable receipt so status polling never has to load every fragment row.
+    committed_ranges = models.JSONField(default=list, blank=True)
+    scheduled_start_utc = models.DateTimeField()
+    effective_stop_utc = models.DateTimeField()
+    capture_anchor_utc = models.DateTimeField()
+    accepted_deadline_version = models.PositiveSmallIntegerField(default=1)
+    capture_state = models.CharField(
+        max_length=16,
+        choices=CaptureState.choices,
+        default=CaptureState.RECORDING,
+    )
+    live_state = models.CharField(
+        max_length=12,
+        choices=LiveState.choices,
+        default=LiveState.ACTIVE,
+    )
+    processing_state = models.CharField(
+        max_length=24,
+        choices=ProcessingState.choices,
+        default=ProcessingState.NOT_READY,
+    )
+    actual_stop_utc = models.DateTimeField(null=True, blank=True)
+    actual_elapsed_ms = models.PositiveBigIntegerField(null=True, blank=True)
+    stop_metadata = models.JSONField(default=dict, blank=True)
+    complete_revision = models.PositiveSmallIntegerField(default=0)
+    complete_manifest = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at", "session_id"]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(effective_stop_utc__gt=F("scheduled_start_utc")),
+                name="live_session_deadline_after_start",
+            ),
+            models.CheckConstraint(
+                condition=Q(capture_anchor_utc__lte=F("scheduled_start_utc")),
+                name="live_session_anchor_before_start",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(capture_state="recording", live_state="active", actual_stop_utc__isnull=True)
+                    | Q(capture_state="stopped", live_state="ended", actual_stop_utc__isnull=False)
+                ),
+                name="live_session_stop_state_consistent",
+            ),
+        ]
+        verbose_name = _("Live Lecture Session")
+        verbose_name_plural = _("Live Lecture Sessions")
+
+    def __str__(self):
+        return f"{self.recording_session_id} ({self.live_state})"
+
+
+class LiveLectureFragment(models.Model):
+    """One immutable, checksummed fragment accepted from the recorder."""
+
+    session = models.ForeignKey(
+        LiveLectureSession,
+        on_delete=models.PROTECT,
+        related_name="fragments",
+    )
+    sequence = models.PositiveIntegerField()
+    generation = models.PositiveIntegerField()
+    start_ms = models.PositiveBigIntegerField()
+    end_ms = models.PositiveBigIntegerField()
+    duration_ms = models.PositiveIntegerField()
+    size_bytes = models.PositiveIntegerField()
+    sha256 = models.CharField(max_length=64)
+    video_origin = models.CharField(max_length=16)
+    audio_origin = models.CharField(max_length=16)
+    discontinuity = models.BooleanField(default=False)
+    metadata = models.JSONField(default=dict)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["sequence"]
+        constraints = [
+            models.UniqueConstraint(fields=["session", "sequence"], name="live_fragment_session_sequence_uniq"),
+            models.CheckConstraint(condition=Q(sequence__lt=6000), name="live_fragment_sequence_limit"),
+            models.CheckConstraint(condition=Q(duration_ms__gte=1000, duration_ms__lte=15000), name="live_fragment_duration_range"),
+            models.CheckConstraint(condition=Q(size_bytes__gt=0), name="live_fragment_size_positive"),
+            models.CheckConstraint(
+                condition=Q(end_ms=F("start_ms") + F("duration_ms")),
+                name="live_fragment_interval_matches_duration",
+            ),
+        ]
+        indexes = [models.Index(fields=["session", "start_ms"], name="live_fragment_time_idx")]
+        verbose_name = _("Live Lecture Fragment")
+        verbose_name_plural = _("Live Lecture Fragments")
+
+    def __str__(self):
+        return f"{self.session_id} sequence {self.sequence}"
+
+    def clean(self):
+        super().clean()
+        if self.duration_ms and self.end_ms != self.start_ms + self.duration_ms:
+            raise ValidationError({"end_ms": _("The fragment end must match its start and duration.")})
+
+
+class LiveViewingSession(models.Model):
+    """Short-lived, replaceable student authorization for one live lecture."""
+
+    student = models.ForeignKey(User, on_delete=models.CASCADE, related_name="live_viewing_sessions")
+    lecture_session = models.ForeignKey(
+        LiveLectureSession,
+        on_delete=models.PROTECT,
+        related_name="viewing_sessions",
+    )
+    session_id = models.CharField(max_length=64, unique=True)
+    token_hash = models.CharField(max_length=64)
+    heartbeat_sequence = models.PositiveIntegerField(default=0)
+    last_payload_digest = models.CharField(max_length=64, blank=True, default="")
+    last_acknowledgement = models.JSONField(default=dict, blank=True)
+    last_heartbeat = models.DateTimeField(default=timezone.now)
+    expires_at = models.DateTimeField()
+    ended_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["student"],
+                condition=Q(ended_at__isnull=True),
+                name="live_view_one_open_per_student",
+            ),
+            models.CheckConstraint(
+                condition=Q(expires_at__gt=F("created_at")),
+                name="live_view_expiry_after_create",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["lecture_session", "ended_at", "expires_at"], name="live_view_lease_idx"),
+            models.Index(fields=["student", "last_heartbeat"], name="live_view_student_beat_idx"),
+        ]
+        verbose_name = _("Live Viewing Session")
+        verbose_name_plural = _("Live Viewing Sessions")
+
+    def __str__(self):
+        return f"{self.student.username} viewing {self.lecture_session_id}"
+
+
+class LiveLectureAttendanceEvidence(models.Model):
+    """Unique live content intervals actually reported by one student."""
+
+    class Status(models.TextChoices):
+        PENDING_THRESHOLD = "pending_threshold", _("Pending live attendance threshold")
+        PENDING_REVIEW = "pending_review", _("Pending operator review")
+
+    student = models.ForeignKey(User, on_delete=models.CASCADE, related_name="live_attendance_evidence")
+    lecture_session = models.ForeignKey(
+        LiveLectureSession,
+        on_delete=models.PROTECT,
+        related_name="attendance_evidence",
+    )
+    watched_ranges_ms = models.JSONField(default=list, blank=True)
+    unique_watched_ms = models.PositiveBigIntegerField(default=0)
+    status = models.CharField(max_length=24, choices=Status.choices, default=Status.PENDING_THRESHOLD)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["lecture_session_id", "student_id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["student", "lecture_session"],
+                name="live_attendance_student_session_uniq",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["lecture_session", "status"], name="live_attendance_status_idx"),
+            models.Index(fields=["student", "updated_at"], name="live_attendance_student_idx"),
+        ]
+        verbose_name = _("Live Lecture Attendance Evidence")
+        verbose_name_plural = _("Live Lecture Attendance Evidence")
+
+    def __str__(self):
+        return f"{self.student.username} - {self.lecture_session_id}: {self.unique_watched_ms} ms"

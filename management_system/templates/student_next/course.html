@@ -1,4 +1,9 @@
 {% extends "student_next/base.html" %}
-{% load i18n %}
+{% load i18n static %}
 {% block title %}{{ course.name }} - {% translate "Bible Institute" %}{% endblock %}
+{% block alpine_components %}<link rel="stylesheet" href="{% static 'videojs/video-js.css' %}?v={{ static_asset_version }}">{% endblock %}
 {% block body %}{% include "student_next/partials/course_workspace.html" %}{% endblock %}
+{% block extra_scripts %}
+<script defer src="{% static 'videojs/video.min.js' %}?v={{ static_asset_version }}"></script>
+<script defer src="{% static 'js/liveLecturePlayer.js' %}?v={{ static_asset_version }}"></script>
+{% endblock %}

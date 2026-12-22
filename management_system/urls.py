@@ -48,6 +48,13 @@ from management_system.direct_upload_views import (
     direct_upload_discard,
     direct_upload_limits,
 )
+from management_system.live_playback_views import (
+    live_lecture_heartbeat,
+    live_lecture_join,
+    live_lecture_manifest,
+    live_lecture_segment,
+    live_lecture_view_status,
+)
 from management_system.admin_operation_views import admin_operation_download, admin_operation_status
 from management_system.job_monitor_views import background_jobs, background_job_detail, background_job_status_batch, notification_group_recipients, notification_redelivery
 from management_system.forms import UserLoginForm
@@ -391,6 +398,31 @@ path('dashboard/content-cache/invalidate/', content_cache_invalidate, name="cont
     path('offerings/<int:offering_id>/lesson/<int:lesson_id>/manifest/<int:file_index>/', lesson_manifest, name="lesson-manifest"),
     path('offerings/<int:offering_id>/lesson/<int:lesson_id>/manifest/<int:file_index>/gate/', media_gate_refresh, name="media-gate-refresh"),
     path('api/progress/heartbeat/', progress_heartbeat, name="progress-heartbeat"),
+    path(
+        'api/offerings/<int:offering_id>/live/<uuid:lecture_session_id>/join/',
+        live_lecture_join,
+        name="live-lecture-join",
+    ),
+    path(
+        'api/live/heartbeat/',
+        live_lecture_heartbeat,
+        name="live-lecture-heartbeat",
+    ),
+    path(
+        'live/<uuid:lecture_session_id>/manifest.m3u8',
+        live_lecture_manifest,
+        name="live-lecture-manifest",
+    ),
+    path(
+        'live/<uuid:lecture_session_id>/status/',
+        live_lecture_view_status,
+        name="live-lecture-view-status",
+    ),
+    path(
+        'live/<uuid:lecture_session_id>/segments/<int:sequence>.ts',
+        live_lecture_segment,
+        name="live-lecture-segment",
+    ),
     path('api/direct-upload/authorize/', direct_upload_authorize, name="direct-upload-authorize"),
     path('api/direct-upload/discard/', direct_upload_discard, name="direct-upload-discard"),
     path('api/direct-upload/limits/', direct_upload_limits, name="direct-upload-limits"),

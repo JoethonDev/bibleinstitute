@@ -1,5 +1,65 @@
 # Current implementation handoff
 
+## Live lecture V2 ingest (22 December 2026)
+
+Active work: partial LMS implementation of live lecture streaming from
+`docs/v2/00_LMS_IMPLEMENTATION_PLAN.md`, `06_LIVE_STREAMING.md` and
+`08_SHARED_STREAMING_CONTRACT.md`. The worktree starts at the verified
+`1b9c73ae61f0dc4164cdba62a578f2e7269b18a8` on
+`implementation/lecture-automation-v2`.
+
+Observed: `/api/automation/` already has machine-only `X-Key` authentication,
+rate-limited auth failures, `{"error_code": ...}` error envelopes, and a
+verified scheduled-lecture upload/status/publish pipeline. There are no live
+ingest routes or durable live session/fragment models. `AcademicYearLevelMeeting`
+maps dates to offerings but has no room or camera assignment. Existing recorded
+playback is separately authorized through `media_delivery` and
+`progress_activity`; keep those contracts unchanged. `MEDIA_WORK_DIR` is a
+private volume mounted to processing workers, not the web slots or Nginx.
+
+Implemented in this worktree: separate machine-authenticated, idempotent
+session/fragment/status/deadline/stop/complete routes using the exact 08 v1
+contract; an explicit local-admin meeting/room/channel schedule and one global
+default-off switch; checksummed fragment receipts and atomic durable writes on
+a named volume; plus an HLS manifest/player path gated by current enrollment,
+an opaque cookie lease and an Nginx internal X-Accel file route. A second
+student device replaces the previous live lease, each lease expires after 60
+seconds, and bounded unique watched intervals persist as attendance evidence.
+Evidence stays pending because there is no approved live attendance threshold.
+The exact fragment metadata is one compact JSON object in
+`X-Fragment-Metadata`, capped at 2,048 encoded bytes. Nginx reads the shared
+volume read-only and its internal alias cannot be requested directly.
+
+Remaining: no FFprobe/TS decoding/keyframe/codec validation before playback;
+no deterministic source repair, `MediaProcessingJob` creation, publication,
+part visibility verification, R2/academic backup checks, deletion gate or
+operator retry path. Source/transport gaps and generated black/silence are
+held for review in status. The HLS playlist/player and heartbeat timeline
+mapping are not verified in a real browser or with the recorder. Do not claim
+full end-to-end completion, attendance credit, safe cleanup or production
+readiness.
+
+Architecture question found before implementation: a safe room/offering mapping
+is absent from the current calendar schema. Add only the smallest explicit
+schedule assignment that binds an existing meeting to a room and source channel;
+do not infer it from client data. Authorization boundaries are the existing
+automation key for recorder ingest and existing offering access for any student
+surface. Lock the session row for sequence uniqueness and stop/deadline updates;
+write each short fragment to a same-volume temporary file, fsync and atomically
+rename before committing its receipt. Bound request memory and enforce a 10 GiB
+free-space reserve. Exact shared metadata header/response contract is being
+aligned in docs/v2/08 with the recorder repository.
+
+Verification observed so far: `python -m compileall -q` over the changed
+Python modules and migration succeeded; `node --check
+management_system/static/js/liveLecturePlayer.js` succeeded; `git diff
+--check` succeeded. `python manage.py check` could not run because Django is
+not installed in the executor, and offline `uv pip install` could not find
+Django in its cache. No Django migration drift check, ORM smoke, HTTP smoke,
+container build, Nginx config check, or browser test has run. No migration has
+been applied to a database. No production migration, media cleanup or
+deployment is in scope.
+
 ## Quiz dashboard row actions restored (6 December 2026)
 
 Regression: the quiz dashboard sets `submission_view=True`, and the condensed

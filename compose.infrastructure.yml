@@ -72,6 +72,7 @@ services:
       # sees new files without a container recreate.
       - ./nginx/auth:/etc/nginx/auth:ro
       - lms_static_data:/usr/share/nginx/html/static:ro
+      - live_stream_data:/var/lib/lms-live-streaming:ro
       # TLS certificate directory (read-only).
       - type: bind
         source: ${NGINX_TLS_CERT_DIR:-./certs}
@@ -184,6 +185,8 @@ volumes:
   lms_static_data:
     external: true
     name: lms_static_data
+  live_stream_data:
+    name: lms_live_stream_data
 
 networks:
   lms_network:

@@ -1,6 +1,6 @@
 # Live streaming — shared recorder and Bible Institute LMS integration
 
-Status: approved product behavior consolidated from planning rounds and earlier live-streaming-implementation.md; implementation and runtime verification pending. This document is the cross-repository handoff for parallel implementation. Latest V2 decisions supersede older numerical and operational proposals. Keep the existing deterministic algorithms and infrastructure, KISS.
+Status: approved product behavior consolidated from planning rounds and earlier live-streaming-implementation.md; implementation is partial and runtime verification is pending. The LMS branch currently has durable ingest and a protected student playback path, but downstream processing, publication, backup gates and attendance threshold remain unfinished. This document is the cross-repository handoff for implementation. Latest V2 decisions supersede older numerical and operational proposals. Keep the existing deterministic algorithms and infrastructure, KISS.
 
 ## 1. Source and target repositories
 

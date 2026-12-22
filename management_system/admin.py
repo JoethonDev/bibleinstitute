@@ -200,6 +200,86 @@ class AttendancePolicyAdmin(AdminOnlyModelAdmin):
         return False
 
 
+@admin.register(LiveStreamingSettings)
+class LiveStreamingSettingsAdmin(AdminOnlyModelAdmin):
+    list_display = ["singleton", "is_enabled", "updated_at", "updated_by"]
+    readonly_fields = ["updated_at", "updated_by"]
+
+    def has_add_permission(self, request):
+        return _is_admin_user(request) and not LiveStreamingSettings.objects.exists()
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def save_model(self, request, obj, form, change):
+        obj.updated_by = request.user
+        super().save_model(request, obj, form, change)
+
+
+@admin.register(LiveLectureSchedule)
+class LiveLectureScheduleAdmin(AdminOnlyModelAdmin):
+    list_display = ["meeting_date", "room", "channel", "meeting"]
+    list_filter = ["meeting_date", "room", "channel"]
+    search_fields = ["meeting__course_offering__course__name"]
+    readonly_fields = ["meeting_date", "created_at", "updated_at"]
+    raw_id_fields = ["meeting"]
+    list_select_related = [
+        "meeting__course_offering__course",
+        "meeting__academic_year_level__academic_year",
+        "meeting__academic_year_level__level",
+    ]
+
+    def get_readonly_fields(self, request, obj=None):
+        fields = list(super().get_readonly_fields(request, obj))
+        if obj and LiveLectureSession.objects.filter(schedule=obj).exists():
+            fields.extend(field.name for field in obj._meta.fields if field.name not in fields)
+        return fields
+
+    def has_delete_permission(self, request, obj=None):
+        if obj and LiveLectureSession.objects.filter(schedule=obj).exists():
+            return False
+        return super().has_delete_permission(request, obj)
+
+
+@admin.register(LiveLectureSession)
+class LiveLectureSessionAdmin(AcademicContentReadOnlyAdmin):
+    list_display = [
+        "recording_session_id", "schedule", "capture_state", "live_state",
+        "processing_state", "actual_stop_utc", "created_at",
+    ]
+    search_fields = ["recording_session_id", "capture_run_id"]
+    list_filter = ["capture_state", "live_state", "processing_state"]
+    list_select_related = [
+        "schedule__meeting__course_offering__course",
+        "schedule__meeting__academic_year_level__academic_year",
+        "schedule__meeting__academic_year_level__level",
+    ]
+
+
+@admin.register(LiveLectureFragment)
+class LiveLectureFragmentAdmin(AcademicContentReadOnlyAdmin):
+    list_display = ["session", "sequence", "generation", "duration_ms", "size_bytes", "created_at"]
+    list_filter = ["video_origin", "audio_origin", "discontinuity"]
+    search_fields = ["session__recording_session_id", "sha256"]
+    list_select_related = ["session"]
+
+
+@admin.register(LiveViewingSession)
+class LiveViewingSessionAdmin(AcademicContentReadOnlyAdmin):
+    list_display = ["student", "lecture_session", "last_heartbeat", "expires_at", "ended_at"]
+    search_fields = ["student__username", "session_id", "lecture_session__recording_session_id"]
+    list_filter = ["ended_at"]
+    list_select_related = ["student", "lecture_session"]
+
+
+@admin.register(LiveLectureAttendanceEvidence)
+class LiveLectureAttendanceEvidenceAdmin(AcademicContentReadOnlyAdmin):
+    list_display = ["student", "lecture_session", "unique_watched_ms", "status", "updated_at"]
+    search_fields = ["student__username", "lecture_session__recording_session_id"]
+    list_filter = ["status"]
+    list_select_related = ["student", "lecture_session"]
+
+
 @admin.register(AttendanceRecord)
 class AttendanceRecordAdmin(AdminOnlyModelAdmin):
     list_display = ["student", "course_offering", "attendance_date", "action", "source", "scanned_at", "scanned_by"]

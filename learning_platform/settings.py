@@ -619,6 +619,10 @@ PWA_MEDIA_MAX_BYTES = max(
 # dedicated media worker; these values are also exposed in the worker's
 # Compose environment for operational inspection.
 MEDIA_WORK_DIR = os.getenv("MEDIA_WORK_DIR", "/var/lib/lms-media-processing")
+# Shared only by LMS application/worker containers and read-only Nginx. It is
+# separate from disposable FFmpeg work directories and is never exposed as a
+# public static volume.
+LIVE_STREAM_DIR = "/var/lib/lms-live-streaming"
 # Support-chat audio uploads are validated synchronously in the web process, so
 # ffprobe (not the full FFmpeg pipeline) is present in the runtime image too.
 FFPROBE_BINARY = os.getenv("FFPROBE_BINARY", "ffprobe")
