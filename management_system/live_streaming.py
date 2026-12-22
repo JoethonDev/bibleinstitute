@@ -25,8 +25,10 @@ from django.utils import timezone
 from .models import (
     LiveLectureAttendanceEvidence,
     LiveLectureFragment,
+    LiveLectureProcessingJob,
     LiveLectureSchedule,
     LiveLectureSession,
+    LiveLectureSourceRequest,
     PublicationStatus,
 )
 
@@ -38,6 +40,8 @@ MAX_FRAGMENT_SEQUENCE = 6000
 LIVE_DISK_RESERVE_BYTES = 10 * 1024**3
 MAX_COMPLETION_JSON_BYTES = 64 * 1024
 MAX_COMPLETION_DURATION_MS = 24 * 60 * 60 * 1000
+MAX_REPAIR_DURATION_MS = 30_000
+MAX_OUTSTANDING_SOURCE_REQUESTS = 16
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _PART_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,100}$")
@@ -271,6 +275,62 @@ def _expected_ranges(session: LiveLectureSession) -> list[list[int]]:
 
 def live_status(session: LiveLectureSession) -> dict:
     committed = session.committed_ranges or []
+    requested_sources = []
+    if session.complete_revision:
+        _ensure_live_source_requests(session)
+        requested_sources = [
+            {
+                "request_id": item.request_id,
+                "revision": item.revision,
+                "source_kind": item.source_kind,
+                "sequence": item.sequence,
+                "start_ms": item.start_ms,
+                "end_ms": item.end_ms,
+                "reason": item.reason,
+                "max_size_bytes": item.max_size_bytes,
+                "expected_sha256": item.expected_sha256,
+            }
+            for item in LiveLectureSourceRequest.objects.filter(
+                session=session,
+                revision=session.complete_revision,
+                state=LiveLectureSourceRequest.State.PENDING,
+            ).order_by("created_at", "pk")[:MAX_OUTSTANDING_SOURCE_REQUESTS]
+        ]
+    processing = LiveLectureProcessingJob.objects.filter(
+        session=session,
+        revision=max(session.complete_revision, 1),
+    ).first()
+    if processing is not None:
+        remote_processing = {
+            "revision": processing.revision,
+            "job_id": str(processing.job_id),
+            "state": processing.state,
+            "stage": processing.stage or None,
+            "progress_percent": processing.progress_percent,
+            "requested_sources": requested_sources,
+            "publication_receipt": processing.publication_receipt,
+        }
+    else:
+        mapping_ready = bool(
+            session.complete_revision
+            and session.schedule.lesson_id
+            and session.schedule.intended_parts
+        )
+        remote_processing = {
+            "revision": max(session.complete_revision, 1),
+            "job_id": None,
+            "state": (
+                LiveLectureProcessingJob.State.WAITING_FOR_SOURCES
+                if requested_sources
+                else LiveLectureProcessingJob.State.REVIEW_REQUIRED
+                if session.complete_revision and not mapping_ready
+                else LiveLectureProcessingJob.State.WAITING_FOR_SOURCES
+            ),
+            "stage": "mapping_required" if session.complete_revision and not mapping_ready else None,
+            "progress_percent": None,
+            "requested_sources": requested_sources,
+            "publication_receipt": None,
+        }
     return {
         "version": 1,
         "session_id": str(session.session_id),
@@ -283,7 +343,318 @@ def live_status(session: LiveLectureSession) -> dict:
         # R2, academic backup, publication, terminal close and references must
         # all be verified before an upstream spool can be removed.
         "safe_to_delete_local": False,
+        "remote_processing": remote_processing,
+        "operation_receipt": None,
     }
+
+
+def _source_request_specs(session: LiveLectureSession) -> list[dict]:
+    """Return only source requests backed by exact manifest evidence."""
+    manifest = session.complete_manifest
+    if not session.complete_revision or not manifest:
+        return []
+    missing_sequences = _subtract_sequence_ranges(
+        manifest.get("expected_sequence_ranges", []),
+        session.committed_ranges or [],
+    )
+    specs = []
+    for start, end in missing_sequences:
+        for sequence in range(start, end + 1):
+            specs.append({
+                "request_id": f"r{session.complete_revision}-o-{sequence}",
+                "revision": session.complete_revision,
+                "source_kind": LiveLectureSourceRequest.SourceKind.ORIGINAL_FRAGMENT,
+                "sequence": sequence,
+                "start_ms": None,
+                "end_ms": None,
+                "reason": "missing_transport",
+                "max_size_bytes": MAX_FRAGMENT_BYTES,
+                "expected_sha256": None,
+            })
+    # Completion intervals are the sole authority for repair timing. Missing
+    # sequence timing is deliberately not inferred from neighboring fragments.
+    for ranges, reason in (
+        (manifest.get("source_gap_ranges_ms", []), "source_gap"),
+        (manifest.get("transport_gap_ranges_ms", []), "missing_transport"),
+    ):
+        for range_start, range_end in ranges:
+            start = range_start
+            while start < range_end:
+                end = min(range_end, start + MAX_REPAIR_DURATION_MS)
+                specs.append({
+                    "request_id": f"r{session.complete_revision}-m-{start}-{end}",
+                    "revision": session.complete_revision,
+                    "source_kind": LiveLectureSourceRequest.SourceKind.MUXED_REPAIR,
+                    "sequence": None,
+                    "start_ms": start,
+                    "end_ms": end,
+                    "reason": reason,
+                    "max_size_bytes": MAX_FRAGMENT_BYTES,
+                    "expected_sha256": None,
+                })
+                start = end
+    return specs
+
+
+def _ensure_live_source_requests(session: LiveLectureSession) -> None:
+    """Persist at most 16 pending source requests for the current revision."""
+    with transaction.atomic():
+        locked = _find_session(session.session_id, lock=True)
+        if not locked.complete_revision:
+            return
+        pending_count = LiveLectureSourceRequest.objects.filter(
+            session=locked,
+            revision=locked.complete_revision,
+            state=LiveLectureSourceRequest.State.PENDING,
+        ).count()
+        if pending_count >= MAX_OUTSTANDING_SOURCE_REQUESTS:
+            return
+        existing_ids = set(LiveLectureSourceRequest.objects.filter(
+            session=locked,
+            revision=locked.complete_revision,
+        ).values_list("request_id", flat=True))
+        for spec in _source_request_specs(locked):
+            if spec["request_id"] in existing_ids:
+                continue
+            LiveLectureSourceRequest.objects.create(session=locked, **spec)
+            existing_ids.add(spec["request_id"])
+            pending_count += 1
+            if pending_count >= MAX_OUTSTANDING_SOURCE_REQUESTS:
+                break
+
+
+def _request_operation_receipt(request: LiveLectureSourceRequest) -> dict:
+    return {
+        "kind": request.source_kind if request.source_kind == "original_fragment" else "muxed_repair",
+        "request_id": request.request_id,
+        "revision": request.revision,
+        "sha256": request.received_sha256 or None,
+        "durable": request.state in {
+            LiveLectureSourceRequest.State.RECEIVED,
+            LiveLectureSourceRequest.State.UNAVAILABLE,
+        },
+    }
+
+
+def _mark_requested_fragment_received(
+    session_id: uuid.UUID,
+    request_id: str,
+    sequence: int,
+    metadata: dict,
+) -> dict:
+    with transaction.atomic():
+        request = LiveLectureSourceRequest.objects.select_for_update().select_related("session").filter(
+            session_id=session_id,
+            request_id=request_id,
+        ).order_by("-revision").first()
+        if (
+            request is None
+            or request.source_kind != LiveLectureSourceRequest.SourceKind.ORIGINAL_FRAGMENT
+            or request.sequence != sequence
+        ):
+            _fail("source_request_not_found", 409)
+        if request.expected_sha256 and request.expected_sha256 != metadata["sha256"]:
+            _fail("source_request_checksum_conflict", 409)
+        if request.state == LiveLectureSourceRequest.State.RECEIVED:
+            if request.received_sha256 != metadata["sha256"] or request.received_metadata != metadata:
+                _fail("source_request_conflict", 409)
+            return _request_operation_receipt(request)
+        if request.state != LiveLectureSourceRequest.State.PENDING or request.revision != request.session.complete_revision:
+            _fail("source_request_conflict", 409)
+        request.state = LiveLectureSourceRequest.State.RECEIVED
+        request.received_sha256 = metadata["sha256"]
+        request.received_size_bytes = metadata["size_bytes"]
+        request.received_metadata = metadata
+        request.resolved_at = timezone.now()
+        request.save(update_fields=[
+            "state", "received_sha256", "received_size_bytes", "received_metadata", "resolved_at",
+        ])
+        return _request_operation_receipt(request)
+
+
+def ingest_requested_fragment(
+    session_id: uuid.UUID,
+    sequence: int,
+    metadata: object,
+    body: bytes,
+    request_id: str | None,
+) -> tuple[LiveLectureSession, bool, dict | None]:
+    """Apply the shared immutable fragment ingest and reconcile a requested ACK."""
+    pending = LiveLectureSourceRequest.objects.filter(
+        session_id=session_id,
+        revision=LiveLectureSession.objects.filter(session_id=session_id).values_list("complete_revision", flat=True).first(),
+        source_kind=LiveLectureSourceRequest.SourceKind.ORIGINAL_FRAGMENT,
+        sequence=sequence,
+        state=LiveLectureSourceRequest.State.PENDING,
+    ).first()
+    if pending is not None and request_id != pending.request_id:
+        _fail("source_request_id_required", 409)
+    if request_id is None:
+        session, created = ingest_fragment(session_id, sequence, metadata, body)
+        return session, created, None
+    normalized = _normalize_fragment_metadata(session_id, sequence, metadata, len(body))
+    request = LiveLectureSourceRequest.objects.filter(
+        session_id=session_id,
+        request_id=request_id,
+        source_kind=LiveLectureSourceRequest.SourceKind.ORIGINAL_FRAGMENT,
+        sequence=sequence,
+    ).first()
+    if request is None:
+        _fail("source_request_not_found", 409)
+    session, created = ingest_fragment(session_id, sequence, metadata, body)
+    receipt = _mark_requested_fragment_received(session_id, request_id, sequence, normalized)
+    return session, created, receipt
+
+
+def _normalize_live_repair_metadata(
+    session_id: uuid.UUID,
+    request_id: str,
+    metadata: object,
+    body_size: int,
+) -> tuple[LiveLectureSourceRequest, dict]:
+    keys = {
+        "version", "request_id", "revision", "start_ms", "end_ms", "size_bytes", "sha256",
+        "video_origin", "audio_origin", "provenance",
+    }
+    if not isinstance(metadata, dict) or set(metadata) != keys or metadata.get("version") != 1:
+        _fail("invalid_repair_metadata")
+    if metadata["request_id"] != request_id:
+        _fail("invalid_repair_metadata")
+    revision = _integer(metadata["revision"], minimum=1, maximum=2_147_483_647, code="invalid_repair_metadata")
+    start_ms = _integer(metadata["start_ms"], minimum=0, maximum=MAX_COMPLETION_DURATION_MS, code="invalid_repair_metadata")
+    end_ms = _integer(metadata["end_ms"], minimum=start_ms + 1, maximum=MAX_COMPLETION_DURATION_MS, code="invalid_repair_metadata")
+    if end_ms - start_ms > MAX_REPAIR_DURATION_MS:
+        _fail("invalid_repair_metadata")
+    size_bytes = _integer(metadata["size_bytes"], minimum=1, maximum=MAX_FRAGMENT_BYTES, code="fragment_too_large")
+    digest = metadata["sha256"]
+    if size_bytes != body_size or not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+        _fail("invalid_repair_metadata")
+    if metadata["video_origin"] not in {"camera", "black"} or metadata["audio_origin"] not in {"m-track", "silence", "missing"}:
+        _fail("invalid_repair_metadata")
+    provenance_records = _normalize_repair_provenance([metadata["provenance"]])
+    request = LiveLectureSourceRequest.objects.filter(
+        session_id=session_id,
+        revision=revision,
+        request_id=request_id,
+        source_kind=LiveLectureSourceRequest.SourceKind.MUXED_REPAIR,
+    ).select_related("session").first()
+    if request is None or request.start_ms != start_ms or request.end_ms != end_ms:
+        _fail("source_request_not_found", 409)
+    if request.expected_sha256 and request.expected_sha256.lower() != digest.lower():
+        _fail("source_request_checksum_conflict", 409)
+    normalized = {
+        **metadata,
+        "revision": revision,
+        "start_ms": start_ms,
+        "end_ms": end_ms,
+        "size_bytes": size_bytes,
+        "sha256": digest.lower(),
+        "provenance": provenance_records[0],
+    }
+    return request, normalized
+
+
+def ingest_live_repair(
+    session_id: uuid.UUID,
+    request_id: str,
+    metadata: object,
+    body: bytes,
+) -> tuple[LiveLectureSession, bool, dict]:
+    if not isinstance(body, bytes) or not body:
+        _fail("invalid_fragment")
+    request, normalized = _normalize_live_repair_metadata(session_id, request_id, metadata, len(body))
+    digest = hashlib.sha256(body).hexdigest()
+    if digest != normalized["sha256"]:
+        _fail("fragment_checksum_mismatch")
+    path = _storage_root() / str(session_id) / "repairs" / f"{hashlib.sha256(request_id.encode()).hexdigest()}.ts"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+        if path.parent.is_symlink() or not path.parent.is_dir():
+            _fail("live_storage_unavailable", 503)
+    except OSError as exc:
+        raise LiveLectureError("live_storage_unavailable", 503) from exc
+    repair_probe = {
+        "duration_ms": normalized["end_ms"] - normalized["start_ms"],
+        "audio_origin": normalized["audio_origin"],
+    }
+    with _storage_write_lock(_storage_root()):
+        with transaction.atomic():
+            locked = LiveLectureSourceRequest.objects.select_for_update().select_related("session").get(pk=request.pk)
+            if locked.revision != locked.session.complete_revision:
+                _fail("source_request_conflict", 409)
+            if locked.state == LiveLectureSourceRequest.State.RECEIVED:
+                if locked.received_sha256 != digest or locked.received_metadata != normalized:
+                    _fail("source_request_conflict", 409)
+                if not _stored_file_matches(path, size_bytes=len(body), digest=digest):
+                    _fail("repair_storage_corrupt", 409)
+                return locked.session, False, _request_operation_receipt(locked)
+            if locked.state != LiveLectureSourceRequest.State.PENDING:
+                _fail("source_request_conflict", 409)
+            temporary = _prepare_fragment(path, body)
+    try:
+        _validate_fragment_transport_stream(temporary, repair_probe)
+        with _storage_write_lock(_storage_root()):
+            with transaction.atomic():
+                locked = LiveLectureSourceRequest.objects.select_for_update().select_related("session").get(pk=request.pk)
+                if locked.state == LiveLectureSourceRequest.State.RECEIVED:
+                    if locked.received_sha256 != digest or locked.received_metadata != normalized:
+                        _fail("source_request_conflict", 409)
+                    return locked.session, False, _request_operation_receipt(locked)
+                if locked.state != LiveLectureSourceRequest.State.PENDING or locked.revision != locked.session.complete_revision:
+                    _fail("source_request_conflict", 409)
+                _commit_fragment_file(temporary, path)
+                temporary = None
+                locked.state = LiveLectureSourceRequest.State.RECEIVED
+                locked.received_sha256 = digest
+                locked.received_size_bytes = len(body)
+                locked.received_metadata = normalized
+                locked.resolved_at = timezone.now()
+                locked.save(update_fields=[
+                    "state", "received_sha256", "received_size_bytes", "received_metadata", "resolved_at",
+                ])
+                return locked.session, True, _request_operation_receipt(locked)
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def mark_live_source_unavailable(session_id: uuid.UUID, request_id: str, payload: object) -> tuple[LiveLectureSession, bool, dict]:
+    if not isinstance(payload, dict) or set(payload) != {"version", "revision", "reason"}:
+        _fail("invalid_source_unavailable")
+    if payload["version"] != 1 or isinstance(payload["version"], bool):
+        _fail("invalid_source_unavailable")
+    revision = _integer(payload["revision"], minimum=1, maximum=2_147_483_647, code="invalid_source_unavailable")
+    reason = payload["reason"]
+    if reason not in {"source_missing", "source_corrupt", "recovery_not_permitted"}:
+        _fail("invalid_source_unavailable")
+    with transaction.atomic():
+        request = LiveLectureSourceRequest.objects.select_for_update().select_related("session").filter(
+            session_id=session_id,
+            revision=revision,
+            request_id=request_id,
+        ).first()
+        if request is None:
+            _fail("source_request_not_found", 409)
+        if request.state == LiveLectureSourceRequest.State.UNAVAILABLE:
+            if request.unavailable_reason != reason:
+                _fail("source_request_conflict", 409)
+            return request.session, False, {
+                "kind": "unavailable", "request_id": request.request_id,
+                "revision": request.revision, "sha256": None, "durable": True,
+            }
+        if request.state != LiveLectureSourceRequest.State.PENDING or request.revision != request.session.complete_revision:
+            _fail("source_request_conflict", 409)
+        request.state = LiveLectureSourceRequest.State.UNAVAILABLE
+        request.unavailable_reason = reason
+        request.resolved_at = timezone.now()
+        request.save(update_fields=["state", "unavailable_reason", "resolved_at"])
+        return request.session, True, {
+            "kind": "unavailable", "request_id": request.request_id,
+            "revision": request.revision, "sha256": None, "durable": True,
+        }
 
 
 def _find_session(session_id: uuid.UUID, *, lock: bool = False) -> LiveLectureSession:
