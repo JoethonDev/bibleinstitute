@@ -1,4 +1,5 @@
 from django.contrib import admin
+from django.contrib import messages
 from django.utils.translation import gettext_lazy as _
 from .mobile_auth import revoke_user_mobile_access
 from .forms import CanonicalUserAdminForm
@@ -263,6 +264,53 @@ class LiveLectureProcessingJobAdmin(AcademicContentReadOnlyAdmin):
     list_filter = ["state", "timing_version"]
     search_fields = ["session__recording_session_id", "job_id", "error_code"]
     list_select_related = ["session", "lesson"]
+    readonly_fields = [
+        "job_id", "session", "revision", "lesson", "part_ids", "source_path",
+        "source_size_bytes", "source_sha256", "state", "stage", "progress_percent",
+        "timing_version", "timing_source_sha256", "timing_report", "error_code",
+        "publication_receipt", "created_at", "updated_at", "reviewed_at", "reviewed_by",
+    ]
+    actions = ["queue_reviewed_live_processing", "retry_selected_live_media_jobs"]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return _is_admin_user(request)
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    @admin.action(description=_("Queue selected live lecture after timing review"))
+    def queue_reviewed_live_processing(self, request, queryset):
+        from .live_processing import LiveProcessingError, queue_live_processing_job
+
+        queued = 0
+        for job in queryset.select_related("session"):
+            try:
+                queued += int(queue_live_processing_job(job.pk, request.user))
+            except LiveProcessingError as exc:
+                self.message_user(
+                    request,
+                    _("%(session)s was not queued: %(reason)s") % {
+                        "session": job.session.recording_session_id,
+                        "reason": exc.code,
+                    },
+                    level=messages.ERROR,
+                )
+        if queued:
+            self.message_user(request, _("Queued %(count)d reviewed live lecture(s).") % {"count": queued})
+
+    @admin.action(description=_("Retry failed media jobs for selected live lectures"))
+    def retry_selected_live_media_jobs(self, request, queryset):
+        from .live_processing import retry_live_media_job
+
+        retried = 0
+        for parent in queryset.prefetch_related("media_jobs"):
+            for child in parent.media_jobs.all():
+                retried += int(retry_live_media_job(child.pk))
+        if retried:
+            self.message_user(request, _("Queued %(count)d live media retry/retries.") % {"count": retried})
 
 
 @admin.register(LiveViewingSession)
