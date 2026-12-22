@@ -10,6 +10,7 @@ import posixpath
 from datetime import timedelta
 
 import redis
+from celery import current_app
 from celery import shared_task
 from django.conf import settings
 from django.db import transaction
@@ -44,6 +45,12 @@ from .media_processing import (
     queue_verified_job,
     schedule_media_job_after_commit,
     transition_job,
+)
+from .live_processing import (
+    process_live_lecture_revision,
+    record_verified_r2_outputs,
+    release_live_v2_lock,
+    try_acquire_live_v2_lock,
 )
 from .media_storage import (
     MediaStorageError,
@@ -304,12 +311,35 @@ def enqueue_media_cleanup(public_id, job_ids: list[str], *, countdown: int = 0) 
 )
 def process_media_job(self, public_id: str):
     """Claim, process, verify, and finalize exactly one job."""
-    job = claim_queued_job(public_id)
+    live_lock = None
+    live_job_id = MediaProcessingJob.objects.filter(public_id=public_id).values_list(
+        "live_processing_job_id", flat=True,
+    ).first()
+    if live_job_id:
+        live_lock = try_acquire_live_v2_lock()
+        if live_lock is None:
+            current_app.send_task(
+                "management_system.media_tasks.process_media_job",
+                args=[str(public_id)],
+                queue="media",
+                countdown=5,
+            )
+            return {"status": "deferred", "public_id": str(public_id)}
+    try:
+        job = claim_queued_job(public_id)
+    except Exception:
+        release_live_v2_lock(live_lock)
+        raise
     if job is None:
+        release_live_v2_lock(live_lock)
         return {"status": "ignored", "public_id": str(public_id)}
-    cleanup_job_workdirs(job.public_id)
-    if job.output_keys:
-        _discard_stale_outputs(job)
+    try:
+        cleanup_job_workdirs(job.public_id)
+        if job.output_keys:
+            _discard_stale_outputs(job)
+    except Exception:
+        release_live_v2_lock(live_lock)
+        raise
     reporter = MediaProgressReporter(job)
     created = None
     started = time.monotonic()
@@ -416,7 +446,7 @@ def process_media_job(self, public_id: str):
 
         staging_error = None
         staging_deleted = False
-        if attachment_error is None:
+        if attachment_error is None and not job.live_processing_job_id:
             reporter.check_cancelled(force=True)
             assert_media_job_lease(job.pk, job.attempt_count)
             try:
@@ -506,7 +536,10 @@ def process_media_job(self, public_id: str):
                 "publication_error": result["publication_error"],
             },
         )
+        if job.live_processing_job_id and not attachment_error:
+            record_verified_r2_outputs(job.live_processing_job_id)
         return result
+
     except MediaJobLeaseLost:
         logger.warning(
             "media job lease lost",
@@ -562,7 +595,20 @@ def process_media_job(self, public_id: str):
         )
         raise
     finally:
-        reporter.clear()
+        try:
+            reporter.clear()
+        finally:
+            release_live_v2_lock(live_lock)
+
+
+@shared_task(
+    bind=True,
+    name="management_system.media_tasks.process_live_lecture",
+    max_retries=0,
+)
+def process_live_lecture(self, session_id: str, revision: int):
+    """Run one idempotent live revision through timing and media review."""
+    return process_live_lecture_revision(session_id, revision)
 
 
 @shared_task(
@@ -586,27 +632,31 @@ def retry_media_attachment(public_id: str):
             },
         )
         return {"status": "failed", "public_id": str(public_id)}
-    try:
-        delete_object_exact(job.source_key)
-    except Exception as exc:
-        finish_attachment_retry(public_id, error=exc)
-        logger.warning(
-            "media attachment retry failed",
-            extra={
-                "event": "media_attachment_retry_failed",
-                "public_id": str(public_id),
-                "error_type": type(exc).__name__,
-            },
-        )
-        return {"status": "failed", "public_id": str(public_id)}
+    if not job.live_processing_job_id:
+        try:
+            delete_object_exact(job.source_key)
+        except Exception as exc:
+            finish_attachment_retry(public_id, error=exc)
+            logger.warning(
+                "media attachment retry failed",
+                extra={
+                    "event": "media_attachment_retry_failed",
+                    "public_id": str(public_id),
+                    "error_type": type(exc).__name__,
+                },
+            )
+            return {"status": "failed", "public_id": str(public_id)}
     now = timezone.now()
     with transaction.atomic():
         finished = finish_attachment_retry(public_id)
-        finished.staging_deleted_at = now
+        if not finished.live_processing_job_id:
+            finished.staging_deleted_at = now
         if is_automation_job(finished):
             finished.error_code = PUBLICATION_PENDING_ERROR
             finished.error_message = PUBLICATION_PENDING_MESSAGE
         finished.save(update_fields=["staging_deleted_at", "error_code", "error_message"])
+    if finished.live_processing_job_id:
+        record_verified_r2_outputs(finished.live_processing_job_id)
     if is_automation_job(finished) and automation_lesson_media_complete(
         finished.lesson_id, exclude_job_id=finished.pk
     ):
@@ -902,7 +952,7 @@ def cleanup_media_upload(self, public_id: str, requested_job_ids: list[str] | No
         source_keys: set[str] = set()
         direct_parts: dict[str, set[str]] = {}
         for job in jobs:
-            if job.source_key:
+            if job.source_key and not job.live_processing_job_id:
                 source_keys.add(job.source_key)
             job_keys = {
                 key for key in (job.output_keys or [])
@@ -1319,6 +1369,7 @@ def retry_automation_publication(public_id: str):
 
 __all__ = [
     "process_media_job",
+    "process_live_lecture",
     "cleanup_media_upload",
     "enqueue_media_cleanup",
     "recover_pending_media_jobs",
