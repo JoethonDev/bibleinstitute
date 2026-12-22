@@ -297,13 +297,18 @@ def build_live_playlist(user, lecture_session_id, viewer_session_id: str, token:
         f"#EXT-X-MEDIA-SEQUENCE:{first_sequence}",
     ]
     if resume_position is not None and fragments:
-        playlist_start_ms = fragments[0].start_ms
-        playlist_end_ms = fragments[-1].end_ms
-        playlist_duration_seconds = (playlist_end_ms - playlist_start_ms) / 1000.0
-        resume_offset = max(0.0, min(
-            max(0.0, playlist_duration_seconds - 0.001),
-            (resume_position - playlist_start_ms) / 1000.0,
-        ))
+        resume_offset_ms = 0
+        for fragment in fragments:
+            if fragment.start_ms <= resume_position < fragment.end_ms:
+                resume_offset_ms += resume_position - fragment.start_ms
+                break
+            if fragment.end_ms <= resume_position:
+                resume_offset_ms += fragment.duration_ms
+            else:
+                _fail("live_waiting_for_media", 503)
+        else:
+            _fail("live_waiting_for_media", 503)
+        resume_offset = resume_offset_ms / 1000.0
         lines.append(f"#EXT-X-START:TIME-OFFSET={resume_offset:.3f},PRECISE=YES")
     for fragment in fragments:
         if fragment.discontinuity:
