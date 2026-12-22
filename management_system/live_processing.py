@@ -22,7 +22,7 @@ from .live_timing.deterministic_timing import (
     analyze_audio,
     validate_deterministic_timing,
 )
-from .live_timing.media import concatenate_muxed_sources
+from .live_timing.media import concatenate_muxed_sources, remux_muxed_sources
 from .live_timing.source import UPSTREAM_SOURCE_BLOBS
 from .media_processing import (
     _queue_locked_job,
@@ -299,7 +299,7 @@ def _repair_storage_path(session_id, request_id: str) -> Path:
     return Path(settings.LIVE_STREAM_DIR) / str(session_id) / "repairs" / f"{hashlib.sha256(request_id.encode()).hexdigest()}.ts"
 
 
-def _media_sources(session: LiveLectureSession, job: LiveLectureProcessingJob) -> list[tuple[int, int, Path, str, int, str, str]]:
+def _media_sources(session: LiveLectureSession, job: LiveLectureProcessingJob) -> list[tuple[int, int, Path, str, int, str, str, bool]]:
     expected = session.complete_manifest.get("expected_sequence_ranges", [])
     expected_sequences = {
         sequence
@@ -312,6 +312,7 @@ def _media_sources(session: LiveLectureSession, job: LiveLectureProcessingJob) -
     if {fragment.sequence for fragment in fragments} != expected_sequences:
         raise LiveProcessingError("live_source_sequence_gap", review=False)
     entries = []
+    previous_generation = None
     for fragment in fragments:
         path = fragment_storage_path(session.session_id, fragment.sequence)
         if not _stored_file_matches(path, size_bytes=fragment.size_bytes, digest=fragment.sha256):
@@ -321,7 +322,11 @@ def _media_sources(session: LiveLectureSession, job: LiveLectureProcessingJob) -
         entries.append((
             fragment.start_ms, fragment.end_ms, path, fragment.sha256, fragment.size_bytes,
             fragment.video_origin, fragment.audio_origin,
+            fragment.discontinuity or (
+                previous_generation is not None and fragment.generation != previous_generation
+            ),
         ))
+        previous_generation = fragment.generation
     repairs = LiveLectureSourceRequest.objects.filter(
         session=session,
         revision=job.revision,
@@ -344,7 +349,7 @@ def _media_sources(session: LiveLectureSession, job: LiveLectureProcessingJob) -
             raise LiveProcessingError("live_repair_source_quality_review", review=True)
         entries.append((
             start_ms, end_ms, path, repair.received_sha256, repair.received_size_bytes,
-            metadata.get("video_origin", ""), metadata.get("audio_origin", ""),
+            metadata.get("video_origin", ""), metadata.get("audio_origin", ""), True,
         ))
     entries.sort(key=lambda entry: (entry[0], entry[1]))
     cursor = 0
@@ -457,10 +462,17 @@ def _process_live_lecture_revision_locked(session_id: str, revision: int) -> dic
         if source_directory.is_symlink():
             raise LiveProcessingError("live_source_path_invalid", review=True)
         source_path = source_directory / f"r{revision}.ts"
-        source_size_written, source_digest = concatenate_muxed_sources(
-            [entry[2] for entry in entries], source_path,
-        )
-        if source_size_written != source_size:
+        normalize_timestamps = any(entry[7] for entry in entries)
+        if normalize_timestamps:
+            source_size_written, source_digest = remux_muxed_sources(
+                [(entry[2], entry[1] - entry[0]) for entry in entries],
+                source_path,
+            )
+        else:
+            source_size_written, source_digest = concatenate_muxed_sources(
+                [entry[2] for entry in entries], source_path,
+            )
+        if not normalize_timestamps and source_size_written != source_size:
             raise LiveProcessingError("live_source_size_mismatch", review=True)
         if job.reviewed_at and job.source_sha256 and source_digest != job.source_sha256:
             raise LiveProcessingError("live_source_changed_after_review", review=True)
