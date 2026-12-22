@@ -433,7 +433,7 @@ def _validate_fragment_transport_stream(path: Path, metadata: dict) -> None:
         "-show_streams",
         "-show_frames",
         "-show_entries",
-        "format=duration:stream=index,codec_type,codec_name,width,height,channels,avg_frame_rate:frame=media_type,key_frame",
+        "format=format_name,duration:stream=index,codec_type,codec_name,width,height,channels,avg_frame_rate:frame=media_type,key_frame",
         "-err_detect", "crccheck+explode",
         "-i", str(path),
     ]
@@ -454,11 +454,15 @@ def _validate_fragment_transport_stream(path: Path, metadata: dict) -> None:
     try:
         probe = json.loads(result.stdout)
         streams = probe.get("streams") or []
-        format_duration = float((probe.get("format") or {}).get("duration") or 0)
+        media_format = probe.get("format") or {}
+        format_names = str(media_format.get("format_name") or "").split(",")
+        format_duration = float(media_format.get("duration") or 0)
         frames = probe.get("frames") or []
     except (TypeError, ValueError, json.JSONDecodeError) as exc:
         raise LiveLectureError("invalid_fragment_media", 400, "ffprobe_result_invalid") from exc
 
+    if "mpegts" not in format_names:
+        _fail("invalid_fragment_media", 400, reason="container_format_mismatch")
     videos = [stream for stream in streams if stream.get("codec_type") == "video"]
     audios = [stream for stream in streams if stream.get("codec_type") == "audio"]
     if len(videos) != 1:
@@ -695,9 +699,13 @@ def ingest_fragment(
         if not _sequence_is_expected(preflight, sequence):
             _fail("completion_manifest_conflict", 409)
         temporary = _prepare_fragment(path, body)
-        committed_path = False
-        try:
-            _validate_fragment_transport_stream(temporary, normalized)
+    committed_path = False
+    try:
+        # Probe the already-fsynced temporary file without holding the global
+        # reserve/write lock. ffprobe has a hard timeout; keeping it outside the
+        # lock lets the two rooms validate concurrently.
+        _validate_fragment_transport_stream(temporary, normalized)
+        with _storage_write_lock(root):
             try:
                 with transaction.atomic():
                     session = _find_session(session_id, lock=True)
@@ -762,12 +770,12 @@ def ingest_fragment(
                         except OSError:
                             pass
                 raise
-        finally:
-            if temporary is not None:
-                try:
-                    temporary.unlink(missing_ok=True)
-                except OSError:
-                    pass
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def extend_live_deadline(session_id: uuid.UUID, payload: object) -> LiveLectureSession:
