@@ -13,7 +13,7 @@ Status: agreed API v1 request/response contract. Keep this document identical in
 |---|---|
 | POST /api/automation/live/sessions/ | Idempotent open/resume of a scheduled room lecture: 201 new, 200 exact retry. |
 | PUT /api/automation/live/sessions/{session_id}/segments/{sequence}/ | One closed live media fragment: 201 new durable write, 200 exact retry. |
-| GET /api/automation/live/sessions/{session_id}/status/ | Committed and missing sequence ranges, close and processing state; returns the status fixture below. |
+| GET /api/automation/live/sessions/{session_id}/status/ | Recorder-initiated pull of committed/missing sequence ranges, close and processing state; returns the status fixture below. Required source requests and final publication receipt are additive proposal pending agreement in 09. |
 | POST /api/automation/live/sessions/{session_id}/deadline/ | Persist the next effective deadline version, extending by at most 15 minutes. |
 | POST /api/automation/live/sessions/{session_id}/stop/ | Persist terminal capture stop independently of pending media; closes student live access when observed. |
 | POST /api/automation/live/sessions/{session_id}/complete/ | Persist the final expected manifest and actual coverage, including source gaps, transport gaps and repair provenance. |
@@ -79,13 +79,13 @@ Example status response:
   "safe_to_delete_local": false
 }
 ```
-Sequence ranges inclusive; media time ranges half-open. The error envelope is the existing LMS `{"error_code":"..."}` convention. Matching sequence/metadata/hash is idempotent success; conflicting identity or checksum is explicit validation/conflict; insufficient disk is retryable and includes `Retry-After: 5`; unauthorized/invalid input must not enter endless network retry. Retry transient delivery immediately then every 5 seconds, oldest missing first per room, one upload in flight per room and fair sharing. Local capture and protected archive must never wait for transport.
+Sequence ranges inclusive; media time ranges half-open. The error envelope is the existing LMS `{"error_code":"..."}` convention. Matching sequence/metadata/hash is idempotent success; conflicting identity or checksum is explicit validation/conflict; insufficient disk is retryable and includes `Retry-After: 5`; unauthorized/invalid input must not enter endless network retry. Retry transient delivery immediately then every 5 seconds, oldest missing first per room, one upload in flight per room and fair sharing. Local capture and protected archive must never wait for transport. At local <10 GiB, live remains enabled using bounded 120-second/byte-capped RAM; normal release on durable ACK, oldest queued unacknowledged eviction only on overflow with exact gap evidence. See 09.
 
 ## Stop and completion are different
 
 Persist deadline version and terminal local stop (reason, actual UTC and elapsed ms), send independently of bulk media; retry control event when offline. VPS denies live manifest/segment/progress after terminal stop; player displays “Live lecture ended. Please wait for the recording.” Use persisted deadline on lost stop message, reconcile accepted extensions and actual stop on reconnect. Temporary camera or M-Track failure is not terminal; Windows recovery resumes same planned lecture. No post-stop attendance credit; reject stale player progress and reconcile delayed end notification against actual close. Already buffered bytes cannot be recalled. Backfill remaining media for recording only.
 
-Complete manifest declares expected fragments and exact missing intervals, source gap versus transport gap, actual duration, repair provenance, revision and intended parts. Never silently omit missing audio, or make a generated placeholder count as actual captured source. Use verified original-quality fragments for deterministic processing; transfer only necessary missing original/repair media, not duplicate full video. Separate review hold for black replacement and both audio sources missing. No publication until all intended parts are verified and review holds cleared. Failed downstream jobs wait for operator retry. Corrections use existing confirmed new upload. Confirm R2, academic backup, publication and reference eligibility before cleanup; VPS temp +24h after all gates, local unused raw +24h, used raw manual, original audio manual only.
+Complete manifest declares expected fragments and exact missing intervals, source gap versus transport gap, actual duration, repair provenance, revision and intended parts. Never silently omit missing audio, or make a generated placeholder count as actual captured source. Use verified original-quality fragments for deterministic processing on the VPS; PC polls status, uploads only missing/requested original or repair media, or reports unavailable; when no source requested it waits for remote processing. VPS never calls the PC. Local Uploaded only from verified full publication receipt, not ingest ACK. See 09 for proposed additive status/receipt and media-request contract. Separate review hold for black replacement and both audio sources missing. No publication until all intended parts are verified and review holds cleared. Failed downstream jobs wait for operator retry. Corrections use existing confirmed new upload. Confirm R2, academic backup, publication and reference eligibility before cleanup; VPS temp +24h after all gates, local unused raw +24h, used raw manual, original audio manual only.
 
 ## Student-side contract
 
@@ -103,3 +103,8 @@ Use existing Django enrollment and access checks; Nginx protected static manifes
 8. Test under both disk guards and real 100–200 viewer load (250 stress). One VPS processing job, defer under pressure. Test one full-length two-room rehearsal with faults and rollback.
 
 Before implementing, both models should review existing source/routes/tests and agree any adjustments to the proposed fixtures. Record commands and actual observed outcomes. Do not deploy or mutate production until explicit approval.
+
+
+## Latest approved lifecycle update (2026-12-22)
+
+[09_RAM_FALLBACK_AND_REMOTE_PROCESSING.md](09_RAM_FALLBACK_AND_REMOTE_PROCESSING.md) is normative for independent local-video saving, bounded 120-second/byte-capped RAM fallback, durable ACK, VPS disk-pressure rejection, recorder-initiated status/repair requests, VPS-only deterministic processing for V2 sessions and terminal Uploaded receipts. Its requirements supersede older disk-shedding and local-processing wording. Runtime implementation and validation remain pending.
