@@ -263,11 +263,16 @@ need a fragment endpoint that does not exist yet, so none is invented.
                                                     <div class="aw-card-body aw-card-body--tight">
                                                         <div class="aw-flex aw-flex--between aw-flex-wrap">
                                                             <b>{{ cell.meeting.date|date:"DATE_FORMAT" }}</b>
+                                                            <span class="aw-flex aw-flex--wrap">
                                                             {% if cell.entrance or cell.exit %}
                                                             <span class="aw-pill aw-pill--green">{% translate "Scan recorded" %}</span>
                                                             {% else %}
                                                             <span class="aw-pill aw-pill--muted">{% translate "No scan recorded" %}</span>
                                                             {% endif %}
+                                                            {% if cell.live_awarded %}
+                                                            <span class="aw-pill aw-pill--green">{% translate "Awarded" %}</span>
+                                                            {% endif %}
+                                                            </span>
                                                         </div>
                                                         <div class="aw-small aw-muted">{{ cell.meeting.course_name }}</div>
                                                         <dl class="aw-dl aw-mt-2">

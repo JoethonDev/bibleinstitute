@@ -21,6 +21,7 @@ from ..models import (
     AttendanceRecord,
     CourseOffering,
     Enrollment,
+    LiveLectureAttendanceEvidence,
     User,
 )
 from .. import content_cache
@@ -94,12 +95,22 @@ def local_scan_time(record) -> dt_time:
     return timezone.localtime(_scan_field(record, "scanned_at")).time()
 
 
-def grade_attendance_day(entrance, exit_record, policy: AttendancePolicy) -> DayAttendance:
+def grade_attendance_day(
+    entrance,
+    exit_record,
+    policy: AttendancePolicy,
+    *,
+    live_awarded: bool = False,
+) -> DayAttendance:
     """Grade one student's day: 1 for full, 0.5 for late/early, 0 otherwise.
 
     A reconciled exit (auto or manual) is treated as an on-time exit; only a
-    real scanned exit before the threshold counts as an early departure.
+    real scanned exit before the threshold counts as an early departure. A
+    verified awarded live-attendance day is one full day of credit, counted
+    once even when scan records also exist.
     """
+    if live_awarded:
+        return DayAttendance(DAY_GRADE_FULL, AttendanceDayStatus.ON_TIME, False, False)
     if entrance is None and exit_record is None:
         return DayAttendance(DAY_GRADE_NONE, AttendanceDayStatus.ABSENT, False, False)
     if entrance is None or exit_record is None:
@@ -149,6 +160,60 @@ def pair_attendance_records(records) -> dict:
     return days
 
 
+def awarded_live_attendance_keys(
+    *,
+    student_ids=None,
+    course_offering_id: int | None = None,
+    offering_ids=None,
+    academic_year_level_id: int | None = None,
+    starts_on: date | None = None,
+    ends_on: date | None = None,
+) -> set[tuple[int, int, date]]:
+    """Awarded live-attendance days keyed by (student, offering, meeting date).
+
+    The schedule meeting is the one authoritative link between a live session
+    and the offline meeting date/offering. No AttendanceRecord is created.
+    """
+    queryset = LiveLectureAttendanceEvidence.objects.filter(
+        status=LiveLectureAttendanceEvidence.Status.AWARDED,
+    )
+    if student_ids is not None:
+        normalized_students = [int(value) for value in student_ids]
+        if not normalized_students:
+            return set()
+        queryset = queryset.filter(student_id__in=normalized_students)
+    if course_offering_id is not None:
+        queryset = queryset.filter(
+            lecture_session__schedule__meeting__course_offering_id=course_offering_id
+        )
+    if offering_ids is not None:
+        normalized_offerings = [int(value) for value in offering_ids]
+        if not normalized_offerings:
+            return set()
+        queryset = queryset.filter(
+            lecture_session__schedule__meeting__course_offering_id__in=normalized_offerings
+        )
+    if academic_year_level_id is not None:
+        queryset = queryset.filter(
+            lecture_session__schedule__meeting__academic_year_level_id=academic_year_level_id
+        )
+    if starts_on is not None:
+        queryset = queryset.filter(
+            lecture_session__schedule__meeting__meeting_date__gte=starts_on
+        )
+    if ends_on is not None:
+        queryset = queryset.filter(
+            lecture_session__schedule__meeting__meeting_date__lte=ends_on
+        )
+    return set(
+        queryset.values_list(
+            "student_id",
+            "lecture_session__schedule__meeting__course_offering_id",
+            "lecture_session__schedule__meeting__meeting_date",
+        )
+    )
+
+
 def _pair_completeness(pair: dict) -> int:
     return int(pair.get("entrance") is not None) + int(pair.get("exit") is not None)
 
@@ -185,9 +250,33 @@ def attendance_scores_for_students(
         attendance_date__gte=starts_on,
         attendance_date__lte=ends_on,
     ).values("student_id", "course_offering_id", "attendance_date", "action", "source", "scanned_at")
+    live_keys = awarded_live_attendance_keys(
+        student_ids=student_ids,
+        course_offering_id=course_offering.pk,
+        starts_on=starts_on,
+        ends_on=ends_on,
+    )
+    live_days = {
+        (student_id, attendance_date)
+        for student_id, _offering_id, attendance_date in live_keys
+    }
+    day_pairs = {
+        (student_id, attendance_date): pair
+        for (student_id, _offering_id, attendance_date), pair in (
+            pair_attendance_records(records).items()
+        )
+    }
     scores: dict[int, Decimal] = {}
-    for (student_id, _offering_id, _attendance_date), pair in pair_attendance_records(records).items():
-        day = grade_attendance_day(pair.get("entrance"), pair.get("exit"), policy)
+    for student_id, attendance_date in sorted(
+        set(day_pairs) | live_days
+    ):
+        pair = day_pairs.get((student_id, attendance_date), {})
+        day = grade_attendance_day(
+            pair.get("entrance"),
+            pair.get("exit"),
+            policy,
+            live_awarded=(student_id, attendance_date) in live_days,
+        )
         scores[student_id] = scores.get(student_id, DAY_GRADE_NONE) + day.grade
     return scores
 

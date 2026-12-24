@@ -152,11 +152,19 @@ def build_report_workbook(
             if row["study_mode"] == "online":
                 continue
             days = batch.attendance_by_student.get(row["student_id"], {})
+            live_days = batch.live_attendance_by_student.get(
+                row["student_id"], set()
+            )
             for day in expected_dates:
                 pair = days.get(day, {})
                 entrance = pair.get("entrance")
                 exit_record = pair.get("exit")
-                attendance = grade_attendance_day(entrance, exit_record, facts.policy)
+                attendance = grade_attendance_day(
+                    entrance,
+                    exit_record,
+                    facts.policy,
+                    live_awarded=day in live_days,
+                )
                 daily_sheet.append([
                     row["student_id"], row["username"], row["first_name"], row["last_name"],
                     day.isoformat(), formats.date_format(day, "l"),

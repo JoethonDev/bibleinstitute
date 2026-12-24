@@ -294,7 +294,12 @@ def compute_eligible_timeline(
     eligible_duration_ms = interval_size(eligible_ranges)
 
     review_reason = ""
-    if manifest.get("source_gap_ranges_ms") or manifest.get("transport_gap_ranges_ms"):
+    manifest_gap_ranges = merge_intervals(
+        list(manifest.get("source_gap_ranges_ms") or [])
+        + list(manifest.get("transport_gap_ranges_ms") or [])
+    )
+    remaining_manifest_gaps = intersect_intervals(manifest_gap_ranges, eligible_ranges)
+    if remaining_manifest_gaps:
         review_reason = REASON_COMPLETION_GAPS_UNRESOLVED
     elif _missing_sequence_ranges(expected_ranges, committed_ranges):
         review_reason = REASON_COMPLETION_EVIDENCE_MISSING

@@ -66,16 +66,38 @@ from management_system.live_streaming import (
     complete_live_session,
     stop_live_session,
 )
+from management_system.attendance_matrix import (
+    attendance_matrix_meetings,
+    attendance_matrix_page,
+    attendance_matrix_student_queryset,
+)
 from management_system.models import (
     AttendancePolicy,
+    AttendanceRecord,
     LiveLectureAttendanceEvidence,
     LiveLectureFragment,
     LiveLecturePlatformOutage,
     LiveLectureProcessingJob,
     LiveLectureSession,
     LiveViewingSession,
+    Lesson,
     MediaProcessingJob,
+    PublicationStatus,
 )
+from management_system.report_export import build_report_workbook
+from management_system.utils.attendance import (
+    AttendanceDayStatus,
+    attendance_scores_for_students,
+    awarded_live_attendance_keys,
+    grade_attendance_day,
+)
+from management_system.utils.reports import (
+    build_report_page_rows,
+    iter_report_data,
+    load_report_facts,
+)
+from management_system.utils.student_data import student_course_progress_data
+from django.core.paginator import Paginator
 
 from .test_live_academic_backup import (
     FakeTimingResult,
@@ -1763,3 +1785,291 @@ class LivePlayerBehaviorTests(LiveSettingsMixin, TestCase):
             )
         self.assertEqual(raised.exception.status, 503)
         self.assertEqual(raised.exception.code, "live_waiting_for_media")
+
+class LiveAttendanceOfflineIntegrationTests(LiveSettingsMixin, TestCase):
+    def _offline_live_award(self):
+        ctx = make_live_context(with_student=True)
+        ctx.student.study_mode = "offline"
+        ctx.student.save(update_fields=["study_mode"])
+        policy = AttendancePolicy.load()
+        evidence = LiveLectureAttendanceEvidence.objects.create(
+            student=ctx.student,
+            lecture_session=ctx.session,
+            status=LiveLectureAttendanceEvidence.Status.AWARDED,
+            awarded_at=timezone.now(),
+            watched_ranges_ms=[[0, 6000]],
+            unique_watched_ms=6000,
+        )
+        return ctx, evidence, policy
+
+    def test_awarded_live_day_credits_once_without_creating_scan_records(self):
+        ctx, _evidence, policy = self._offline_live_award()
+        student = ctx.student
+        offering = ctx.offering
+        scope = ctx.academic_year_level
+        meeting_date = ctx.meeting.meeting_date
+        self.assertEqual(AttendanceRecord.objects.filter(student=student).count(), 0)
+        keys = awarded_live_attendance_keys(
+            student_ids=[student.pk],
+            offering_ids=[offering.pk],
+            starts_on=meeting_date,
+            ends_on=meeting_date,
+        )
+        self.assertEqual(keys, {(student.pk, offering.pk, meeting_date)})
+        day = grade_attendance_day(None, None, policy, live_awarded=True)
+        self.assertEqual(day.grade, Decimal("1"))
+        self.assertEqual(day.status, AttendanceDayStatus.ON_TIME)
+        self.assertEqual(
+            attendance_scores_for_students(
+                student_ids=[student.pk],
+                course_offering=offering,
+                starts_on=meeting_date,
+                ends_on=meeting_date,
+                policy=policy,
+            ),
+            {student.pk: Decimal("1")},
+        )
+
+        meetings = attendance_matrix_meetings(
+            scope,
+            offering_id=offering.pk,
+            starts_on=meeting_date,
+            ends_on=meeting_date,
+        )
+        self.assertEqual(len(meetings), 1)
+        complete_ids = list(
+            attendance_matrix_student_queryset(
+                scope, meetings, status="complete"
+            ).values_list("pk", flat=True)
+        )
+        self.assertEqual(complete_ids, [student.pk])
+        self.assertEqual(
+            list(
+                attendance_matrix_student_queryset(
+                    scope, meetings, status="incomplete"
+                ).values_list("pk", flat=True)
+            ),
+            [],
+        )
+        self.assertEqual(
+            list(
+                attendance_matrix_student_queryset(
+                    scope, meetings, status="absent"
+                ).values_list("pk", flat=True)
+            ),
+            [],
+        )
+        page = Paginator(
+            attendance_matrix_student_queryset(scope, meetings), 25
+        ).get_page(1)
+        matrix_rows = attendance_matrix_page(page, meetings, policy=policy)
+        self.assertEqual(len(matrix_rows), 1)
+        matrix_row = matrix_rows[0]
+        self.assertEqual(matrix_row["full_days"], 1)
+        self.assertEqual(matrix_row["fully_scanned_days"], 0)
+        self.assertEqual(matrix_row["absent_days"], 0)
+        self.assertEqual(matrix_row["score"], 1)
+        cell = matrix_row["cells"][0]
+        self.assertTrue(cell["live_awarded"])
+        self.assertEqual(cell["status"], AttendanceDayStatus.ON_TIME)
+
+        progress = student_course_progress_data(student, [offering])[offering.pk]
+        self.assertEqual(progress["attendance_total"], 1)
+        self.assertEqual(progress["attendance_scanned"], 1)
+
+        Lesson.objects.create(
+            name=f"published-live-credit-{uuid4().hex[:8]}",
+            description="",
+            links="[]",
+            course_offering=offering,
+            status=PublicationStatus.PUBLISHED,
+            opening_date=timezone.now(),
+        )
+        enrollment = student.enrollments.get(
+            academic_year_level=scope, course_offering__isnull=True
+        )
+        facts = load_report_facts(scope, offering.pk)
+        report_rows = build_report_page_rows(
+            [enrollment], scope, course_offering_id=offering.pk, facts=facts
+        )
+        report_row = report_rows[0]
+        self.assertEqual(report_row["expected"], 1)
+        self.assertEqual(report_row["valid"], 1)
+        self.assertEqual(report_row["fully_scanned"], 0)
+        self.assertEqual(report_row["invalid"], 0)
+        self.assertEqual(report_row["absent"], 0)
+        self.assertEqual(report_row["attendance_score"], Decimal("1"))
+        self.assertEqual(report_row["attendance_rate"], 100.0)
+        self.assertEqual(report_row["absence_rate"], 0.0)
+        streamed_rows = list(
+            iter_report_data(scope, course_offering_id=offering.pk)
+        )
+        self.assertEqual(streamed_rows[0]["valid"], 1)
+
+        with translation.override("en"):
+            workbook_file = build_report_workbook(
+                scope, course_offering_id=offering.pk
+            )
+        from openpyxl import load_workbook
+
+        workbook = load_workbook(workbook_file, read_only=True)
+        daily_sheet = workbook.worksheets[2]
+        daily_rows = list(daily_sheet.iter_rows(values_only=True))
+        matching = [
+            row
+            for row in daily_rows[1:]
+            if row[0] == student.pk and str(row[4]) == meeting_date.isoformat()
+        ]
+        self.assertTrue(matching)
+        self.assertIn(matching[0][6], (None, ""))
+        self.assertIn(matching[0][7], (None, ""))
+        self.assertEqual(matching[0][8], "On time")
+        self.assertEqual(matching[0][9], 1)
+        workbook.close()
+
+        AttendanceRecord.objects.create(
+            student=student,
+            course_offering=offering,
+            attendance_date=meeting_date,
+            action=AttendanceRecord.Action.ENTRANCE,
+            source=AttendanceRecord.Source.SCAN,
+        )
+        AttendanceRecord.objects.create(
+            student=student,
+            course_offering=offering,
+            attendance_date=meeting_date,
+            action=AttendanceRecord.Action.EXIT,
+            source=AttendanceRecord.Source.SCAN,
+        )
+        self.assertEqual(
+            attendance_scores_for_students(
+                student_ids=[student.pk],
+                course_offering=offering,
+                starts_on=meeting_date,
+                ends_on=meeting_date,
+                policy=policy,
+            ),
+            {student.pk: Decimal("1")},
+        )
+        progress_after = student_course_progress_data(student, [offering])[offering.pk]
+        self.assertEqual(progress_after["attendance_scanned"], 1)
+        row_after = build_report_page_rows(
+            [enrollment], scope, course_offering_id=offering.pk, facts=facts
+        )[0]
+        self.assertEqual(row_after["valid"], 1)
+        self.assertEqual(row_after["fully_scanned"], 1)
+        self.assertEqual(row_after["attendance_score"], Decimal("1"))
+        self.assertEqual(
+            attendance_matrix_page(
+                Paginator(
+                    attendance_matrix_student_queryset(scope, meetings), 25
+                ).get_page(1),
+                meetings,
+                policy=policy,
+            )[0]["score"],
+            1,
+        )
+
+    def test_manifest_gap_review_requires_overlap_with_eligible_timeline(self):
+        now = timezone.now()
+        common = dict(
+            capture_state=LiveLectureSession.CaptureState.STOPPED,
+            live_state=LiveLectureSession.LiveState.ENDED,
+            actual_stop_utc=now,
+            actual_elapsed_ms=12_000,
+            complete_revision=1,
+            committed_ranges=[[0, 0]],
+            fragments=[],
+            outages=[
+                {
+                    "start_ms": 0,
+                    "end_ms": 4000,
+                    "confirmed_at": now,
+                }
+            ],
+        )
+        gap_inside_outage = {
+            "version": 1,
+            "revision": 1,
+            "expected_sequence_ranges": [[0, 0]],
+            "actual_duration_ms": 12_000,
+            "source_gap_ranges_ms": [[0, 4000]],
+            "transport_gap_ranges_ms": [],
+            "repair_provenance": [],
+            "intended_parts": ["part-a"],
+        }
+        _eligible, eligible_duration, reason = compute_eligible_timeline(
+            complete_manifest=gap_inside_outage, **common
+        )
+        self.assertEqual(eligible_duration, 8000)
+        self.assertEqual(reason, "")
+
+        transport_gap_inside_outage = {
+            **gap_inside_outage,
+            "source_gap_ranges_ms": [],
+            "transport_gap_ranges_ms": [[1000, 3000]],
+        }
+        _eligible, _duration, reason = compute_eligible_timeline(
+            complete_manifest=transport_gap_inside_outage, **common
+        )
+        self.assertEqual(reason, "")
+
+        gap_overlapping_eligible = {
+            **gap_inside_outage,
+            "source_gap_ranges_ms": [[2000, 6000]],
+            "transport_gap_ranges_ms": [],
+        }
+        _eligible, _duration, reason = compute_eligible_timeline(
+            complete_manifest=gap_overlapping_eligible, **common
+        )
+        self.assertEqual(reason, REASON_COMPLETION_GAPS_UNRESOLVED)
+
+    def test_new_completion_revision_revokes_award_and_exact_retry_is_idempotent(
+        self,
+    ):
+        ctx, evidence = LiveAttendanceAwardTests._terminal_attendance(
+            SimpleNamespace(_set_threshold=_set_attendance_threshold),
+            elapsed_ms=12_000,
+            fragments=[(0, 6000), (6000, 6000)],
+            watched_ranges=[[0, 12_000]],
+            threshold=80,
+        )
+        finalize_live_attendance_for_session(ctx.session.session_id)
+        evidence.refresh_from_db()
+        self.assertEqual(
+            evidence.status, LiveLectureAttendanceEvidence.Status.AWARDED
+        )
+        self.assertEqual(evidence.attendance_percent, Decimal("100.00"))
+        self.assertIsNotNone(evidence.awarded_at)
+
+        revision_two = {
+            "version": 1,
+            "revision": 2,
+            "expected_sequence_ranges": [[0, 1]],
+            "actual_duration_ms": 12_000,
+            "source_gap_ranges_ms": [],
+            "transport_gap_ranges_ms": [[0, 6000]],
+            "repair_provenance": [],
+            "intended_parts": ["part-a"],
+        }
+        complete_live_session(ctx.session.session_id, revision_two)
+        evidence.refresh_from_db()
+        self.assertEqual(
+            evidence.status,
+            LiveLectureAttendanceEvidence.Status.PENDING_REVIEW,
+        )
+        self.assertEqual(evidence.outcome_reason, REASON_COMPLETION_GAPS_UNRESOLVED)
+        self.assertIsNone(evidence.awarded_at)
+        self.assertIsNotNone(evidence.evaluated_at)
+        evaluated_at = evidence.evaluated_at
+
+        complete_live_session(ctx.session.session_id, revision_two)
+        evidence.refresh_from_db()
+        self.assertEqual(
+            evidence.status,
+            LiveLectureAttendanceEvidence.Status.PENDING_REVIEW,
+        )
+        self.assertIsNone(evidence.awarded_at)
+        self.assertEqual(evidence.evaluated_at, evaluated_at)
+        ctx.session.refresh_from_db()
+        self.assertEqual(ctx.session.complete_revision, 2)

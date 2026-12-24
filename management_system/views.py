@@ -72,6 +72,7 @@ from .models import (
     LectureProgress,
     Lesson,
     Level,
+    LiveLectureAttendanceEvidence,
     format_application_datetime,
     MediaAttachmentStatus,
     MediaCleanupStatus,
@@ -9018,6 +9019,22 @@ def attendance_management(request):
         scanned_student_count = (
             scanned_records.values("student_id").distinct().count()
         )
+        meeting_ids = [
+            meeting["id"] for meeting in meetings if meeting.get("id") is not None
+        ]
+        if meeting_ids and not source and not action:
+            live_only_students = (
+                LiveLectureAttendanceEvidence.objects.filter(
+                    status=LiveLectureAttendanceEvidence.Status.AWARDED,
+                    student_id__in=students.values("pk"),
+                    lecture_session__schedule__meeting_id__in=meeting_ids,
+                )
+                .exclude(student_id__in=scanned_records.values("student_id"))
+                .values("student_id")
+                .distinct()
+                .count()
+            )
+            scanned_student_count += live_only_students
     total_students = page_obj.paginator.count
     attendance_kpis = [
         {

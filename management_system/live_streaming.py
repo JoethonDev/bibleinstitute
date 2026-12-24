@@ -1672,7 +1672,9 @@ def complete_live_session(session_id: uuid.UUID, payload: object) -> LiveLecture
         session.processing_state = _refresh_processing_state(session)
         session.save(update_fields=["complete_revision", "complete_manifest", "processing_state", "updated_at"])
         _refresh_attendance_state(session)
-        finalize_live_attendance_for_session(session.session_id)
+        finalize_live_attendance_for_session(
+            session.session_id, revoke_awarded=True
+        )
         return session
 
 
