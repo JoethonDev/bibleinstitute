@@ -623,6 +623,7 @@ class AttendancePolicyForm(AwModelForm):
         fields = [
             "entrance_deadline", "exit_time", "buffer_minutes",
             "online_full_days", "online_partial_days", "online_partial_value",
+            "live_attendance_threshold_percent",
         ]
         labels = {
             "entrance_deadline": _("Entrance deadline"),
@@ -631,6 +632,7 @@ class AttendancePolicyForm(AwModelForm):
             "online_full_days": _("Full score within days"),
             "online_partial_days": _("Partial score within days"),
             "online_partial_value": _("Partial score value"),
+            "live_attendance_threshold_percent": _("Live attendance threshold (%)"),
         }
         widgets = {
             "entrance_deadline": forms.TimeInput(
@@ -650,6 +652,15 @@ class AttendancePolicyForm(AwModelForm):
             ),
             "online_partial_value": forms.NumberInput(
                 attrs={"class": "form-control", "min": 0, "max": 1, "step": "0.01"}
+            ),
+            "live_attendance_threshold_percent": forms.NumberInput(
+                attrs={
+                    "class": "form-control",
+                    "min": 1,
+                    "max": 100,
+                    "step": "0.01",
+                    "aria-describedby": "live_attendance_threshold_percent_helptext",
+                }
             ),
         }
 

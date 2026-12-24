@@ -18527,3 +18527,84 @@ msgstr "لا يتوفر جدول محاضرات."
 
 msgid "A lecture schedule appears when you have an active or completed normal enrollment."
 msgstr "يظهر جدول المحاضرات عندما يكون لديك تسجيل دراسي عادي نشط أو مكتمل."
+
+msgid "Live attendance threshold (%)"
+msgstr "حد حضور البث المباشر (%)"
+
+msgid "Minimum unique eligible watched percentage required for automatic live attendance. Leave empty to keep live attendance pending."
+msgstr "الحد الأدنى لنسبة المشاهدة الفريدة المؤهلة المطلوب لحضور البث المباشر التلقائي. اتركه فارغاً لإبقاء حضور البث المباشر معلقاً."
+
+msgid "The live attendance threshold must be between 1 and 100."
+msgstr "يجب أن يكون حد حضور البث المباشر بين 1 و 100."
+
+msgid "Eligible duration (ms)"
+msgstr "المدة المؤهلة (مللي ثانية)"
+
+msgid "Eligible watched (ms)"
+msgstr "المشاهدة المؤهلة (مللي ثانية)"
+
+msgid "Attendance percent"
+msgstr "نسبة الحضور"
+
+msgid "Threshold percent"
+msgstr "نسبة الحد"
+
+msgid "Awarded at"
+msgstr "تاريخ المنح"
+
+msgid "Evaluated at"
+msgstr "تاريخ التقييم"
+
+msgid "Outcome reason"
+msgstr "سبب النتيجة"
+
+msgid "Awarded"
+msgstr "ممنوح"
+
+msgid "Not awarded"
+msgstr "غير ممنوح"
+
+msgid "Admin confirmation"
+msgstr "تأكيد المشرف"
+
+msgid "Live lecture session"
+msgstr "جلسة المحاضرة المباشرة"
+
+msgid "Start (ms)"
+msgstr "البداية (مللي ثانية)"
+
+msgid "End (ms)"
+msgstr "النهاية (مللي ثانية)"
+
+msgid "Note"
+msgstr "ملاحظة"
+
+msgid "Confirmed at"
+msgstr "تاريخ التأكيد"
+
+msgid "Confirmed by"
+msgstr "المؤكد بواسطته"
+
+msgid "The outage start cannot be negative."
+msgstr "لا يمكن أن تكون بداية الانقطاع سالبة."
+
+msgid "The outage end must be after its start."
+msgstr "يجب أن تكون نهاية الانقطاع بعد بدايته."
+
+msgid "The outage end exceeds the maximum capture duration."
+msgstr "تتجاوز نهاية الانقطاع الحد الأقصى لمدة التسجيل."
+
+msgid "Live Lecture Platform Outage"
+msgstr "انقطاع منصة المحاضرة المباشرة"
+
+msgid "Live Lecture Platform Outages"
+msgstr "انقطاعات منصة المحاضرة المباشرة"
+
+msgid "Not configured"
+msgstr "غير مهيأ"
+
+msgid "Re-evaluate live attendance for selected sessions"
+msgstr "إعادة تقييم حضور البث المباشر للجلسات المحددة"
+
+msgid "Re-evaluated %(stopped)d stopped session(s): %(updated)d evidence record(s) updated, %(awarded)d newly awarded; skipped %(skipped)d non-stopped session(s)."
+msgstr "تمت إعادة تقييم %(stopped)d جلسة متوقفة: تم تحديث %(updated)d سجل أدلة، ومنح %(awarded)d جديداً؛ وتم تخطي %(skipped)d جلسة غير متوقفة."

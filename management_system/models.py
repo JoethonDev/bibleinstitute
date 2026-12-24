@@ -2639,6 +2639,17 @@ class AttendancePolicy(models.Model):
         decimal_places=2,
         default=Decimal("0.50"),
     )
+    live_attendance_threshold_percent = models.DecimalField(
+        verbose_name=_("Live attendance threshold (%)"),
+        help_text=_(
+            "Minimum unique eligible watched percentage required for automatic "
+            "live attendance. Leave empty to keep live attendance pending."
+        ),
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
     updated_at = models.DateTimeField(auto_now=True)
     updated_by = models.ForeignKey(
         "User",
@@ -2664,6 +2675,16 @@ class AttendancePolicy(models.Model):
                 condition=models.Q(online_partial_value__gte=0, online_partial_value__lte=1),
                 name="attendance_online_partial_value_range",
             ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(live_attendance_threshold_percent__isnull=True)
+                    | models.Q(
+                        live_attendance_threshold_percent__gte=Decimal("1"),
+                        live_attendance_threshold_percent__lte=Decimal("100"),
+                    )
+                ),
+                name="attendance_live_threshold_range",
+            ),
         ]
 
     def __str__(self):
@@ -2688,6 +2709,12 @@ class AttendancePolicy(models.Model):
         ):
             errors["online_partial_value"] = _(
                 "The partial attendance value must be between 0 and 1."
+            )
+        if self.live_attendance_threshold_percent is not None and not (
+            Decimal("1") <= self.live_attendance_threshold_percent <= Decimal("100")
+        ):
+            errors["live_attendance_threshold_percent"] = _(
+                "The live attendance threshold must be between 1 and 100."
             )
         if errors:
             raise ValidationError(errors)
@@ -4208,6 +4235,10 @@ class LoginRateWindow(models.Model):
         return f"{self.scope}:{self.count}@{self.window_start:%Y-%m-%d %H:%M}"
 
 
+# Maximum duration accepted for a live capture timeline and its evidence.
+MAX_COMPLETION_DURATION_MS = 24 * 60 * 60 * 1000
+
+
 class LiveLectureSchedule(models.Model):
     """Bind an existing scheduled offering meeting to its capture room/source."""
 
@@ -4592,11 +4623,13 @@ class LiveViewingSession(models.Model):
 
 
 class LiveLectureAttendanceEvidence(models.Model):
-    """Unique live content intervals actually reported by one student."""
+    """Unique live content intervals and final attendance outcome for one student."""
 
     class Status(models.TextChoices):
         PENDING_THRESHOLD = "pending_threshold", _("Pending live attendance threshold")
         PENDING_REVIEW = "pending_review", _("Pending operator review")
+        AWARDED = "awarded", _("Awarded")
+        NOT_AWARDED = "not_awarded", _("Not awarded")
 
     student = models.ForeignKey(User, on_delete=models.CASCADE, related_name="live_attendance_evidence")
     lecture_session = models.ForeignKey(
@@ -4608,6 +4641,38 @@ class LiveLectureAttendanceEvidence(models.Model):
     unique_watched_ms = models.PositiveBigIntegerField(default=0)
     last_position_ms = models.PositiveBigIntegerField(null=True, blank=True)
     status = models.CharField(max_length=24, choices=Status.choices, default=Status.PENDING_THRESHOLD)
+    eligible_duration_ms = models.PositiveBigIntegerField(
+        verbose_name=_("Eligible duration (ms)"),
+        null=True,
+        blank=True,
+    )
+    eligible_watched_ms = models.PositiveBigIntegerField(
+        verbose_name=_("Eligible watched (ms)"),
+        null=True,
+        blank=True,
+    )
+    attendance_percent = models.DecimalField(
+        verbose_name=_("Attendance percent"),
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    threshold_percent = models.DecimalField(
+        verbose_name=_("Threshold percent"),
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    awarded_at = models.DateTimeField(verbose_name=_("Awarded at"), null=True, blank=True)
+    evaluated_at = models.DateTimeField(verbose_name=_("Evaluated at"), null=True, blank=True)
+    outcome_reason = models.CharField(
+        verbose_name=_("Outcome reason"),
+        max_length=96,
+        blank=True,
+        default="",
+    )
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -4627,3 +4692,81 @@ class LiveLectureAttendanceEvidence(models.Model):
 
     def __str__(self):
         return f"{self.student.username} - {self.lecture_session_id}: {self.unique_watched_ms} ms"
+
+
+class LiveLecturePlatformOutage(models.Model):
+    """One explicitly confirmed platform outage interval for a live session."""
+
+    class Source(models.TextChoices):
+        ADMIN = "admin", _("Admin confirmation")
+
+    session = models.ForeignKey(
+        LiveLectureSession,
+        on_delete=models.PROTECT,
+        related_name="platform_outages",
+        verbose_name=_("Live lecture session"),
+    )
+    start_ms = models.PositiveBigIntegerField(verbose_name=_("Start (ms)"))
+    end_ms = models.PositiveBigIntegerField(verbose_name=_("End (ms)"))
+    source = models.CharField(
+        verbose_name=_("Source"),
+        max_length=32,
+        choices=Source.choices,
+        default=Source.ADMIN,
+    )
+    note = models.CharField(
+        verbose_name=_("Note"),
+        max_length=500,
+        blank=True,
+        default="",
+    )
+    confirmed_at = models.DateTimeField(verbose_name=_("Confirmed at"), default=timezone.now)
+    confirmed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="confirmed_live_platform_outages",
+        verbose_name=_("Confirmed by"),
+    )
+
+    class Meta:
+        ordering = ["session_id", "start_ms", "pk"]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(start_ms__gte=0),
+                name="live_platform_outage_start_nonnegative",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(end_ms__gt=F("start_ms")),
+                name="live_platform_outage_interval_valid",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(end_ms__lte=MAX_COMPLETION_DURATION_MS),
+                name="live_platform_outage_end_within_limit",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["session", "start_ms"], name="live_platform_outage_s_idx"),
+        ]
+        verbose_name = _("Live Lecture Platform Outage")
+        verbose_name_plural = _("Live Lecture Platform Outages")
+
+    def __str__(self):
+        return f"{self.session_id}: {self.start_ms}-{self.end_ms} ms"
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.start_ms is not None and self.start_ms < 0:
+            errors["start_ms"] = _("The outage start cannot be negative.")
+        if (
+            self.start_ms is not None
+            and self.end_ms is not None
+            and self.end_ms <= self.start_ms
+        ):
+            errors["end_ms"] = _("The outage end must be after its start.")
+        if self.end_ms is not None and self.end_ms > MAX_COMPLETION_DURATION_MS:
+            errors["end_ms"] = _("The outage end exceeds the maximum capture duration.")
+        if errors:
+            raise ValidationError(errors)

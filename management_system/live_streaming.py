@@ -23,6 +23,7 @@ from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.utils import timezone
 
+from .live_attendance import finalize_live_attendance_for_session
 from .models import (
     Lesson,
     LiveLectureAttendanceEvidence,
@@ -32,6 +33,7 @@ from .models import (
     LiveLectureSession,
     LiveLectureSourceRequest,
     LiveViewingSession,
+    MAX_COMPLETION_DURATION_MS,
     MediaAttachmentStatus,
     MediaProcessingJob,
     MediaProcessingStatus,
@@ -45,7 +47,6 @@ MAX_FRAGMENT_DURATION_MS = 15_000
 MAX_FRAGMENT_SEQUENCE = 6000
 LIVE_DISK_RESERVE_BYTES = 10 * 1024**3
 MAX_COMPLETION_JSON_BYTES = 64 * 1024
-MAX_COMPLETION_DURATION_MS = 24 * 60 * 60 * 1000
 MAX_REPAIR_DURATION_MS = 30_000
 MAX_OUTSTANDING_SOURCE_REQUESTS = 16
 LIVE_SUPERSEDED_STAGE = "superseded_revision"
@@ -1387,7 +1388,9 @@ def _refresh_processing_state(session: LiveLectureSession) -> str:
 
 
 def _refresh_attendance_state(session: LiveLectureSession) -> None:
-    """Keep attendance evidence pending when coverage or source quality is unresolved."""
+    """Keep live attendance evidence pending when coverage or quality is unresolved."""
+    if session.capture_state == LiveLectureSession.CaptureState.STOPPED:
+        return
     review_required = False
     if session.complete_revision:
         manifest = session.complete_manifest
@@ -1406,7 +1409,9 @@ def _refresh_attendance_state(session: LiveLectureSession) -> None:
         if review_required
         else LiveLectureAttendanceEvidence.Status.PENDING_THRESHOLD
     )
-    session.attendance_evidence.exclude(status=status).update(status=status)
+    session.attendance_evidence.exclude(
+        status=LiveLectureAttendanceEvidence.Status.AWARDED
+    ).update(status=status)
 
 
 def _clip_attendance_at_stop(session: LiveLectureSession, elapsed_ms: int) -> None:
@@ -1619,6 +1624,7 @@ def stop_live_session(session_id: uuid.UUID, payload: object) -> LiveLectureSess
         }
         if session.capture_state == LiveLectureSession.CaptureState.STOPPED:
             if session.stop_metadata == normalized:
+                finalize_live_attendance_for_session(session.session_id)
                 return session
             _fail("stop_conflict", 409)
         elapsed_from_anchor = round((stop_at - session.capture_anchor_utc).total_seconds() * 1000)
@@ -1634,6 +1640,7 @@ def stop_live_session(session_id: uuid.UUID, payload: object) -> LiveLectureSess
             "stop_metadata", "updated_at",
         ])
         _clip_attendance_at_stop(session, elapsed_ms)
+        finalize_live_attendance_for_session(session.session_id)
         return session
 
 
@@ -1651,6 +1658,7 @@ def complete_live_session(session_id: uuid.UUID, payload: object) -> LiveLecture
             _fail("completion_parts_conflict", 409)
         revision = manifest["revision"]
         if revision == session.complete_revision and manifest == session.complete_manifest:
+            finalize_live_attendance_for_session(session.session_id)
             return session
         if revision != session.complete_revision + 1:
             _fail("completion_revision_conflict", 409)
@@ -1664,6 +1672,7 @@ def complete_live_session(session_id: uuid.UUID, payload: object) -> LiveLecture
         session.processing_state = _refresh_processing_state(session)
         session.save(update_fields=["complete_revision", "complete_manifest", "processing_state", "updated_at"])
         _refresh_attendance_state(session)
+        finalize_live_attendance_for_session(session.session_id)
         return session
 
 

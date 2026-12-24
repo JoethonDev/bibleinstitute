@@ -6,17 +6,45 @@ import hashlib
 import shutil
 import subprocess
 import tempfile
+import threading
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import skipUnless
 from unittest.mock import patch
 from uuid import uuid4
 
-from django.test import SimpleTestCase, TestCase
+from django.contrib import admin
+from django.core.exceptions import ValidationError
+from django.db import IntegrityError, close_old_connections, connection, transaction
+from django.test import SimpleTestCase, TestCase, TransactionTestCase
 from django.urls import reverse
-from django.utils import timezone
+from django.utils import timezone, translation
 
+from management_system.admin import (
+    LiveLecturePlatformOutageAdmin,
+    LiveLectureSessionAdmin,
+)
+from management_system.forms import AttendancePolicyForm
+from management_system.live_attendance import (
+    REASON_ACTUAL_ELAPSED_MISSING,
+    REASON_BELOW_THRESHOLD,
+    REASON_BLACK_VIDEO,
+    REASON_COMPLETION_GAPS_UNRESOLVED,
+    REASON_COMPLETION_MANIFEST_INCOMPLETE,
+    REASON_COMPLETION_MANIFEST_MISSING,
+    REASON_ELIGIBLE_TIMELINE_ZERO,
+    REASON_NON_MTRACK_AUDIO,
+    REASON_OUTAGE_EVIDENCE_INVALID,
+    REASON_SESSION_NOT_STOPPED,
+    REASON_THRESHOLD_MET,
+    REASON_THRESHOLD_NOT_CONFIGURED,
+    compute_eligible_timeline,
+    evaluate_live_attendance,
+    finalize_live_attendance_for_session,
+    interval_size,
+)
 from management_system.live_playback import (
     LivePlaybackError,
     _heartbeat_credit_ms,
@@ -35,10 +63,14 @@ from management_system.live_streaming import (
     LiveLectureError,
     _normalize_fragment_metadata,
     _validate_fragment_transport_stream,
+    complete_live_session,
     stop_live_session,
 )
 from management_system.models import (
+    AttendancePolicy,
     LiveLectureAttendanceEvidence,
+    LiveLectureFragment,
+    LiveLecturePlatformOutage,
     LiveLectureProcessingJob,
     LiveLectureSession,
     LiveViewingSession,
@@ -635,6 +667,1017 @@ class LiveAttendanceTests(LiveSettingsMixin, TestCase):
         )
         self.assertEqual(evidence.status, LiveLectureAttendanceEvidence.Status.PENDING_REVIEW)
         self.assertEqual(evidence.unique_watched_ms, 6000)
+
+
+def _set_attendance_threshold(value):
+    AttendancePolicy.objects.update_or_create(
+        singleton="default",
+        defaults={
+            "live_attendance_threshold_percent": (
+                None if value is None else Decimal(str(value))
+            ),
+        },
+    )
+
+
+class LiveAttendanceAwardTests(LiveSettingsMixin, TestCase):
+    def _set_threshold(self, value):
+        _set_attendance_threshold(value)
+
+    def _terminal_attendance(
+        self,
+        *,
+        elapsed_ms=12_000,
+        fragments=None,
+        watched_ranges=None,
+        threshold=None,
+        source_gap=None,
+        transport_gap=None,
+        outages=(),
+    ):
+        ctx = make_live_context(with_student=True)
+        stop_at = ctx.session.capture_anchor_utc + timedelta(milliseconds=elapsed_ms)
+        fragments = list(fragments or [])
+        for sequence, spec in enumerate(fragments):
+            if isinstance(spec, dict):
+                start_ms = spec["start_ms"]
+                duration_ms = spec.get("duration_ms", 6000)
+                video_origin = spec.get("video_origin", "camera")
+                audio_origin = spec.get("audio_origin", "m-track")
+            else:
+                start_ms, duration_ms = spec[0], spec[1]
+                video_origin = spec[2] if len(spec) > 2 else "camera"
+                audio_origin = spec[3] if len(spec) > 3 else "m-track"
+            make_fragment(
+                ctx.session,
+                sequence,
+                start_ms=start_ms,
+                duration_ms=duration_ms,
+                video_origin=video_origin,
+                audio_origin=audio_origin,
+            )
+        sequences = list(range(len(fragments))) if fragments else [0]
+        complete_session(
+            ctx.session,
+            duration_ms=elapsed_ms,
+            sequences=sequences,
+            source_gap=source_gap,
+            transport_gap=transport_gap,
+        )
+        LiveLectureSession.objects.filter(pk=ctx.session.pk).update(
+            capture_state=LiveLectureSession.CaptureState.STOPPED,
+            live_state=LiveLectureSession.LiveState.ENDED,
+            actual_stop_utc=stop_at,
+            actual_elapsed_ms=elapsed_ms,
+        )
+        for outage in outages:
+            LiveLecturePlatformOutage.objects.create(session=ctx.session, **outage)
+        self._set_threshold(threshold)
+        watched = list(watched_ranges or [])
+        evidence = LiveLectureAttendanceEvidence.objects.create(
+            student=ctx.student,
+            lecture_session=ctx.session,
+            watched_ranges_ms=watched,
+            unique_watched_ms=interval_size(watched),
+        )
+        ctx.session.refresh_from_db()
+        return ctx, evidence
+
+    def test_missing_threshold_stays_pending_then_decides_and_awards_once(self):
+        ctx, evidence = self._terminal_attendance(
+            elapsed_ms=12_000,
+            fragments=[(0, 6000), (6000, 6000)],
+            watched_ranges=[[0, 9000]],
+            threshold=None,
+        )
+        result = finalize_live_attendance_for_session(ctx.session.session_id)
+        self.assertEqual((result["checked"], result["updated"], result["awarded"]), (1, 1, 0))
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.status, LiveLectureAttendanceEvidence.Status.PENDING_THRESHOLD)
+        self.assertEqual(evidence.outcome_reason, REASON_THRESHOLD_NOT_CONFIGURED)
+        self.assertEqual(evidence.eligible_duration_ms, 12_000)
+        self.assertEqual(evidence.eligible_watched_ms, 9000)
+        self.assertEqual(evidence.attendance_percent, Decimal("75.00"))
+        self.assertIsNone(evidence.threshold_percent)
+        self.assertIsNone(evidence.awarded_at)
+        self.assertIsNotNone(evidence.evaluated_at)
+        first_evaluated_at = evidence.evaluated_at
+
+        repeated = finalize_live_attendance_for_session(ctx.session.session_id)
+        self.assertEqual((repeated["updated"], repeated["awarded"]), (0, 0))
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.evaluated_at, first_evaluated_at)
+
+        self._set_threshold(80)
+        finalize_live_attendance_for_session(ctx.session.session_id)
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.status, LiveLectureAttendanceEvidence.Status.NOT_AWARDED)
+        self.assertEqual(evidence.outcome_reason, REASON_BELOW_THRESHOLD)
+        self.assertEqual(evidence.threshold_percent, Decimal("80.00"))
+        self.assertEqual(evidence.attendance_percent, Decimal("75.00"))
+        self.assertIsNone(evidence.awarded_at)
+
+        self._set_threshold(75)
+        finalize_live_attendance_for_session(ctx.session.session_id)
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.status, LiveLectureAttendanceEvidence.Status.AWARDED)
+        self.assertEqual(evidence.outcome_reason, REASON_THRESHOLD_MET)
+        self.assertEqual(evidence.threshold_percent, Decimal("75.00"))
+        self.assertIsNotNone(evidence.awarded_at)
+        awarded_at = evidence.awarded_at
+        evaluated_at = evidence.evaluated_at
+
+        self._set_threshold(90)
+        finalize_live_attendance_for_session(ctx.session.session_id)
+        self._set_threshold(None)
+        finalize_live_attendance_for_session(ctx.session.session_id)
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.status, LiveLectureAttendanceEvidence.Status.AWARDED)
+        self.assertEqual(evidence.awarded_at, awarded_at)
+        self.assertEqual(evidence.evaluated_at, evaluated_at)
+        self.assertEqual(evidence.threshold_percent, Decimal("75.00"))
+
+    def test_exact_threshold_boundary_and_zero_watched(self):
+        ctx, evidence = self._terminal_attendance(
+            elapsed_ms=12_000,
+            fragments=[(0, 6000), (6000, 6000)],
+            watched_ranges=[[0, 9600]],
+            threshold=80,
+        )
+        finalize_live_attendance_for_session(ctx.session.session_id)
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.attendance_percent, Decimal("80.00"))
+        self.assertEqual(evidence.status, LiveLectureAttendanceEvidence.Status.AWARDED)
+
+        ctx_zero, zero_evidence = self._terminal_attendance(
+            elapsed_ms=12_000,
+            fragments=[(0, 6000), (6000, 6000)],
+            watched_ranges=[],
+            threshold=80,
+        )
+        finalize_live_attendance_for_session(ctx_zero.session.session_id)
+        zero_evidence.refresh_from_db()
+        self.assertEqual(zero_evidence.attendance_percent, Decimal("0.00"))
+        self.assertEqual(zero_evidence.eligible_watched_ms, 0)
+        self.assertEqual(zero_evidence.status, LiveLectureAttendanceEvidence.Status.NOT_AWARDED)
+        self.assertEqual(zero_evidence.outcome_reason, REASON_BELOW_THRESHOLD)
+        self.assertIsNone(zero_evidence.awarded_at)
+
+    def test_overlapping_watched_ranges_union_and_post_stop_clipping(self):
+        ctx, evidence = self._terminal_attendance(
+            elapsed_ms=12_000,
+            fragments=[(0, 6000), (6000, 6000)],
+            watched_ranges=[[0, 4000], [2000, 7000], [6000, 7000], [10000, 30000]],
+            threshold=75,
+        )
+        finalize_live_attendance_for_session(ctx.session.session_id)
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.eligible_duration_ms, 12_000)
+        self.assertEqual(evidence.eligible_watched_ms, 9000)
+        self.assertEqual(evidence.attendance_percent, Decimal("75.00"))
+        self.assertEqual(evidence.status, LiveLectureAttendanceEvidence.Status.AWARDED)
+        self.assertEqual(evidence.threshold_percent, Decimal("75.00"))
+
+    def test_stop_and_completion_finalize_once_and_repeat_idempotently(self):
+        ctx = make_live_context(with_student=True)
+        make_fragment(ctx.session, 0, start_ms=0, duration_ms=6000)
+        make_fragment(ctx.session, 1, start_ms=6000, duration_ms=6000)
+        LiveLectureSession.objects.filter(pk=ctx.session.pk).update(committed_ranges=[[0, 1]])
+        ctx.session.refresh_from_db()
+        self._set_threshold(80)
+        view, token, _start, _resume = start_live_viewing_session(ctx.student, ctx.session)
+        LiveViewingSession.objects.filter(pk=view.pk).update(
+            last_heartbeat=timezone.now() - timedelta(seconds=15),
+        )
+        ack = apply_live_heartbeat(ctx.student, {
+            "version": 1,
+            "viewer_session_id": view.session_id,
+            "token": token,
+            "sequence": 1,
+            "active_ms": 15_000,
+            "watched_ranges_ms": [[0, 12_000]],
+        })
+        self.assertEqual(
+            ack["attendance_status"],
+            LiveLectureAttendanceEvidence.Status.PENDING_THRESHOLD,
+        )
+        evidence = LiveLectureAttendanceEvidence.objects.get(
+            student=ctx.student, lecture_session=ctx.session,
+        )
+        self.assertIsNone(evidence.awarded_at)
+
+        stop_at = ctx.session.capture_anchor_utc + timedelta(milliseconds=12_000)
+        stop_payload = {
+            "version": 1,
+            "reason": "scheduled",
+            "actual_stop_utc": stop_at.isoformat().replace("+00:00", "Z"),
+            "actual_elapsed_ms": 12_000,
+        }
+        stop_live_session(ctx.session.session_id, stop_payload)
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.status, LiveLectureAttendanceEvidence.Status.PENDING_REVIEW)
+        self.assertEqual(evidence.outcome_reason, REASON_COMPLETION_MANIFEST_MISSING)
+        self.assertIsNone(evidence.awarded_at)
+        self.assertEqual(evidence.watched_ranges_ms, [[0, 12_000]])
+
+        complete_payload = {
+            "version": 1,
+            "revision": 1,
+            "expected_sequence_ranges": [[0, 1]],
+            "actual_duration_ms": 12_000,
+            "source_gap_ranges_ms": [],
+            "transport_gap_ranges_ms": [],
+            "repair_provenance": [],
+            "intended_parts": ["part-a"],
+        }
+        complete_live_session(ctx.session.session_id, complete_payload)
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.status, LiveLectureAttendanceEvidence.Status.AWARDED)
+        self.assertEqual(evidence.eligible_duration_ms, 12_000)
+        self.assertEqual(evidence.eligible_watched_ms, 12_000)
+        self.assertEqual(evidence.attendance_percent, Decimal("100.00"))
+        self.assertEqual(evidence.threshold_percent, Decimal("80.00"))
+        self.assertIsNotNone(evidence.awarded_at)
+        self.assertIsNotNone(evidence.evaluated_at)
+        awarded_at = evidence.awarded_at
+        evaluated_at = evidence.evaluated_at
+
+        complete_live_session(ctx.session.session_id, complete_payload)
+        stop_live_session(ctx.session.session_id, stop_payload)
+        repeated = finalize_live_attendance_for_session(ctx.session.session_id)
+        self.assertEqual((repeated["updated"], repeated["awarded"]), (0, 0))
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.status, LiveLectureAttendanceEvidence.Status.AWARDED)
+        self.assertEqual(evidence.awarded_at, awarded_at)
+        self.assertEqual(evidence.evaluated_at, evaluated_at)
+
+    def test_connection_only_or_early_finalization_never_awards(self):
+        ctx = make_live_context(with_student=True)
+        make_fragment(ctx.session, 0, start_ms=0, duration_ms=6000)
+        make_fragment(ctx.session, 1, start_ms=6000, duration_ms=6000)
+        LiveLectureSession.objects.filter(pk=ctx.session.pk).update(committed_ranges=[[0, 1]])
+        ctx.session.refresh_from_db()
+        self._set_threshold(50)
+        start_live_viewing_session(ctx.student, ctx.session)
+        evidence = LiveLectureAttendanceEvidence.objects.get(
+            student=ctx.student, lecture_session=ctx.session,
+        )
+        self.assertEqual(evidence.status, LiveLectureAttendanceEvidence.Status.PENDING_THRESHOLD)
+        self.assertIsNone(evidence.awarded_at)
+
+        finalize_live_attendance_for_session(ctx.session.session_id)
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.status, LiveLectureAttendanceEvidence.Status.PENDING_REVIEW)
+        self.assertEqual(evidence.outcome_reason, REASON_SESSION_NOT_STOPPED)
+        self.assertIsNone(evidence.awarded_at)
+        self.assertIsNone(evidence.eligible_duration_ms)
+        self.assertIsNone(evidence.attendance_percent)
+
+    def test_media_review_conditions_hold_without_award(self):
+        cases = [
+            (
+                dict(
+                    fragments=[(0, 6000)],
+                    source_gap=[[6000, 12000]],
+                ),
+                REASON_COMPLETION_GAPS_UNRESOLVED,
+            ),
+            (
+                dict(
+                    fragments=[
+                        (0, 6000, "black", "m-track"),
+                        (6000, 6000),
+                    ],
+                ),
+                REASON_BLACK_VIDEO,
+            ),
+            (
+                dict(
+                    fragments=[
+                        (0, 6000),
+                        (6000, 6000, "camera", "silence"),
+                    ],
+                ),
+                REASON_NON_MTRACK_AUDIO,
+            ),
+        ]
+        for options, expected_reason in cases:
+            with self.subTest(expected_reason=expected_reason):
+                ctx, evidence = self._terminal_attendance(
+                    elapsed_ms=12_000,
+                    watched_ranges=[[0, 12_000]],
+                    threshold=50,
+                    **options,
+                )
+                finalize_live_attendance_for_session(ctx.session.session_id)
+                evidence.refresh_from_db()
+                self.assertEqual(
+                    evidence.status,
+                    LiveLectureAttendanceEvidence.Status.PENDING_REVIEW,
+                )
+                self.assertEqual(evidence.outcome_reason, expected_reason)
+                self.assertIsNone(evidence.awarded_at)
+
+    def test_platform_outage_example_merges_and_bounds_eligibility(self):
+        now = timezone.now()
+        before_close = now - timedelta(seconds=5)
+        after_close = now + timedelta(seconds=1)
+        manifest = {
+            "version": 1,
+            "revision": 1,
+            "expected_sequence_ranges": [[0, 0]],
+            "actual_duration_ms": 10_800_000,
+            "source_gap_ranges_ms": [],
+            "transport_gap_ranges_ms": [],
+            "repair_provenance": [],
+            "intended_parts": ["part-a"],
+        }
+        common = {
+            "capture_state": LiveLectureSession.CaptureState.STOPPED,
+            "live_state": LiveLectureSession.LiveState.ENDED,
+            "actual_stop_utc": now,
+            "actual_elapsed_ms": 10_800_000,
+            "complete_revision": 1,
+            "complete_manifest": manifest,
+            "committed_ranges": [[0, 0]],
+            "fragments": [],
+        }
+        eligible_ranges, duration, reason = compute_eligible_timeline(
+            **common,
+            outages=[{
+                "start_ms": 1_200_000,
+                "end_ms": 2_400_000,
+                "confirmed_at": now,
+                "source": LiveLecturePlatformOutage.Source.ADMIN,
+            }],
+        )
+        self.assertEqual(duration, 9_600_000)
+        self.assertEqual(
+            eligible_ranges,
+            [[0, 1_200_000], [2_400_000, 10_800_000]],
+        )
+        self.assertEqual(reason, "")
+        watched_ranges = [
+            [0, 1_200_000],
+            [1_200_000, 2_400_000],
+            [2_400_000, 6_000_000],
+            [5_000_000, 9_840_000],
+            [10_800_000, 11_500_000],
+        ]
+        awarded = evaluate_live_attendance(
+            watched_ranges_ms=watched_ranges,
+            eligible_ranges_ms=eligible_ranges,
+            eligible_duration_ms=duration,
+            threshold_percent=Decimal("90.00"),
+            review_reason=reason,
+        )
+        self.assertEqual(awarded["status"], LiveLectureAttendanceEvidence.Status.AWARDED)
+        self.assertEqual(awarded["eligible_watched_ms"], 8_640_000)
+        self.assertEqual(awarded["attendance_percent"], Decimal("90.00"))
+        self.assertEqual(awarded["threshold_percent"], Decimal("90.00"))
+        self.assertEqual(awarded["outcome_reason"], REASON_THRESHOLD_MET)
+        below = evaluate_live_attendance(
+            watched_ranges_ms=watched_ranges,
+            eligible_ranges_ms=eligible_ranges,
+            eligible_duration_ms=duration,
+            threshold_percent=Decimal("90.01"),
+            review_reason=reason,
+        )
+        self.assertEqual(below["status"], LiveLectureAttendanceEvidence.Status.NOT_AWARDED)
+        self.assertEqual(below["outcome_reason"], REASON_BELOW_THRESHOLD)
+        pending = evaluate_live_attendance(
+            watched_ranges_ms=watched_ranges,
+            eligible_ranges_ms=eligible_ranges,
+            eligible_duration_ms=duration,
+            threshold_percent=None,
+            review_reason=reason,
+        )
+        self.assertEqual(pending["status"], LiveLectureAttendanceEvidence.Status.PENDING_THRESHOLD)
+        self.assertEqual(pending["outcome_reason"], REASON_THRESHOLD_NOT_CONFIGURED)
+        self.assertEqual(pending["eligible_watched_ms"], 8_640_000)
+        self.assertEqual(pending["attendance_percent"], Decimal("90.00"))
+        self.assertIsNone(pending["threshold_percent"])
+
+        merged_ranges, merged_duration, merged_reason = compute_eligible_timeline(
+            **{
+                **common,
+                "actual_stop_utc": now,
+                "actual_elapsed_ms": 60_000,
+                "complete_manifest": {**manifest, "actual_duration_ms": 60_000},
+            },
+            outages=[
+                {"start_ms": 10_000, "end_ms": 30_000, "confirmed_at": now},
+                {"start_ms": 20_000, "end_ms": 40_000, "confirmed_at": now},
+                {"start_ms": 35_000, "end_ms": 45_000, "confirmed_at": now},
+            ],
+        )
+        self.assertEqual(merged_duration, 25_000)
+        self.assertEqual(merged_ranges, [[0, 10_000], [45_000, 60_000]])
+        self.assertEqual(merged_reason, "")
+
+        recovered_ranges, recovered_duration, _ = compute_eligible_timeline(
+            **{
+                **common,
+                "actual_elapsed_ms": 60_000,
+                "complete_manifest": {**manifest, "actual_duration_ms": 60_000},
+                "fragments": [{
+                    "start_ms": 15_000,
+                    "end_ms": 30_000,
+                    "created_at": before_close,
+                    "video_origin": "camera",
+                    "audio_origin": "m-track",
+                }],
+            },
+            outages=[{"start_ms": 15_000, "end_ms": 30_000, "confirmed_at": now}],
+        )
+        self.assertEqual(recovered_duration, 60_000)
+        self.assertEqual(recovered_ranges, [[0, 60_000]])
+
+        late_ranges, late_duration, _ = compute_eligible_timeline(
+            **{
+                **common,
+                "actual_elapsed_ms": 60_000,
+                "complete_manifest": {**manifest, "actual_duration_ms": 60_000},
+                "fragments": [{
+                    "start_ms": 15_000,
+                    "end_ms": 30_000,
+                    "created_at": after_close,
+                    "video_origin": "camera",
+                    "audio_origin": "m-track",
+                }],
+            },
+            outages=[{"start_ms": 15_000, "end_ms": 30_000, "confirmed_at": now}],
+        )
+        self.assertEqual(late_duration, 45_000)
+        self.assertEqual(late_ranges, [[0, 15_000], [30_000, 60_000]])
+
+        _, missing_elapsed_duration, missing_elapsed_reason = compute_eligible_timeline(
+            **{**common, "actual_elapsed_ms": None},
+            outages=[],
+        )
+        self.assertIsNone(missing_elapsed_duration)
+        self.assertEqual(missing_elapsed_reason, REASON_ACTUAL_ELAPSED_MISSING)
+        missing_manifest = {**manifest, "expected_sequence_ranges": []}
+        _, missing_manifest_duration, missing_manifest_reason = compute_eligible_timeline(
+            **{**common, "complete_manifest": missing_manifest},
+            outages=[],
+        )
+        self.assertIsNone(missing_manifest_duration)
+        self.assertEqual(missing_manifest_reason, REASON_COMPLETION_MANIFEST_INCOMPLETE)
+
+        rounded_up = evaluate_live_attendance(
+            watched_ranges_ms=[[0, 2000]],
+            eligible_ranges_ms=[[0, 3000]],
+            eligible_duration_ms=3000,
+            threshold_percent=Decimal("66.67"),
+            review_reason="",
+        )
+        self.assertEqual(rounded_up["attendance_percent"], Decimal("66.67"))
+        self.assertEqual(rounded_up["status"], LiveLectureAttendanceEvidence.Status.AWARDED)
+        rounded_down = evaluate_live_attendance(
+            watched_ranges_ms=[[0, 1000]],
+            eligible_ranges_ms=[[0, 3000]],
+            eligible_duration_ms=3000,
+            threshold_percent=Decimal("33.34"),
+            review_reason="",
+        )
+        self.assertEqual(rounded_down["attendance_percent"], Decimal("33.33"))
+        self.assertEqual(rounded_down["status"], LiveLectureAttendanceEvidence.Status.NOT_AWARDED)
+
+    def test_platform_outage_exclusion_recovery_and_post_stop_fragments(self):
+        ctx, evidence = self._terminal_attendance(
+            elapsed_ms=60_000,
+            fragments=[(0, 15_000), (30_000, 15_000), (45_000, 15_000)],
+            watched_ranges=[[0, 45_000]],
+            threshold=60,
+            outages=[
+                {"start_ms": 15_000, "end_ms": 30_000},
+                {"start_ms": 25_000, "end_ms": 28_000},
+            ],
+        )
+        finalize_live_attendance_for_session(ctx.session.session_id)
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.eligible_duration_ms, 45_000)
+        self.assertEqual(evidence.eligible_watched_ms, 30_000)
+        self.assertEqual(evidence.attendance_percent, Decimal("66.67"))
+        self.assertEqual(evidence.status, LiveLectureAttendanceEvidence.Status.AWARDED)
+
+        ctx_recovered, recovered = self._terminal_attendance(
+            elapsed_ms=60_000,
+            fragments=[
+                (0, 15_000), (15_000, 15_000),
+                (30_000, 15_000), (45_000, 15_000),
+            ],
+            watched_ranges=[[0, 54_000]],
+            threshold=90,
+            outages=[{"start_ms": 15_000, "end_ms": 30_000}],
+        )
+        finalize_live_attendance_for_session(ctx_recovered.session.session_id)
+        recovered.refresh_from_db()
+        self.assertEqual(recovered.eligible_duration_ms, 60_000)
+        self.assertEqual(recovered.eligible_watched_ms, 54_000)
+        self.assertEqual(recovered.attendance_percent, Decimal("90.00"))
+        self.assertEqual(recovered.status, LiveLectureAttendanceEvidence.Status.AWARDED)
+
+        ctx_late, late = self._terminal_attendance(
+            elapsed_ms=60_000,
+            fragments=[(0, 15_000), (15_000, 15_000)],
+            watched_ranges=[[0, 30_000]],
+            threshold=40,
+            outages=[{"start_ms": 15_000, "end_ms": 30_000}],
+        )
+        LiveLectureFragment.objects.filter(
+            session=ctx_late.session, sequence=1,
+        ).update(
+            created_at=ctx_late.session.actual_stop_utc + timedelta(seconds=1),
+        )
+        finalize_live_attendance_for_session(ctx_late.session.session_id)
+        late.refresh_from_db()
+        self.assertEqual(late.eligible_duration_ms, 45_000)
+        self.assertEqual(late.eligible_watched_ms, 15_000)
+        self.assertEqual(late.attendance_percent, Decimal("33.33"))
+        self.assertEqual(late.status, LiveLectureAttendanceEvidence.Status.NOT_AWARDED)
+
+    def test_personal_gaps_zero_eligibility_invalid_outage_and_missing_threshold(self):
+        ctx_personal, personal = self._terminal_attendance(
+            elapsed_ms=60_000,
+            fragments=[(0, 15_000), (45_000, 15_000)],
+            watched_ranges=[[0, 30_000]],
+            threshold=50,
+        )
+        finalize_live_attendance_for_session(ctx_personal.session.session_id)
+        personal.refresh_from_db()
+        self.assertEqual(personal.eligible_duration_ms, 60_000)
+        self.assertEqual(personal.eligible_watched_ms, 30_000)
+        self.assertEqual(personal.attendance_percent, Decimal("50.00"))
+        self.assertEqual(personal.status, LiveLectureAttendanceEvidence.Status.AWARDED)
+
+        ctx_zero, zero = self._terminal_attendance(
+            elapsed_ms=60_000,
+            fragments=[],
+            watched_ranges=[[0, 60_000]],
+            threshold=50,
+            outages=[{"start_ms": 0, "end_ms": 60_000}],
+        )
+        finalize_live_attendance_for_session(ctx_zero.session.session_id)
+        zero.refresh_from_db()
+        self.assertEqual(zero.status, LiveLectureAttendanceEvidence.Status.PENDING_REVIEW)
+        self.assertEqual(zero.outcome_reason, REASON_ELIGIBLE_TIMELINE_ZERO)
+        self.assertEqual(zero.eligible_duration_ms, 0)
+        self.assertEqual(zero.eligible_watched_ms, 0)
+        self.assertIsNone(zero.attendance_percent)
+        self.assertEqual(zero.threshold_percent, Decimal("50.00"))
+        self.assertIsNone(zero.awarded_at)
+
+        ctx_invalid, invalid = self._terminal_attendance(
+            elapsed_ms=60_000,
+            fragments=[],
+            watched_ranges=[[0, 60_000]],
+            threshold=50,
+            outages=[{"start_ms": 0, "end_ms": 1000, "source": "guess"}],
+        )
+        finalize_live_attendance_for_session(ctx_invalid.session.session_id)
+        invalid.refresh_from_db()
+        self.assertEqual(invalid.status, LiveLectureAttendanceEvidence.Status.PENDING_REVIEW)
+        self.assertEqual(invalid.outcome_reason, REASON_OUTAGE_EVIDENCE_INVALID)
+        self.assertIsNone(invalid.eligible_duration_ms)
+        self.assertIsNone(invalid.eligible_watched_ms)
+        self.assertIsNone(invalid.attendance_percent)
+        self.assertIsNone(invalid.awarded_at)
+
+        ctx_missing, missing = self._terminal_attendance(
+            elapsed_ms=60_000,
+            fragments=[(0, 15_000), (45_000, 15_000)],
+            watched_ranges=[[0, 60_000]],
+            threshold=None,
+            outages=[{"start_ms": 15_000, "end_ms": 30_000}],
+        )
+        finalize_live_attendance_for_session(ctx_missing.session.session_id)
+        missing.refresh_from_db()
+        self.assertEqual(missing.status, LiveLectureAttendanceEvidence.Status.PENDING_THRESHOLD)
+        self.assertEqual(missing.outcome_reason, REASON_THRESHOLD_NOT_CONFIGURED)
+        self.assertEqual(missing.eligible_duration_ms, 45_000)
+        self.assertEqual(missing.eligible_watched_ms, 45_000)
+        self.assertEqual(missing.attendance_percent, Decimal("100.00"))
+        self.assertIsNone(missing.threshold_percent)
+        self.assertIsNone(missing.awarded_at)
+
+    def test_attendance_policy_and_platform_outage_validation_constraints(self):
+        policy = AttendancePolicy.objects.create()
+        self.assertIsNone(policy.live_attendance_threshold_percent)
+        base_data = {
+            "entrance_deadline": "08:00",
+            "exit_time": "14:00",
+            "buffer_minutes": 5,
+            "online_full_days": 7,
+            "online_partial_days": 14,
+            "online_partial_value": "0.50",
+            "live_attendance_threshold_percent": "",
+        }
+        blank_form = AttendancePolicyForm(data=base_data, instance=policy)
+        self.assertIn("live_attendance_threshold_percent", blank_form.fields)
+        self.assertFalse(blank_form.fields["live_attendance_threshold_percent"].required)
+        self.assertTrue(str(blank_form.fields["live_attendance_threshold_percent"].label).strip())
+        self.assertTrue(blank_form.fields["live_attendance_threshold_percent"].help_text)
+        self.assertTrue(blank_form.is_valid(), blank_form.errors)
+        policy = blank_form.save()
+        self.assertIsNone(policy.live_attendance_threshold_percent)
+
+        valid_form = AttendancePolicyForm(
+            data={**base_data, "live_attendance_threshold_percent": "80.5"},
+            instance=policy,
+        )
+        self.assertTrue(valid_form.is_valid(), valid_form.errors)
+        policy = valid_form.save()
+        self.assertEqual(policy.live_attendance_threshold_percent, Decimal("80.50"))
+
+        for bad_value in ("0", "0.99", "100.01", "101"):
+            invalid_form = AttendancePolicyForm(
+                data={**base_data, "live_attendance_threshold_percent": bad_value},
+                instance=policy,
+            )
+            self.assertFalse(invalid_form.is_valid())
+            self.assertIn("live_attendance_threshold_percent", invalid_form.errors)
+
+        bad_clean = AttendancePolicy(
+            singleton="invalid-clean",
+            live_attendance_threshold_percent=Decimal("0"),
+        )
+        with self.assertRaises(ValidationError):
+            bad_clean.full_clean()
+        for bad_value in (Decimal("0"), Decimal("100.01")):
+            with self.assertRaises(IntegrityError):
+                with transaction.atomic():
+                    AttendancePolicy.objects.filter(pk=policy.pk).update(
+                        live_attendance_threshold_percent=bad_value,
+                    )
+        policy.refresh_from_db()
+        self.assertEqual(policy.live_attendance_threshold_percent, Decimal("80.50"))
+
+        ctx = make_live_context()
+        valid_outage = LiveLecturePlatformOutage(
+            session=ctx.session,
+            start_ms=0,
+            end_ms=1000,
+        )
+        valid_outage.full_clean()
+        valid_outage.save()
+        self.assertIsNotNone(valid_outage.confirmed_at)
+        self.assertEqual(valid_outage.source, LiveLecturePlatformOutage.Source.ADMIN)
+        for start_ms, end_ms in ((-1, 1000), (1000, 1000), (1000, 500), (0, 86_400_001)):
+            with self.assertRaises(ValidationError):
+                LiveLecturePlatformOutage(
+                    session=ctx.session,
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                ).full_clean()
+        for start_ms, end_ms in ((100, 100), (0, 86_400_001), (-1, 1000)):
+            with self.assertRaises(IntegrityError):
+                with transaction.atomic():
+                    LiveLecturePlatformOutage.objects.create(
+                        session=ctx.session,
+                        start_ms=start_ms,
+                        end_ms=end_ms,
+                    )
+
+    def test_revoke_awarded_recomputes_outage_and_default_preserves_award(self):
+        ctx, evidence = self._terminal_attendance(
+            elapsed_ms=12_000,
+            fragments=[],
+            watched_ranges=[[0, 10_800]],
+            threshold=80,
+        )
+        finalize_live_attendance_for_session(ctx.session.session_id)
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.status, LiveLectureAttendanceEvidence.Status.AWARDED)
+        self.assertEqual(evidence.attendance_percent, Decimal("90.00"))
+        self.assertEqual(evidence.eligible_duration_ms, 12_000)
+        awarded_at = evidence.awarded_at
+        evaluated_at = evidence.evaluated_at
+        self.assertIsNotNone(awarded_at)
+        self.assertIsNotNone(evaluated_at)
+
+        outage = LiveLecturePlatformOutage.objects.create(
+            session=ctx.session, start_ms=0, end_ms=1000,
+        )
+        default_result = finalize_live_attendance_for_session(ctx.session.session_id)
+        self.assertEqual((default_result["updated"], default_result["awarded"]), (0, 0))
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.status, LiveLectureAttendanceEvidence.Status.AWARDED)
+        self.assertEqual(evidence.eligible_duration_ms, 12_000)
+        self.assertEqual(evidence.awarded_at, awarded_at)
+        self.assertEqual(evidence.evaluated_at, evaluated_at)
+
+        still_awarded = finalize_live_attendance_for_session(
+            ctx.session.session_id, revoke_awarded=True,
+        )
+        self.assertEqual((still_awarded["updated"], still_awarded["awarded"]), (1, 0))
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.status, LiveLectureAttendanceEvidence.Status.AWARDED)
+        self.assertEqual(evidence.eligible_duration_ms, 11_000)
+        self.assertEqual(evidence.eligible_watched_ms, 9800)
+        self.assertEqual(evidence.attendance_percent, Decimal("89.09"))
+        self.assertEqual(evidence.awarded_at, awarded_at)
+        self.assertIsNotNone(evidence.evaluated_at)
+        reevaluated_at = evidence.evaluated_at
+
+        repeated = finalize_live_attendance_for_session(
+            ctx.session.session_id, revoke_awarded=True,
+        )
+        self.assertEqual((repeated["updated"], repeated["awarded"]), (0, 0))
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.awarded_at, awarded_at)
+        self.assertEqual(evidence.evaluated_at, reevaluated_at)
+        self.assertEqual(evidence.eligible_duration_ms, 11_000)
+
+        outage.end_ms = 6600
+        outage.save(update_fields=["end_ms"])
+        revoked = finalize_live_attendance_for_session(
+            ctx.session.session_id, revoke_awarded=True,
+        )
+        self.assertEqual((revoked["updated"], revoked["awarded"]), (1, 0))
+        evidence.refresh_from_db()
+        self.assertEqual(
+            evidence.status, LiveLectureAttendanceEvidence.Status.NOT_AWARDED,
+        )
+        self.assertEqual(evidence.outcome_reason, REASON_BELOW_THRESHOLD)
+        self.assertIsNone(evidence.awarded_at)
+        self.assertEqual(evidence.eligible_duration_ms, 5400)
+        self.assertEqual(evidence.eligible_watched_ms, 4200)
+        self.assertEqual(evidence.attendance_percent, Decimal("77.78"))
+        self.assertEqual(evidence.threshold_percent, Decimal("80.00"))
+        revoked_evaluated_at = evidence.evaluated_at
+        self.assertIsNotNone(revoked_evaluated_at)
+
+        repeated_revoked = finalize_live_attendance_for_session(
+            ctx.session.session_id, revoke_awarded=True,
+        )
+        self.assertEqual((repeated_revoked["updated"], repeated_revoked["awarded"]), (0, 0))
+        evidence.refresh_from_db()
+        self.assertIsNone(evidence.awarded_at)
+        self.assertEqual(evidence.evaluated_at, revoked_evaluated_at)
+
+        outage.delete()
+        restored = finalize_live_attendance_for_session(
+            ctx.session.session_id, revoke_awarded=True,
+        )
+        self.assertEqual((restored["updated"], restored["awarded"]), (1, 1))
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.status, LiveLectureAttendanceEvidence.Status.AWARDED)
+        self.assertEqual(evidence.attendance_percent, Decimal("90.00"))
+        self.assertIsNotNone(evidence.awarded_at)
+
+    def test_platform_outage_admin_save_and_delete_refinalize_attendance(self):
+        ctx, evidence = self._terminal_attendance(
+            elapsed_ms=12_000,
+            fragments=[],
+            watched_ranges=[[0, 10_800]],
+            threshold=80,
+        )
+        finalize_live_attendance_for_session(ctx.session.session_id)
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.status, LiveLectureAttendanceEvidence.Status.AWARDED)
+        outage_admin = LiveLecturePlatformOutageAdmin(LiveLecturePlatformOutage, admin.site)
+        request = SimpleNamespace(user=ctx.admin)
+
+        outage = LiveLecturePlatformOutage(
+            session=ctx.session, start_ms=0, end_ms=6600,
+        )
+        outage_admin.save_model(request, outage, None, False)
+        outage.refresh_from_db()
+        self.assertEqual(outage.confirmed_by_id, ctx.admin.pk)
+        self.assertIsNotNone(outage.confirmed_at)
+        self.assertEqual(outage.source, LiveLecturePlatformOutage.Source.ADMIN)
+        evidence.refresh_from_db()
+        self.assertEqual(
+            evidence.status, LiveLectureAttendanceEvidence.Status.NOT_AWARDED,
+        )
+        self.assertEqual(evidence.attendance_percent, Decimal("77.78"))
+        self.assertIsNone(evidence.awarded_at)
+
+        outage.end_ms = 3000
+        outage_admin.save_model(request, outage, None, True)
+        outage.refresh_from_db()
+        self.assertEqual(outage.confirmed_by_id, ctx.admin.pk)
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.status, LiveLectureAttendanceEvidence.Status.AWARDED)
+        self.assertEqual(evidence.eligible_duration_ms, 9000)
+        self.assertEqual(evidence.eligible_watched_ms, 7800)
+        self.assertEqual(evidence.attendance_percent, Decimal("86.67"))
+        self.assertIsNotNone(evidence.awarded_at)
+        awarded_at = evidence.awarded_at
+
+        outage_admin.delete_model(request, outage)
+        self.assertFalse(
+            LiveLecturePlatformOutage.objects.filter(pk=outage.pk).exists()
+        )
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.status, LiveLectureAttendanceEvidence.Status.AWARDED)
+        self.assertEqual(evidence.eligible_duration_ms, 12_000)
+        self.assertEqual(evidence.eligible_watched_ms, 10_800)
+        self.assertEqual(evidence.attendance_percent, Decimal("90.00"))
+        self.assertEqual(evidence.awarded_at, awarded_at)
+
+        ctx2, evidence2 = self._terminal_attendance(
+            elapsed_ms=12_000,
+            fragments=[],
+            watched_ranges=[[0, 10_800]],
+            threshold=80,
+        )
+        finalize_live_attendance_for_session(ctx2.session.session_id)
+        outage1 = LiveLecturePlatformOutage(session=ctx.session, start_ms=0, end_ms=6600)
+        outage2 = LiveLecturePlatformOutage(session=ctx2.session, start_ms=0, end_ms=6600)
+        outage_admin.save_model(request, outage1, None, False)
+        outage_admin.save_model(SimpleNamespace(user=ctx2.admin), outage2, None, False)
+        evidence.refresh_from_db()
+        evidence2.refresh_from_db()
+        self.assertEqual(
+            evidence.status, LiveLectureAttendanceEvidence.Status.NOT_AWARDED,
+        )
+        self.assertEqual(
+            evidence2.status, LiveLectureAttendanceEvidence.Status.NOT_AWARDED,
+        )
+        outage_admin.delete_queryset(
+            request,
+            LiveLecturePlatformOutage.objects.filter(pk__in=[outage1.pk, outage2.pk]),
+        )
+        self.assertFalse(
+            LiveLecturePlatformOutage.objects.filter(
+                pk__in=[outage1.pk, outage2.pk],
+            ).exists()
+        )
+        evidence.refresh_from_db()
+        evidence2.refresh_from_db()
+        for record in (evidence, evidence2):
+            self.assertEqual(record.status, LiveLectureAttendanceEvidence.Status.AWARDED)
+            self.assertEqual(record.eligible_duration_ms, 12_000)
+            self.assertEqual(record.attendance_percent, Decimal("90.00"))
+            self.assertIsNotNone(record.awarded_at)
+
+        active_ctx = make_live_context(with_student=True)
+        active_evidence = LiveLectureAttendanceEvidence.objects.create(
+            student=active_ctx.student,
+            lecture_session=active_ctx.session,
+            watched_ranges_ms=[[0, 3000]],
+            unique_watched_ms=3000,
+        )
+        active_before = {
+            "status": active_evidence.status,
+            "outcome_reason": active_evidence.outcome_reason,
+            "eligible_duration_ms": active_evidence.eligible_duration_ms,
+            "eligible_watched_ms": active_evidence.eligible_watched_ms,
+            "attendance_percent": active_evidence.attendance_percent,
+            "threshold_percent": active_evidence.threshold_percent,
+            "awarded_at": active_evidence.awarded_at,
+            "evaluated_at": active_evidence.evaluated_at,
+            "updated_at": active_evidence.updated_at,
+            "watched_ranges_ms": active_evidence.watched_ranges_ms,
+            "unique_watched_ms": active_evidence.unique_watched_ms,
+        }
+        active_request = SimpleNamespace(user=active_ctx.admin)
+        active_outage = LiveLecturePlatformOutage(
+            session=active_ctx.session, start_ms=0, end_ms=3000,
+        )
+        outage_admin.save_model(active_request, active_outage, None, False)
+        active_outage.refresh_from_db()
+        self.assertEqual(active_outage.confirmed_by_id, active_ctx.admin.pk)
+        self.assertTrue(
+            LiveLecturePlatformOutage.objects.filter(pk=active_outage.pk).exists()
+        )
+        active_evidence.refresh_from_db()
+        for field, value in active_before.items():
+            self.assertEqual(getattr(active_evidence, field), value)
+
+        outage_admin.delete_model(active_request, active_outage)
+        self.assertFalse(
+            LiveLecturePlatformOutage.objects.filter(pk=active_outage.pk).exists()
+        )
+        active_evidence.refresh_from_db()
+        for field, value in active_before.items():
+            self.assertEqual(getattr(active_evidence, field), value)
+
+        active_outage2 = LiveLecturePlatformOutage(
+            session=active_ctx.session, start_ms=3000, end_ms=6000,
+        )
+        outage_admin.save_model(active_request, active_outage2, None, False)
+        outage_admin.delete_queryset(
+            active_request,
+            LiveLecturePlatformOutage.objects.filter(pk=active_outage2.pk),
+        )
+        self.assertFalse(
+            LiveLecturePlatformOutage.objects.filter(pk=active_outage2.pk).exists()
+        )
+        active_evidence.refresh_from_db()
+        for field, value in active_before.items():
+            self.assertEqual(getattr(active_evidence, field), value)
+
+    def test_session_admin_reevaluate_action_finalizes_stopped_only(self):
+        ctx, evidence = self._terminal_attendance(
+            elapsed_ms=12_000,
+            fragments=[],
+            watched_ranges=[[0, 9000]],
+            threshold=None,
+        )
+        finalize_live_attendance_for_session(ctx.session.session_id)
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.status, LiveLectureAttendanceEvidence.Status.PENDING_THRESHOLD)
+        self.assertEqual(evidence.outcome_reason, REASON_THRESHOLD_NOT_CONFIGURED)
+        self._set_threshold(75)
+
+        active_ctx = make_live_context(with_student=True)
+        active_evidence = LiveLectureAttendanceEvidence.objects.create(
+            student=active_ctx.student,
+            lecture_session=active_ctx.session,
+            watched_ranges_ms=[[0, 3000]],
+            unique_watched_ms=3000,
+        )
+        active_updated_at = active_evidence.updated_at
+
+        session_admin = LiveLectureSessionAdmin(LiveLectureSession, admin.site)
+        request = SimpleNamespace(user=ctx.admin, GET={})
+        actions = session_admin.get_actions(request)
+        self.assertIn("reevaluate_live_attendance", actions)
+        self.assertTrue(str(actions["reevaluate_live_attendance"][2]).strip())
+        queryset = LiveLectureSession.objects.filter(
+            pk__in=[ctx.session.pk, active_ctx.session.pk],
+        )
+        with patch.object(session_admin, "message_user") as message_user:
+            with translation.override("en"):
+                session_admin.reevaluate_live_attendance(request, queryset)
+            message_user.assert_called_once()
+            message = str(message_user.call_args.args[1])
+        self.assertIn("1 stopped session(s)", message)
+        self.assertIn("1 evidence record(s) updated, 1 newly awarded", message)
+        self.assertIn("skipped 1 non-stopped session(s)", message)
+
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.status, LiveLectureAttendanceEvidence.Status.AWARDED)
+        self.assertEqual(evidence.attendance_percent, Decimal("75.00"))
+        self.assertEqual(evidence.threshold_percent, Decimal("75.00"))
+        self.assertIsNotNone(evidence.awarded_at)
+        awarded_at = evidence.awarded_at
+        active_evidence.refresh_from_db()
+        self.assertEqual(active_evidence.status, LiveLectureAttendanceEvidence.Status.PENDING_THRESHOLD)
+        self.assertIsNone(active_evidence.eligible_duration_ms)
+        self.assertIsNone(active_evidence.awarded_at)
+        self.assertIsNone(active_evidence.evaluated_at)
+        self.assertEqual(active_evidence.updated_at, active_updated_at)
+
+        self._set_threshold(100)
+        with patch.object(session_admin, "message_user") as message_user:
+            with translation.override("en"):
+                session_admin.reevaluate_live_attendance(request, queryset)
+            message = str(message_user.call_args.args[1])
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.status, LiveLectureAttendanceEvidence.Status.AWARDED)
+        self.assertEqual(evidence.awarded_at, awarded_at)
+        self.assertEqual(evidence.threshold_percent, Decimal("75.00"))
+        self.assertIn("0 evidence record(s) updated, 0 newly awarded", message)
+        self.assertIn("skipped 1 non-stopped session(s)", message)
+
+
+class LiveAttendanceConcurrencyTests(LiveSettingsMixin, TransactionTestCase):
+    def test_concurrent_finalization_awards_once_without_duplicate_effect(self):
+        ctx, evidence = LiveAttendanceAwardTests._terminal_attendance(
+            SimpleNamespace(_set_threshold=_set_attendance_threshold),
+            elapsed_ms=12_000,
+            fragments=[(0, 6000), (6000, 6000)],
+            watched_ranges=[[0, 12_000]],
+            threshold=80,
+        )
+        barrier = threading.Barrier(2)
+        results = []
+        errors = []
+
+        def worker():
+            close_old_connections()
+            try:
+                barrier.wait(timeout=10)
+                results.append(finalize_live_attendance_for_session(ctx.session.session_id))
+            except Exception as exc:  # pragma: no cover - surfaced by assertion
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(result["awarded"] for result in results), [0, 1])
+        self.assertEqual(sum(result["updated"] for result in results), 1)
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.status, LiveLectureAttendanceEvidence.Status.AWARDED)
+        self.assertIsNotNone(evidence.awarded_at)
+        awarded_at = evidence.awarded_at
+        evaluated_at = evidence.evaluated_at
+
+        repeated = finalize_live_attendance_for_session(ctx.session.session_id)
+        self.assertEqual((repeated["updated"], repeated["awarded"]), (0, 0))
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.awarded_at, awarded_at)
+        self.assertEqual(evidence.evaluated_at, evaluated_at)
 
 
 class LivePlayerBehaviorTests(LiveSettingsMixin, TestCase):

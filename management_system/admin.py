@@ -1,6 +1,8 @@
 from django.contrib import admin
 from django.contrib import messages
+from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
+from .live_attendance import finalize_live_attendance_for_session
 from .mobile_auth import revoke_user_mobile_access
 from .forms import CanonicalUserAdminForm
 from .study_mode import apply_study_mode_from_city
@@ -191,7 +193,8 @@ class AcademicHolidayAdmin(AdminOnlyModelAdmin):
 class AttendancePolicyAdmin(AdminOnlyModelAdmin):
     list_display = [
         "entrance_deadline", "exit_time", "buffer_minutes", "online_full_days",
-        "online_partial_days", "online_partial_value", "updated_at", "updated_by",
+        "online_partial_days", "online_partial_value",
+        "live_attendance_threshold_percent", "updated_at", "updated_by",
     ]
 
     def has_add_permission(self, request):
@@ -240,6 +243,35 @@ class LiveLectureSessionAdmin(AcademicContentReadOnlyAdmin):
         "schedule__meeting__academic_year_level__academic_year",
         "schedule__meeting__academic_year_level__level",
     ]
+    actions = ["reevaluate_live_attendance"]
+
+    @admin.action(description=_("Re-evaluate live attendance for selected sessions"))
+    def reevaluate_live_attendance(self, request, queryset):
+        total = queryset.count()
+        stopped = queryset.filter(
+            capture_state=LiveLectureSession.CaptureState.STOPPED
+        )
+        stopped_count = stopped.count()
+        updated = 0
+        awarded = 0
+        session_ids = stopped.order_by("pk").values_list("pk", flat=True)
+        for session_id in session_ids.iterator(chunk_size=200):
+            result = finalize_live_attendance_for_session(session_id)
+            updated += result["updated"]
+            awarded += result["awarded"]
+        self.message_user(
+            request,
+            _(
+                "Re-evaluated %(stopped)d stopped session(s): %(updated)d evidence "
+                "record(s) updated, %(awarded)d newly awarded; skipped %(skipped)d "
+                "non-stopped session(s)."
+            ) % {
+                "stopped": stopped_count,
+                "updated": updated,
+                "awarded": awarded,
+                "skipped": total - stopped_count,
+            },
+        )
 
 
 @admin.register(LiveLectureFragment)
@@ -371,10 +403,55 @@ class LiveViewingSessionAdmin(AcademicContentReadOnlyAdmin):
 
 @admin.register(LiveLectureAttendanceEvidence)
 class LiveLectureAttendanceEvidenceAdmin(AcademicContentReadOnlyAdmin):
-    list_display = ["student", "lecture_session", "unique_watched_ms", "status", "updated_at"]
+    list_display = [
+        "student", "lecture_session", "unique_watched_ms", "eligible_watched_ms",
+        "eligible_duration_ms", "attendance_percent", "threshold_percent",
+        "status", "outcome_reason", "awarded_at", "evaluated_at", "updated_at",
+    ]
     search_fields = ["student__username", "lecture_session__recording_session_id"]
     list_filter = ["status"]
     list_select_related = ["student", "lecture_session"]
+
+
+@admin.register(LiveLecturePlatformOutage)
+class LiveLecturePlatformOutageAdmin(AdminOnlyModelAdmin):
+    list_display = ["session", "start_ms", "end_ms", "source", "confirmed_by", "confirmed_at", "note"]
+    search_fields = ["session__recording_session_id", "note"]
+    list_filter = ["source"]
+    list_select_related = ["session", "confirmed_by"]
+    readonly_fields = ["source", "confirmed_by", "confirmed_at"]
+
+    def save_model(self, request, obj, form, change):
+        if obj.confirmed_at is None:
+            obj.confirmed_at = timezone.now()
+        if obj.confirmed_by_id is None:
+            obj.confirmed_by = request.user
+        super().save_model(request, obj, form, change)
+        self._finalize_stopped_outage_sessions([obj.session_id])
+
+    def delete_model(self, request, obj):
+        session_id = obj.session_id
+        super().delete_model(request, obj)
+        self._finalize_stopped_outage_sessions([session_id])
+
+    def delete_queryset(self, request, queryset):
+        session_ids = list(
+            queryset.order_by().values_list("session_id", flat=True).distinct()
+        )
+        super().delete_queryset(request, queryset)
+        self._finalize_stopped_outage_sessions(session_ids)
+
+    def _finalize_stopped_outage_sessions(self, session_ids):
+        stopped_ids = (
+            LiveLectureSession.objects.filter(
+                pk__in=session_ids,
+                capture_state=LiveLectureSession.CaptureState.STOPPED,
+            )
+            .order_by("pk")
+            .values_list("pk", flat=True)
+        )
+        for session_id in stopped_ids:
+            finalize_live_attendance_for_session(session_id, revoke_awarded=True)
 
 
 @admin.register(AttendanceRecord)
