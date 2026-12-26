@@ -33,7 +33,7 @@
                 <span>{% translate "Edit" %}</span>
             </button>
             {% endif %}
-            {% if login_locked and can_edit_user %}
+            {% if login_unlock_available and can_unlock_user %}
             <form method="post" action="{% url 'user-unlock' profile_user.pk %}" class="aw-inline-form">
                 {% csrf_token %}
                 <button type="submit" class="aw-btn aw-btn--gold">
@@ -93,12 +93,12 @@
             {% include "partials/components/aw_status_pill.html" with status=profile_user.application_status label=profile_user.get_application_status_display %}
         </span>
         {% endif %}
-        {% if login_locked %}
+        {% if login_locked or login_rate_limited %}
         <span class="aw-ctx-sep" aria-hidden="true"></span>
         <span class="aw-ctx-item">
             <svg class="aw-ico" aria-hidden="true"><use href="#i-shield"></use></svg>
             <span>{% translate "Login" %}</span>
-            <b>{% translate "Locked" %}</b>
+            <b>{% if login_locked %}{% translate "Locked" %}{% else %}{% translate "Rate limited" %}{% endif %}</b>
         </span>
         {% endif %}
     </div>

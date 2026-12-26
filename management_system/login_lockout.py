@@ -18,6 +18,7 @@ from django.urls import reverse
 from django.utils import timezone, translation
 from django.utils.translation import gettext as _
 
+from .login_rate_limit import clear_username_rate_limit
 from .models import StudentNotification, TelegramAccount, TelegramBotConfig, User
 from .tasks import send_account_lock_alert
 
@@ -62,10 +63,12 @@ def clear_login_failures(user) -> None:
 
 
 def unlock_account(user) -> None:
+    """Clear lockout, failed attempts, and username rate-limit windows."""
     User.objects.filter(pk=user.pk).update(
         failed_login_count=0,
         locked_until=None,
     )
+    clear_username_rate_limit(user.username)
 
 
 def telegram_unlock_url(user) -> str:

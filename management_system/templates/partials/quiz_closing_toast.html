@@ -1,0 +1,15 @@
+{% load static i18n %}
+<div class="quiz-closing-toast" data-quiz-closing-toast
+     data-closing-utc-ms="{{ quiz_closing_epoch_ms }}"
+     data-server-now-ms="{{ server_now_ms }}"
+     hidden role="status" aria-live="polite">
+  <span class="quiz-closing-toast__icon" aria-hidden="true">
+    <svg viewBox="0 0 24 24" focusable="false"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg>
+  </span>
+  <span class="quiz-closing-toast__copy">
+    <strong>{% translate "Quiz closes in" %} <span class="quiz-closing-toast__countdown" data-quiz-closing-countdown dir="ltr" aria-hidden="true">05:00</span></strong>
+    <small>{% translate "Finish your answers and submit before the quiz closes." %}</small>
+  </span>
+  <span class="quiz-closing-toast__sr">{% translate "Less than five minutes remain before the quiz closes." %}</span>
+</div>
+<script src="{% static 'js/quiz_closing_toast.js' %}?v={{ static_asset_version }}"></script>

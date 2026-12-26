@@ -182,7 +182,7 @@ from .utils.decorators import (
     can_manage_calendar, can_manage_media, can_manage_releases,
 )
 from .utils.client_identity import client_ip
-from .login_rate_limit import login_rate_limited
+from .login_rate_limit import login_rate_limited, username_rate_limited
 from .utils.email import send_application_received, send_application_status_notification
 from .progress_activity import (
     ProgressHeartbeatError,
@@ -1442,6 +1442,7 @@ def take_exam(request, offering_id, quiz_id, *, allow_management=False):
                 "require_all_answers": quiz_policy.require_all_answers,
                 "attempt_deadline": active_snapshot.deadline_at.timestamp() if active_snapshot else None,
                 "server_now_ms": int(server_time.timestamp() * 1000),
+                "quiz_closing_epoch_ms": int(ensure_aware(effective_closing_date).timestamp() * 1000),
                 "quiz_duration_minutes": quiz.duration_minutes,
                 "exam_taken": True if grade else False,
                 "back_url": reverse("quiz-view", args=[quiz_id]) if preview_requested else reverse("course-details", args=[offering_id]),
@@ -2074,6 +2075,8 @@ def user_profile(request, user_id):
         dict(StudentMode.choices)[resolve_student_mode(user)]
         if can_manage_student_experience else None
     )
+    login_locked = is_account_locked(user)
+    login_rate_limited = username_rate_limited(user.username)
     return render_page(request, "user_detail.html", "partials/user_detail_content.html", {
         "profile_user": user,
         "edit_form": form,
@@ -2100,7 +2103,12 @@ def user_profile(request, user_id):
         ),
         "telegram_unlink_url": reverse("telegram-admin-unlink", args=[user.pk]),
         "can_view_contact_pii": is_admin(request.user),
-        "login_locked": is_account_locked(user),
+        "login_locked": login_locked,
+        "login_rate_limited": login_rate_limited,
+        "login_unlock_available": bool(
+            login_locked or login_rate_limited or user.failed_login_count
+        ),
+        "can_unlock_user": can_manage_users(request.user),
         "can_erase_account": bool(
             request.user.is_superuser and user.pk != request.user.pk
         ),

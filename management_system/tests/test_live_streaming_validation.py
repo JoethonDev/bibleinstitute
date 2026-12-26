@@ -1854,13 +1854,14 @@ class LiveLateFragmentAttendanceTests(LiveSettingsMixin, TestCase):
         awarded_at = evidence.awarded_at
 
         with patch(
-            "management_system.live_streaming.finalize_live_attendance_for_session"
+            "management_system.live_streaming.finalize_live_attendance_for_session",
+            wraps=finalize_live_attendance_for_session,
         ) as finalizer:
             _session, retry_created = ingest_fragment(
                 ctx.session.session_id, 1, metadata, self.body,
             )
         self.assertFalse(retry_created)
-        finalizer.assert_not_called()
+        finalizer.assert_called_once_with(ctx.session.session_id, revoke_awarded=True)
         evidence.refresh_from_db()
         self.assertEqual(evidence.evaluated_at, evaluated_at)
         self.assertEqual(evidence.awarded_at, awarded_at)
@@ -1868,14 +1869,18 @@ class LiveLateFragmentAttendanceTests(LiveSettingsMixin, TestCase):
         stored = self.live_storage / str(ctx.session.session_id) / "0001.ts"
         stored.unlink()
         with patch(
-            "management_system.live_streaming.finalize_live_attendance_for_session"
+            "management_system.live_streaming.finalize_live_attendance_for_session",
+            wraps=finalize_live_attendance_for_session,
         ) as finalizer:
             _session, restored_created = ingest_fragment(
                 ctx.session.session_id, 1, metadata, self.body,
             )
         self.assertFalse(restored_created)
-        finalizer.assert_not_called()
+        finalizer.assert_called_once_with(ctx.session.session_id, revoke_awarded=True)
         self.assertEqual(stored.read_bytes(), self.body)
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.evaluated_at, evaluated_at)
+        self.assertEqual(evidence.awarded_at, awarded_at)
 
         repeated = finalize_live_attendance_for_session(
             ctx.session.session_id, revoke_awarded=True,
@@ -1938,6 +1943,64 @@ class LiveLateFragmentAttendanceTests(LiveSettingsMixin, TestCase):
                     evidence.watched_ranges_ms,
                     [[0, 6000], [12_000, 18_000]],
                 )
+
+    def test_retry_after_finalizer_crash_reconciles_late_fragment(self):
+        ctx, evidence, _anchor = self._stopped_session(
+            elapsed_ms=18_000,
+            expected_ranges=[[0, 2]],
+            committed_ranges=[[0, 0], [2, 2]],
+            fragments=[(0, 0, 6000), (2, 12_000, 6000)],
+            watched=[[0, 6000], [12_000, 18_000]],
+            threshold=80,
+            outages=[(6000, 12_000)],
+        )
+        self.assertEqual(
+            evidence.status, LiveLectureAttendanceEvidence.Status.AWARDED,
+        )
+        metadata = self._metadata(
+            ctx.session,
+            self.body,
+            sequence=1,
+            start_ms=6000,
+            video_origin="black",
+        )
+        with patch(
+            "management_system.live_streaming.finalize_live_attendance_for_session",
+            side_effect=RuntimeError("simulated crash after fragment commit"),
+        ):
+            with self.assertRaises(RuntimeError):
+                ingest_fragment(ctx.session.session_id, 1, metadata, self.body)
+        self.assertTrue(
+            LiveLectureFragment.objects.filter(
+                session=ctx.session, sequence=1, video_origin="black",
+            ).exists()
+        )
+        evidence.refresh_from_db()
+        self.assertEqual(
+            evidence.status, LiveLectureAttendanceEvidence.Status.AWARDED,
+        )
+
+        _session, retry_created = ingest_fragment(
+            ctx.session.session_id, 1, metadata, self.body,
+        )
+        self.assertFalse(retry_created)
+        evidence.refresh_from_db()
+        self.assertEqual(
+            evidence.status, LiveLectureAttendanceEvidence.Status.PENDING_REVIEW,
+        )
+        self.assertEqual(evidence.outcome_reason, REASON_BLACK_VIDEO)
+        self.assertIsNone(evidence.awarded_at)
+        evaluated_at = evidence.evaluated_at
+
+        _session, second_created = ingest_fragment(
+            ctx.session.session_id, 1, metadata, self.body,
+        )
+        self.assertFalse(second_created)
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.evaluated_at, evaluated_at)
+        self.assertEqual(
+            evidence.status, LiveLectureAttendanceEvidence.Status.PENDING_REVIEW,
+        )
 
     def test_active_fragment_ingest_does_not_finalize_terminal_attendance(self):
         ctx = make_live_context()

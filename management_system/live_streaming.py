@@ -1448,6 +1448,16 @@ def _validate_fragment_order(session: LiveLectureSession, sequence: int, metadat
         _fail("fragment_timeline_conflict", 409)
 
 
+def _finalize_late_fragment_attendance(session: LiveLectureSession) -> None:
+    if (
+        session.capture_state == LiveLectureSession.CaptureState.STOPPED
+        and session.complete_revision
+    ):
+        finalize_live_attendance_for_session(
+            session.session_id, revoke_awarded=True
+        )
+
+
 def ingest_fragment(
     session_id: uuid.UUID,
     sequence: int,
@@ -1471,6 +1481,7 @@ def ingest_fragment(
     except OSError as exc:
         raise LiveLectureError("live_storage_unavailable", 503, "fragment_directory_unavailable") from exc
 
+    existing_session = None
     with _storage_write_lock(root):
         existing = LiveLectureFragment.objects.select_related("session").filter(
             session_id=session_id,
@@ -1479,30 +1490,35 @@ def ingest_fragment(
         if existing:
             if existing.metadata != normalized:
                 _fail("fragment_conflict", 409)
-            if _stored_file_matches(path, size_bytes=len(body), digest=actual_digest):
-                return existing.session, False
-            if path.exists() or path.is_symlink():
-                _fail("fragment_storage_corrupt", 409)
+            if not _stored_file_matches(path, size_bytes=len(body), digest=actual_digest):
+                if path.exists() or path.is_symlink():
+                    _fail("fragment_storage_corrupt", 409)
+                temporary = _prepare_fragment(path, body)
+                try:
+                    # This exact immutable receipt was validated before its first
+                    # acknowledgement; a missing byte-for-byte file can be restored.
+                    _commit_fragment_file(temporary, path)
+                    temporary = None
+                finally:
+                    if temporary is not None:
+                        try:
+                            temporary.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            existing_session = existing.session
+        else:
+            preflight = _find_session(session_id)
+            if not _sequence_is_expected(preflight, sequence):
+                _fail("completion_manifest_conflict", 409)
             temporary = _prepare_fragment(path, body)
-            try:
-                # This exact immutable receipt was validated before its first
-                # acknowledgement; a missing byte-for-byte file can be restored.
-                _commit_fragment_file(temporary, path)
-                temporary = None
-                return existing.session, False
-            finally:
-                if temporary is not None:
-                    try:
-                        temporary.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+    if existing_session is not None:
+        # A crash after the fragment transaction may have skipped attendance
+        # reconciliation. Retries re-run the idempotent finalizer after locks.
+        _finalize_late_fragment_attendance(existing_session)
+        return existing_session, False
 
-        preflight = _find_session(session_id)
-        if not _sequence_is_expected(preflight, sequence):
-            _fail("completion_manifest_conflict", 409)
-        temporary = _prepare_fragment(path, body)
     committed_path = False
-    committed_new = False
+    created = False
     session = None
     try:
         # Probe the already-fsynced temporary file without holding the global
@@ -1518,49 +1534,44 @@ def ingest_fragment(
                     if existing:
                         if existing.metadata != normalized:
                             _fail("fragment_conflict", 409)
-                        if _stored_file_matches(path, size_bytes=len(body), digest=actual_digest):
-                            return session, False
-                        if path.exists() or path.is_symlink():
-                            _fail("fragment_storage_corrupt", 409)
-                        _commit_fragment_file(temporary, path)
-                        temporary = None
-                        return session, False
-
-                    if path.exists() or path.is_symlink():
                         if not _stored_file_matches(path, size_bytes=len(body), digest=actual_digest):
-                            _fail("fragment_storage_conflict", 409)
+                            if path.exists() or path.is_symlink():
+                                _fail("fragment_storage_corrupt", 409)
+                            _commit_fragment_file(temporary, path)
+                            temporary = None
                     else:
-                        _commit_fragment_file(temporary, path)
-                        temporary = None
-                        committed_path = True
+                        if path.exists() or path.is_symlink():
+                            if not _stored_file_matches(path, size_bytes=len(body), digest=actual_digest):
+                                _fail("fragment_storage_conflict", 409)
+                        else:
+                            _commit_fragment_file(temporary, path)
+                            temporary = None
+                            committed_path = True
 
-                    fragment = LiveLectureFragment(
-                        session=session,
-                        sequence=sequence,
-                        generation=normalized["generation"],
-                        start_ms=normalized["start_ms"],
-                        end_ms=normalized["end_ms"],
-                        duration_ms=normalized["duration_ms"],
-                        size_bytes=normalized["size_bytes"],
-                        sha256=normalized["sha256"],
-                        video_origin=normalized["video_origin"],
-                        audio_origin=normalized["audio_origin"],
-                        discontinuity=normalized["discontinuity"],
-                        metadata=normalized,
-                    )
-                    fragment.full_clean()
-                    try:
-                        fragment.save(force_insert=True)
-                    except IntegrityError as exc:
-                        raise LiveLectureError("fragment_conflict", 409) from exc
-                    session.committed_ranges = _merge_sequence(session.committed_ranges or [], sequence)
-                    session.processing_state = _refresh_processing_state(session)
-                    session.save(update_fields=["committed_ranges", "processing_state", "updated_at"])
-                    _refresh_attendance_state(session)
-                    committed_new = bool(
-                        session.capture_state == LiveLectureSession.CaptureState.STOPPED
-                        and session.complete_revision
-                    )
+                        fragment = LiveLectureFragment(
+                            session=session,
+                            sequence=sequence,
+                            generation=normalized["generation"],
+                            start_ms=normalized["start_ms"],
+                            end_ms=normalized["end_ms"],
+                            duration_ms=normalized["duration_ms"],
+                            size_bytes=normalized["size_bytes"],
+                            sha256=normalized["sha256"],
+                            video_origin=normalized["video_origin"],
+                            audio_origin=normalized["audio_origin"],
+                            discontinuity=normalized["discontinuity"],
+                            metadata=normalized,
+                        )
+                        fragment.full_clean()
+                        try:
+                            fragment.save(force_insert=True)
+                        except IntegrityError as exc:
+                            raise LiveLectureError("fragment_conflict", 409) from exc
+                        created = True
+                        session.committed_ranges = _merge_sequence(session.committed_ranges or [], sequence)
+                        session.processing_state = _refresh_processing_state(session)
+                        session.save(update_fields=["committed_ranges", "processing_state", "updated_at"])
+                        _refresh_attendance_state(session)
             except Exception:
                 if committed_path:
                     # The file rename may outlive a rolled-back database write.
@@ -1583,11 +1594,8 @@ def ingest_fragment(
                 temporary.unlink(missing_ok=True)
             except OSError:
                 pass
-    if committed_new:
-        finalize_live_attendance_for_session(
-            session.session_id, revoke_awarded=True
-        )
-    return session, True
+    _finalize_late_fragment_attendance(session)
+    return session, created
 
 
 def extend_live_deadline(session_id: uuid.UUID, payload: object) -> LiveLectureSession:
