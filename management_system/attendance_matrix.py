@@ -158,21 +158,38 @@ def attendance_matrix_student_queryset(
                 Q(pk__in=student_ids) | Q(_has_live_award=True)
             )
         elif status == "complete":
-            grouped = records.values(
-                "student_id", "course_offering_id", "attendance_date"
-            ).annotate(action_count=Count("action", distinct=True))
-            grouped = grouped.filter(action_count=2)
+            complete_days = (
+                records.values(
+                    "student_id", "course_offering_id", "attendance_date"
+                )
+                .annotate(action_count=Count("action", distinct=True))
+                .filter(action_count=2)
+            )
             queryset = queryset.filter(
-                Q(pk__in=grouped.values("student_id")) | Q(_has_live_award=True)
+                Q(pk__in=complete_days.values("student_id"))
+                | Q(_has_live_award=True)
             )
         else:
-            grouped = records.values(
-                "student_id", "course_offering_id", "attendance_date"
-            ).annotate(action_count=Count("action", distinct=True))
-            grouped = grouped.filter(action_count=1)
+            same_day_live_award = LiveLectureAttendanceEvidence.objects.filter(
+                status=LiveLectureAttendanceEvidence.Status.AWARDED,
+                student_id=OuterRef("student_id"),
+                lecture_session__schedule__meeting__course_offering_id=OuterRef(
+                    "course_offering_id"
+                ),
+                lecture_session__schedule__meeting__meeting_date=OuterRef(
+                    "attendance_date"
+                ),
+            )
+            incomplete_days = (
+                records.values(
+                    "student_id", "course_offering_id", "attendance_date"
+                )
+                .annotate(action_count=Count("action", distinct=True))
+                .filter(action_count=1)
+                .filter(~Exists(same_day_live_award))
+            )
             queryset = queryset.filter(
-                Q(pk__in=grouped.values("student_id")),
-                _has_live_award=False,
+                pk__in=incomplete_days.values("student_id")
             )
     elif status in {"not_scanned", "absent"}:
         queryset = queryset.exclude(

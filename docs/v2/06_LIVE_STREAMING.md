@@ -38,21 +38,21 @@ flowchart LR
 - VPS performs deterministic analysis on concatenated captured A/V and publishes one/two parts via existing contract. No routine combine stage, no Gemini. If final output has black replacement footage, review before publication. Missing both audio copies: recommend exact cut and await confirmation. First downstream attempt automatic, subsequent processing/upload failure alerts and waits for operator retry. All intended parts stay hidden until verified and review complete. Correction to published lesson uses confirmed existing fresh-upload request.
 - 10 GB guard both hosts. PC may skip video to protect audio; resume only at >=15 GB for 60 continuous seconds and safe remaining audio reserve. No VPS storage telemetry today; implement actual readings before displaying. Local unused video eligible 24h after successful publication, verified R2 and backup, no refs. Raw video used in final kept until explicit deletion. Original FLAC never auto-deleted. Keep current and previous verified output versions. Never delete live spool until validated server acknowledgment and applicable retention/repair safeguards are satisfied.
 
-### Confirmed main-stream target (latest operator clarification, 24 Dec 2026)
+### Confirmed main-stream target (final operator target)
 
 | Setting | All configured cameras (DVR channels 1, 2, 5) |
 |---|---|
 | Video encoder | H.264 Main |
-| Native resolution | 1920x1080 primary; 1280x720 fallback only where native 1080p is unsupported |
+| Resolution | 1280x720 for all channels; primary only, no fallback resolution |
 | FPS | 12 |
 | Video bitrate limit | 1024 kbps |
 | Room AAC audio | 128 kbps mono from the assigned M-Track channel |
 | Quality / encoding interval | Retain current 5 / 1 unless a tested change is necessary |
-| GOV length | Retain 24 as candidate; verify actual keyframes (nominal 2s) |
+| GOV length | 24 where supported; verify actual keyframes (nominal 2s) |
 
-Latest operator clarification: the last explicit camera configuration target was native 1080p for all cameras, with 720p as the fallback for unsupported devices. This corrects the earlier 720p-primary wording; it is a documentation/code assessment reconciliation only and does not authorize physical camera writes. Shared docs 08/09 and the live delivery/repair transport profile remain unchanged; reconcile the live stream profile jointly before any physical camera setting change. Bitrate is a configured limit, not a guarantee of sustained measured bitrate. Test readability of projected slides and small board text; keep 1024 kbps even when quality is limited and report the limitation. No DVR changes performed here.
+Final approved target: H.264 1280x720, 12 FPS, 1024 kbps and GOV 24 where supported for all configured cameras (DVR channels 1, 2, 5), primary only with no fallback resolution, plus mono AAC 128 kbps per room. This is the final camera-resolution reconciliation; it is a documentation target only and does not authorize physical camera writes. Shared docs 08/09 and the live delivery/repair transport profile already use the same 1280x720 profile; reconcile any camera setting change jointly before writing to physical cameras. Bitrate is a configured limit, not a guarantee of sustained measured bitrate. Test readability of projected slides and small board text; keep 1024 kbps even when quality is limited and report the limitation. No DVR changes performed here.
 
-Operator-provided ONVIF snapshot (current, not the approved target):
+Operator-provided ONVIF snapshot (observed current configuration, not the approved target; channel 2 currently reports 3072 kbps):
 
 | Channel | Main token | Main configuration | Sub token | Sub configuration |
 |---|---|---|---|---|
@@ -64,7 +64,7 @@ All report quality 5, encoding interval 1 and G711 μ-law at 8kHz mono; ignore D
 
 ## Final streaming questionnaire — 16 approved answers
 
-1. Camera main-stream configuration: native **1080p** primary (1920x1080, 12 FPS) with **720p** (1280x720, 12 FPS) fallback for unsupported devices; latest operator clarification corrects the earlier 720p-primary wording. Shared live transport docs 08/09 remain unchanged.
+1. Camera main-stream configuration: H.264, 1280x720, 12 FPS, 1024 kbps and GOV 24 where supported for all configured cameras (DVR channels 1, 2, 5), primary only with no fallback resolution, plus mono AAC 128 kbps per room. Shared live transport docs 08/09 remain unchanged.
 2. Keep video bitrate at 1024 kbps regardless of reported readability limitations, and report quality limitations.
 3. Approved common preview profile as above with verified fallback.
 4. Six-second keyframe-aligned MPEG-TS HLS fragments.
@@ -111,7 +111,7 @@ Provisional HTTP shape from earlier plan: POST session, PUT segment by sequence,
 
 | Item | Status / next action |
 |---|---|
-| Camera bitrate, codec, resolution, GOP, FPS | Latest operator clarification: H.264 1920x1080, 12 FPS and 1024 kbps primary; 1280x720 fallback only for unsupported devices; shared live/repair transport profile unchanged. Verify actual stream codec, resolution, GOV, readability, H.264/AAC compatibility, CPU and uplink. |
+| Camera bitrate, codec, resolution, GOP, FPS | Final target: H.264 1280x720, 12 FPS, 1024 kbps and GOV 24 where supported for all configured cameras (DVR channels 1, 2, 5), primary only with no fallback resolution; mono AAC 128 kbps per room; shared live/repair transport profile unchanged. Verify actual stream codec, resolution, GOV, readability, H.264/AAC compatibility, CPU and uplink. |
 | Live fragments | Approved 6s keyframe-aligned MPEG-TS and 15–30s normal latency target; verify actual GOP and player. Local 30s archive unchanged. |
 | Delivery protocol/contract | Approved HTTPS finalized fragment push with manifest/status/ACK using existing X-Key convention if verified. Agree exact API, data constraints, retry/backoff/limits and identity with both codebases. |
 | VPS | Measure actual CPU/RAM/disk, sustained NIC/traffic quota, normal Django workload; verify Nginx volumes and deployment topology. No VPS storage data yet. |

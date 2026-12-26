@@ -1502,6 +1502,8 @@ def ingest_fragment(
             _fail("completion_manifest_conflict", 409)
         temporary = _prepare_fragment(path, body)
     committed_path = False
+    committed_new = False
+    session = None
     try:
         # Probe the already-fsynced temporary file without holding the global
         # reserve/write lock. ffprobe has a hard timeout; keeping it outside the
@@ -1555,7 +1557,10 @@ def ingest_fragment(
                     session.processing_state = _refresh_processing_state(session)
                     session.save(update_fields=["committed_ranges", "processing_state", "updated_at"])
                     _refresh_attendance_state(session)
-                return session, True
+                    committed_new = bool(
+                        session.capture_state == LiveLectureSession.CaptureState.STOPPED
+                        and session.complete_revision
+                    )
             except Exception:
                 if committed_path:
                     # The file rename may outlive a rolled-back database write.
@@ -1578,6 +1583,11 @@ def ingest_fragment(
                 temporary.unlink(missing_ok=True)
             except OSError:
                 pass
+    if committed_new:
+        finalize_live_attendance_for_session(
+            session.session_id, revoke_awarded=True
+        )
+    return session, True
 
 
 def extend_live_deadline(session_id: uuid.UUID, payload: object) -> LiveLectureSession:

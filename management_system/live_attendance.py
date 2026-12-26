@@ -174,6 +174,71 @@ def _missing_sequence_ranges(expected: object, committed: object) -> list[list[i
     return missing
 
 
+def _missing_sequence_evidence_unresolved(
+    missing_ranges: list[list[int]],
+    *,
+    expected_ranges: object,
+    fragments: list[dict],
+    eligible_ranges: list[list[int]],
+    elapsed_ms: int,
+) -> bool:
+    """Return True when a missing sequence range may overlap eligible time.
+
+    Each missing inclusive sequence range is bounded by the nearest committed
+    fragment timings (previous fragment end to next fragment start), using the
+    session edges only at the leading/trailing end. Unknown, invalid, inverted
+    or inconsistent bounds fail closed; a reliable bound is acceptable only
+    when it lies entirely inside already-excluded unrecovered outage time.
+    """
+    if not missing_ranges:
+        return False
+    timing_by_sequence: dict[int, tuple[int, int]] = {}
+    for fragment in fragments:
+        if not isinstance(fragment, dict):
+            return True
+        sequence = fragment.get("sequence")
+        start_ms = fragment.get("start_ms")
+        end_ms = fragment.get("end_ms")
+        if (
+            not _is_int(sequence)
+            or sequence < 0
+            or not any(start <= sequence <= end for start, end in expected_ranges)
+            or not _is_int(start_ms)
+            or not _is_int(end_ms)
+            or start_ms < 0
+            or end_ms <= start_ms
+            or end_ms > elapsed_ms
+            or sequence in timing_by_sequence
+        ):
+            return True
+        timing_by_sequence[sequence] = (start_ms, end_ms)
+    for missing_start, missing_end in missing_ranges:
+        if any(
+            missing_start <= sequence <= missing_end
+            for sequence in timing_by_sequence
+        ):
+            return True
+        prior_sequences = [
+            sequence for sequence in timing_by_sequence if sequence < missing_start
+        ]
+        next_sequences = [
+            sequence for sequence in timing_by_sequence if sequence > missing_end
+        ]
+        lower = (
+            timing_by_sequence[max(prior_sequences)][1] if prior_sequences else 0
+        )
+        upper = (
+            timing_by_sequence[min(next_sequences)][0]
+            if next_sequences
+            else elapsed_ms
+        )
+        if not 0 <= lower < upper <= elapsed_ms:
+            return True
+        if intersect_intervals([[lower, upper]], eligible_ranges):
+            return True
+    return False
+
+
 def _manifest_time_ranges_valid(value: object, duration_ms: int) -> bool:
     if not isinstance(value, list):
         return False
@@ -299,9 +364,16 @@ def compute_eligible_timeline(
         + list(manifest.get("transport_gap_ranges_ms") or [])
     )
     remaining_manifest_gaps = intersect_intervals(manifest_gap_ranges, eligible_ranges)
+    missing_ranges = _missing_sequence_ranges(expected_ranges, committed_ranges)
     if remaining_manifest_gaps:
         review_reason = REASON_COMPLETION_GAPS_UNRESOLVED
-    elif _missing_sequence_ranges(expected_ranges, committed_ranges):
+    elif missing_ranges and _missing_sequence_evidence_unresolved(
+        missing_ranges,
+        expected_ranges=expected_ranges,
+        fragments=fragments,
+        eligible_ranges=eligible_ranges,
+        elapsed_ms=elapsed_ms,
+    ):
         review_reason = REASON_COMPLETION_EVIDENCE_MISSING
     elif any(fragment.get("video_origin") == "black" for fragment in fragments):
         review_reason = REASON_BLACK_VIDEO
@@ -391,7 +463,14 @@ def finalize_live_attendance_for_session(
         fragments = list(
             LiveLectureFragment.objects.filter(session_id=session.pk)
             .order_by("start_ms", "pk")
-            .values("start_ms", "end_ms", "created_at", "video_origin", "audio_origin")
+            .values(
+                "sequence",
+                "start_ms",
+                "end_ms",
+                "created_at",
+                "video_origin",
+                "audio_origin",
+            )
         )
         outages = list(
             LiveLecturePlatformOutage.objects.filter(session_id=session.pk)

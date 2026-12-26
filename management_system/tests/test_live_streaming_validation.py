@@ -31,6 +31,7 @@ from management_system.live_attendance import (
     REASON_ACTUAL_ELAPSED_MISSING,
     REASON_BELOW_THRESHOLD,
     REASON_BLACK_VIDEO,
+    REASON_COMPLETION_EVIDENCE_MISSING,
     REASON_COMPLETION_GAPS_UNRESOLVED,
     REASON_COMPLETION_MANIFEST_INCOMPLETE,
     REASON_COMPLETION_MANIFEST_MISSING,
@@ -64,6 +65,7 @@ from management_system.live_streaming import (
     _normalize_fragment_metadata,
     _validate_fragment_transport_stream,
     complete_live_session,
+    ingest_fragment,
     stop_live_session,
 )
 from management_system.attendance_matrix import (
@@ -72,8 +74,10 @@ from management_system.attendance_matrix import (
     attendance_matrix_student_queryset,
 )
 from management_system.models import (
+    AcademicYearLevelMeeting,
     AttendancePolicy,
     AttendanceRecord,
+    Enrollment,
     LiveLectureAttendanceEvidence,
     LiveLectureFragment,
     LiveLecturePlatformOutage,
@@ -103,11 +107,13 @@ from .test_live_academic_backup import (
     FakeTimingResult,
     LiveSettingsMixin,
     complete_session,
+    ensure_valid_mpegts,
     fake_validate,
     make_fragment,
     make_live_context,
     make_processing_job,
     make_received_repair,
+    make_user,
 )
 
 FFMPEG_AVAILABLE = bool(shutil.which('ffmpeg') and shutil.which('ffprobe'))
@@ -1220,6 +1226,52 @@ class LiveAttendanceAwardTests(LiveSettingsMixin, TestCase):
         self.assertEqual(late.attendance_percent, Decimal("33.33"))
         self.assertEqual(late.status, LiveLectureAttendanceEvidence.Status.NOT_AWARDED)
 
+    def test_missing_sequence_inside_outage_finalizes_without_review(self):
+        ctx = make_live_context(with_student=True)
+        stop_at = ctx.session.capture_anchor_utc + timedelta(milliseconds=60_000)
+        make_fragment(ctx.session, 0, start_ms=0, duration_ms=15_000)
+        make_fragment(ctx.session, 2, start_ms=30_000, duration_ms=15_000)
+        make_fragment(ctx.session, 3, start_ms=45_000, duration_ms=15_000)
+        manifest = {
+            "version": 1,
+            "revision": 1,
+            "expected_sequence_ranges": [[0, 3]],
+            "actual_duration_ms": 60_000,
+            "source_gap_ranges_ms": [],
+            "transport_gap_ranges_ms": [],
+            "repair_provenance": [],
+            "intended_parts": ["part-a"],
+        }
+        LiveLectureSession.objects.filter(pk=ctx.session.pk).update(
+            capture_state=LiveLectureSession.CaptureState.STOPPED,
+            live_state=LiveLectureSession.LiveState.ENDED,
+            actual_stop_utc=stop_at,
+            actual_elapsed_ms=60_000,
+            complete_revision=1,
+            complete_manifest=manifest,
+            committed_ranges=[[0, 0], [2, 3]],
+        )
+        LiveLecturePlatformOutage.objects.create(
+            session=ctx.session, start_ms=15_000, end_ms=30_000,
+        )
+        self._set_threshold(90)
+        evidence = LiveLectureAttendanceEvidence.objects.create(
+            student=ctx.student,
+            lecture_session=ctx.session,
+            watched_ranges_ms=[[0, 15_000], [30_000, 55_500]],
+            unique_watched_ms=40_500,
+        )
+        finalize_live_attendance_for_session(ctx.session.session_id)
+        evidence.refresh_from_db()
+        self.assertEqual(
+            evidence.status, LiveLectureAttendanceEvidence.Status.AWARDED,
+        )
+        self.assertEqual(evidence.outcome_reason, REASON_THRESHOLD_MET)
+        self.assertEqual(evidence.eligible_duration_ms, 45_000)
+        self.assertEqual(evidence.eligible_watched_ms, 40_500)
+        self.assertEqual(evidence.attendance_percent, Decimal("90.00"))
+        self.assertIsNotNone(evidence.awarded_at)
+
     def test_personal_gaps_zero_eligibility_invalid_outage_and_missing_threshold(self):
         ctx_personal, personal = self._terminal_attendance(
             elapsed_ms=60_000,
@@ -1658,6 +1710,256 @@ class LiveAttendanceAwardTests(LiveSettingsMixin, TestCase):
         self.assertIn("skipped 1 non-stopped session(s)", message)
 
 
+@skipUnless(FFMPEG_AVAILABLE, "ffmpeg and ffprobe are required for synthetic MPEG-TS fixtures")
+class LiveLateFragmentAttendanceTests(LiveSettingsMixin, TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._fixture_dir = tempfile.TemporaryDirectory(prefix="live-v2-late-")
+        cls.body = ensure_valid_mpegts(
+            Path(cls._fixture_dir.name) / "fragment.ts",
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._fixture_dir.cleanup()
+        super().tearDownClass()
+
+    @staticmethod
+    def _metadata(
+        session,
+        body,
+        *,
+        sequence,
+        start_ms,
+        duration_ms=6000,
+        video_origin="camera",
+        audio_origin="m-track",
+    ):
+        return {
+            "version": 1,
+            "session_id": str(session.session_id),
+            "sequence": sequence,
+            "generation": 1,
+            "start_ms": start_ms,
+            "end_ms": start_ms + duration_ms,
+            "duration_ms": duration_ms,
+            "size_bytes": len(body),
+            "sha256": hashlib.sha256(body).hexdigest(),
+            "video_origin": video_origin,
+            "audio_origin": audio_origin,
+            "discontinuity": False,
+        }
+
+    def _stopped_session(
+        self,
+        *,
+        elapsed_ms,
+        expected_ranges,
+        committed_ranges,
+        fragments,
+        watched,
+        threshold=80,
+        outages=(),
+    ):
+        ctx = make_live_context(with_student=True)
+        anchor = timezone.now() - timedelta(minutes=10)
+        LiveLectureSession.objects.filter(pk=ctx.session.pk).update(
+            capture_anchor_utc=anchor,
+            committed_ranges=list(committed_ranges),
+        )
+        for sequence, start_ms, duration_ms in fragments:
+            make_fragment(
+                ctx.session,
+                sequence,
+                start_ms=start_ms,
+                duration_ms=duration_ms,
+            )
+        for start_ms, end_ms in outages:
+            LiveLecturePlatformOutage.objects.create(
+                session=ctx.session,
+                start_ms=start_ms,
+                end_ms=end_ms,
+            )
+        evidence = LiveLectureAttendanceEvidence.objects.create(
+            student=ctx.student,
+            lecture_session=ctx.session,
+            watched_ranges_ms=list(watched),
+            unique_watched_ms=interval_size(watched),
+        )
+        _set_attendance_threshold(threshold)
+        stop_live_session(ctx.session.session_id, {
+            "version": 1,
+            "reason": "scheduled",
+            "actual_stop_utc": (
+                (anchor + timedelta(milliseconds=elapsed_ms))
+                .isoformat()
+                .replace("+00:00", "Z")
+            ),
+            "actual_elapsed_ms": elapsed_ms,
+        })
+        complete_live_session(ctx.session.session_id, {
+            "version": 1,
+            "revision": 1,
+            "expected_sequence_ranges": list(expected_ranges),
+            "actual_duration_ms": elapsed_ms,
+            "source_gap_ranges_ms": [],
+            "transport_gap_ranges_ms": [],
+            "repair_provenance": [],
+            "intended_parts": list(ctx.session.schedule.intended_parts or []),
+        })
+        ctx.session.refresh_from_db()
+        evidence.refresh_from_db()
+        return ctx, evidence, anchor
+
+    def test_late_fragment_resolves_review_without_extra_watch_credit(self):
+        ctx, evidence, _anchor = self._stopped_session(
+            elapsed_ms=12_000,
+            expected_ranges=[[0, 1]],
+            committed_ranges=[[0, 0]],
+            fragments=[(0, 0, 6000)],
+            watched=[[0, 9600]],
+            threshold=80,
+        )
+        self.assertEqual(
+            evidence.status, LiveLectureAttendanceEvidence.Status.PENDING_REVIEW,
+        )
+        self.assertEqual(
+            evidence.outcome_reason, REASON_COMPLETION_EVIDENCE_MISSING,
+        )
+        self.assertIsNone(evidence.awarded_at)
+        self.assertEqual(evidence.watched_ranges_ms, [[0, 9600]])
+        self.assertEqual(evidence.unique_watched_ms, 9600)
+
+        metadata = self._metadata(
+            ctx.session, self.body, sequence=1, start_ms=6000,
+        )
+        session, created = ingest_fragment(
+            ctx.session.session_id, 1, metadata, self.body,
+        )
+        self.assertTrue(created)
+        self.assertEqual(session.committed_ranges, [[0, 1]])
+        evidence.refresh_from_db()
+        self.assertEqual(
+            evidence.status, LiveLectureAttendanceEvidence.Status.AWARDED,
+        )
+        self.assertEqual(evidence.outcome_reason, REASON_THRESHOLD_MET)
+        self.assertEqual(evidence.eligible_duration_ms, 12_000)
+        self.assertEqual(evidence.eligible_watched_ms, 9600)
+        self.assertEqual(evidence.attendance_percent, Decimal("80.00"))
+        self.assertIsNotNone(evidence.awarded_at)
+        self.assertEqual(evidence.watched_ranges_ms, [[0, 9600]])
+        self.assertEqual(evidence.unique_watched_ms, 9600)
+        evaluated_at = evidence.evaluated_at
+        awarded_at = evidence.awarded_at
+
+        with patch(
+            "management_system.live_streaming.finalize_live_attendance_for_session"
+        ) as finalizer:
+            _session, retry_created = ingest_fragment(
+                ctx.session.session_id, 1, metadata, self.body,
+            )
+        self.assertFalse(retry_created)
+        finalizer.assert_not_called()
+        evidence.refresh_from_db()
+        self.assertEqual(evidence.evaluated_at, evaluated_at)
+        self.assertEqual(evidence.awarded_at, awarded_at)
+
+        stored = self.live_storage / str(ctx.session.session_id) / "0001.ts"
+        stored.unlink()
+        with patch(
+            "management_system.live_streaming.finalize_live_attendance_for_session"
+        ) as finalizer:
+            _session, restored_created = ingest_fragment(
+                ctx.session.session_id, 1, metadata, self.body,
+            )
+        self.assertFalse(restored_created)
+        finalizer.assert_not_called()
+        self.assertEqual(stored.read_bytes(), self.body)
+
+        repeated = finalize_live_attendance_for_session(
+            ctx.session.session_id, revoke_awarded=True,
+        )
+        self.assertEqual((repeated["updated"], repeated["awarded"]), (0, 0))
+
+    def test_late_invalidating_fragment_revokes_award_to_pending_review(self):
+        cases = (
+            (
+                "black",
+                {"video_origin": "black"},
+                REASON_BLACK_VIDEO,
+            ),
+            (
+                "non_mtrack",
+                {"audio_origin": "silence"},
+                REASON_NON_MTRACK_AUDIO,
+            ),
+        )
+        for label, overrides, expected_reason in cases:
+            with self.subTest(label=label):
+                ctx, evidence, _anchor = self._stopped_session(
+                    elapsed_ms=18_000,
+                    expected_ranges=[[0, 2]],
+                    committed_ranges=[[0, 0], [2, 2]],
+                    fragments=[(0, 0, 6000), (2, 12_000, 6000)],
+                    watched=[[0, 6000], [12_000, 18_000]],
+                    threshold=80,
+                    outages=[(6000, 12_000)],
+                )
+                self.assertEqual(
+                    evidence.status,
+                    LiveLectureAttendanceEvidence.Status.AWARDED,
+                )
+                self.assertEqual(evidence.eligible_duration_ms, 12_000)
+                self.assertEqual(evidence.attendance_percent, Decimal("100.00"))
+                self.assertIsNotNone(evidence.awarded_at)
+
+                metadata = self._metadata(
+                    ctx.session,
+                    self.body,
+                    sequence=1,
+                    start_ms=6000,
+                    **overrides,
+                )
+                _session, created = ingest_fragment(
+                    ctx.session.session_id, 1, metadata, self.body,
+                )
+                self.assertTrue(created)
+                evidence.refresh_from_db()
+                self.assertEqual(
+                    evidence.status,
+                    LiveLectureAttendanceEvidence.Status.PENDING_REVIEW,
+                )
+                self.assertEqual(evidence.outcome_reason, expected_reason)
+                self.assertIsNone(evidence.awarded_at)
+                self.assertIsNotNone(evidence.evaluated_at)
+                self.assertEqual(evidence.eligible_duration_ms, 12_000)
+                self.assertEqual(
+                    evidence.watched_ranges_ms,
+                    [[0, 6000], [12_000, 18_000]],
+                )
+
+    def test_active_fragment_ingest_does_not_finalize_terminal_attendance(self):
+        ctx = make_live_context()
+        metadata = self._metadata(
+            ctx.session, self.body, sequence=0, start_ms=0,
+        )
+        with patch(
+            "management_system.live_streaming.finalize_live_attendance_for_session"
+        ) as finalizer:
+            session, created = ingest_fragment(
+                ctx.session.session_id, 0, metadata, self.body,
+            )
+        self.assertTrue(created)
+        finalizer.assert_not_called()
+        session.refresh_from_db()
+        self.assertEqual(session.committed_ranges, [[0, 0]])
+        self.assertEqual(
+            session.capture_state,
+            LiveLectureSession.CaptureState.RECORDING,
+        )
+
+
 class LiveAttendanceConcurrencyTests(LiveSettingsMixin, TransactionTestCase):
     def test_concurrent_finalization_awards_once_without_duplicate_effect(self):
         ctx, evidence = LiveAttendanceAwardTests._terminal_attendance(
@@ -1970,6 +2272,241 @@ class LiveAttendanceOfflineIntegrationTests(LiveSettingsMixin, TestCase):
             1,
         )
 
+    def test_incomplete_filter_is_per_day_despite_other_day_live_award(self):
+        ctx, _evidence, policy = self._offline_live_award()
+        student = ctx.student
+        offering = ctx.offering
+        scope = ctx.academic_year_level
+        first_meeting = ctx.meeting
+        second_meeting = AcademicYearLevelMeeting.objects.create(
+            academic_year_level=scope,
+            meeting_date=first_meeting.meeting_date + timedelta(days=2),
+            course_offering=offering,
+        )
+        AttendanceRecord.objects.create(
+            student=student,
+            course_offering=offering,
+            attendance_date=second_meeting.meeting_date,
+            action=AttendanceRecord.Action.ENTRANCE,
+            source=AttendanceRecord.Source.SCAN,
+        )
+        absent_student = make_user("student")
+        absent_student.study_mode = "offline"
+        absent_student.save(update_fields=["study_mode"])
+        Enrollment.objects.create(
+            student=absent_student,
+            academic_year_level=scope,
+            enrollment_type=Enrollment.Type.NORMAL,
+            status=Enrollment.Status.ACTIVE,
+        )
+        meetings = attendance_matrix_meetings(
+            scope,
+            offering_id=offering.pk,
+            starts_on=first_meeting.meeting_date,
+            ends_on=second_meeting.meeting_date,
+        )
+        self.assertEqual(len(meetings), 2)
+        incomplete_ids = list(
+            attendance_matrix_student_queryset(
+                scope, meetings, status="incomplete",
+            ).values_list("pk", flat=True)
+        )
+        self.assertEqual(incomplete_ids, [student.pk])
+        filtered_ids = list(
+            attendance_matrix_student_queryset(
+                scope,
+                meetings,
+                source="auto",
+                action="exit",
+                status="incomplete",
+            ).values_list("pk", flat=True)
+        )
+        self.assertEqual(filtered_ids, [student.pk])
+        self.assertEqual(
+            list(
+                attendance_matrix_student_queryset(
+                    scope, meetings, status="complete",
+                ).values_list("pk", flat=True)
+            ),
+            [student.pk],
+        )
+        self.assertEqual(
+            list(
+                attendance_matrix_student_queryset(
+                    scope, meetings, status="scanned",
+                ).values_list("pk", flat=True)
+            ),
+            [student.pk],
+        )
+        self.assertEqual(
+            list(
+                attendance_matrix_student_queryset(
+                    scope, meetings, status="absent",
+                ).values_list("pk", flat=True)
+            ),
+            [absent_student.pk],
+        )
+        self.assertEqual(
+            list(
+                attendance_matrix_student_queryset(
+                    scope, meetings, status="not_scanned",
+                ).values_list("pk", flat=True)
+            ),
+            [absent_student.pk],
+        )
+        page = Paginator(
+            attendance_matrix_student_queryset(
+                scope, meetings, status="incomplete",
+            ),
+            25,
+        ).get_page(1)
+        rows = attendance_matrix_page(page, meetings, policy=policy)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["student"].pk, student.pk)
+        self.assertEqual(row["full_days"], 1)
+        self.assertEqual(row["incomplete_days"], 1)
+        first_cell, second_cell = row["cells"]
+        self.assertTrue(first_cell["live_awarded"])
+        self.assertEqual(first_cell["status"], AttendanceDayStatus.ON_TIME)
+        self.assertFalse(second_cell["live_awarded"])
+        self.assertEqual(second_cell["status"], AttendanceDayStatus.INCOMPLETE)
+
+        filtered_page = Paginator(
+            attendance_matrix_student_queryset(
+                scope,
+                meetings,
+                source="auto",
+                action="exit",
+                status="incomplete",
+            ),
+            25,
+        ).get_page(1)
+        filtered_rows = attendance_matrix_page(
+            filtered_page,
+            meetings,
+            source="auto",
+            action="exit",
+            policy=policy,
+        )
+        self.assertEqual(len(filtered_rows), 1)
+        self.assertEqual(filtered_rows[0]["student"].pk, student.pk)
+        self.assertEqual(
+            filtered_rows[0]["cells"][1]["status"],
+            AttendanceDayStatus.INCOMPLETE,
+        )
+        self.assertIsNone(filtered_rows[0]["cells"][1]["entrance"])
+
+    def test_same_day_live_award_resolves_incomplete_day(self):
+        ctx = make_live_context(with_student=True)
+        ctx.student.study_mode = "offline"
+        ctx.student.save(update_fields=["study_mode"])
+        LiveLectureAttendanceEvidence.objects.create(
+            student=ctx.student,
+            lecture_session=ctx.session,
+            status=LiveLectureAttendanceEvidence.Status.AWARDED,
+            awarded_at=timezone.now(),
+            watched_ranges_ms=[[0, 6000]],
+            unique_watched_ms=6000,
+        )
+        AttendanceRecord.objects.create(
+            student=ctx.student,
+            course_offering=ctx.offering,
+            attendance_date=ctx.meeting.meeting_date,
+            action=AttendanceRecord.Action.ENTRANCE,
+            source=AttendanceRecord.Source.SCAN,
+        )
+        policy = AttendancePolicy.load()
+        meetings = attendance_matrix_meetings(
+            ctx.academic_year_level,
+            offering_id=ctx.offering.pk,
+            starts_on=ctx.meeting.meeting_date,
+            ends_on=ctx.meeting.meeting_date,
+        )
+        self.assertEqual(len(meetings), 1)
+        self.assertEqual(
+            list(
+                attendance_matrix_student_queryset(
+                    ctx.academic_year_level, meetings, status="incomplete",
+                ).values_list("pk", flat=True)
+            ),
+            [],
+        )
+        self.assertEqual(
+            list(
+                attendance_matrix_student_queryset(
+                    ctx.academic_year_level, meetings, status="complete",
+                ).values_list("pk", flat=True)
+            ),
+            [ctx.student.pk],
+        )
+        self.assertEqual(
+            list(
+                attendance_matrix_student_queryset(
+                    ctx.academic_year_level, meetings, status="scanned",
+                ).values_list("pk", flat=True)
+            ),
+            [ctx.student.pk],
+        )
+        page = Paginator(
+            attendance_matrix_student_queryset(
+                ctx.academic_year_level, meetings, status="all",
+            ),
+            25,
+        ).get_page(1)
+        row = attendance_matrix_page(page, meetings, policy=policy)[0]
+        self.assertTrue(row["cells"][0]["live_awarded"])
+        self.assertEqual(row["cells"][0]["status"], AttendanceDayStatus.ON_TIME)
+        self.assertEqual(row["full_days"], 1)
+        self.assertEqual(row["incomplete_days"], 0)
+
+    def test_incomplete_filter_paginates_in_sql(self):
+        ctx = make_live_context(with_student=True)
+        ctx.student.study_mode = "offline"
+        ctx.student.save(update_fields=["study_mode"])
+        students = [ctx.student]
+        for _index in range(2):
+            extra = make_user("student")
+            extra.study_mode = "offline"
+            extra.save(update_fields=["study_mode"])
+            Enrollment.objects.create(
+                student=extra,
+                academic_year_level=ctx.academic_year_level,
+                enrollment_type=Enrollment.Type.NORMAL,
+                status=Enrollment.Status.ACTIVE,
+            )
+            students.append(extra)
+        for student in students:
+            AttendanceRecord.objects.create(
+                student=student,
+                course_offering=ctx.offering,
+                attendance_date=ctx.meeting.meeting_date,
+                action=AttendanceRecord.Action.ENTRANCE,
+                source=AttendanceRecord.Source.SCAN,
+            )
+        meetings = attendance_matrix_meetings(
+            ctx.academic_year_level,
+            offering_id=ctx.offering.pk,
+            starts_on=ctx.meeting.meeting_date,
+            ends_on=ctx.meeting.meeting_date,
+        )
+        queryset = attendance_matrix_student_queryset(
+            ctx.academic_year_level, meetings, status="incomplete",
+        )
+        paginator = Paginator(queryset, 2)
+        self.assertEqual(paginator.count, 3)
+        first_ids = [
+            student.pk for student in paginator.get_page(1).object_list
+        ]
+        second_ids = [
+            student.pk for student in paginator.get_page(2).object_list
+        ]
+        self.assertEqual(len(first_ids), 2)
+        self.assertEqual(len(second_ids), 1)
+        self.assertEqual(
+            set(first_ids + second_ids), {student.pk for student in students},
+        )
+
     def test_manifest_gap_review_requires_overlap_with_eligible_timeline(self):
         now = timezone.now()
         common = dict(
@@ -2023,6 +2560,349 @@ class LiveAttendanceOfflineIntegrationTests(LiveSettingsMixin, TestCase):
             complete_manifest=gap_overlapping_eligible, **common
         )
         self.assertEqual(reason, REASON_COMPLETION_GAPS_UNRESOLVED)
+
+    def _missing_sequence_manifest(self, duration_ms=60_000):
+        return {
+            "version": 1,
+            "revision": 1,
+            "expected_sequence_ranges": [[0, 3]],
+            "actual_duration_ms": duration_ms,
+            "source_gap_ranges_ms": [],
+            "transport_gap_ranges_ms": [],
+            "repair_provenance": [],
+            "intended_parts": ["part-a"],
+        }
+
+    def test_missing_sequence_inside_outage_and_scaled_threshold_math(self):
+        now = timezone.now()
+        fragments = [
+            {
+                "sequence": 0,
+                "start_ms": 0,
+                "end_ms": 15_000,
+                "created_at": now,
+                "video_origin": "camera",
+                "audio_origin": "m-track",
+            },
+            {
+                "sequence": 2,
+                "start_ms": 30_000,
+                "end_ms": 45_000,
+                "created_at": now,
+                "video_origin": "camera",
+                "audio_origin": "m-track",
+            },
+            {
+                "sequence": 3,
+                "start_ms": 45_000,
+                "end_ms": 60_000,
+                "created_at": now,
+                "video_origin": "camera",
+                "audio_origin": "m-track",
+            },
+        ]
+        manifest = self._missing_sequence_manifest()
+        common = dict(
+            capture_state=LiveLectureSession.CaptureState.STOPPED,
+            live_state=LiveLectureSession.LiveState.ENDED,
+            actual_stop_utc=now,
+            actual_elapsed_ms=60_000,
+            complete_revision=1,
+            complete_manifest=manifest,
+            committed_ranges=[[0, 0], [2, 3]],
+            fragments=fragments,
+        )
+        eligible_ranges, duration, reason = compute_eligible_timeline(
+            **common,
+            outages=[{
+                "start_ms": 15_000,
+                "end_ms": 30_000,
+                "confirmed_at": now,
+                "source": LiveLecturePlatformOutage.Source.ADMIN,
+            }],
+        )
+        self.assertEqual(
+            eligible_ranges, [[0, 15_000], [30_000, 60_000]],
+        )
+        self.assertEqual(duration, 45_000)
+        self.assertEqual(reason, "")
+        watched = [[0, 15_000], [30_000, 55_500]]
+        self.assertEqual(interval_size(watched), 40_500)
+        awarded = evaluate_live_attendance(
+            watched_ranges_ms=watched,
+            eligible_ranges_ms=eligible_ranges,
+            eligible_duration_ms=duration,
+            threshold_percent=Decimal("90.00"),
+            review_reason=reason,
+        )
+        self.assertEqual(
+            awarded["status"], LiveLectureAttendanceEvidence.Status.AWARDED,
+        )
+        self.assertEqual(awarded["attendance_percent"], Decimal("90.00"))
+        self.assertEqual(awarded["eligible_watched_ms"], 40_500)
+
+        scaled_duration_ms = 10_800_000
+        scaled_manifest = {
+            **manifest,
+            "expected_sequence_ranges": [[0, 2]],
+            "actual_duration_ms": scaled_duration_ms,
+        }
+        scaled_fragments = [
+            {**fragments[0], "end_ms": 1_200_000},
+            {
+                **fragments[1],
+                "start_ms": 2_400_000,
+                "end_ms": scaled_duration_ms,
+            },
+        ]
+        scaled_ranges, scaled_duration, scaled_reason = compute_eligible_timeline(
+            capture_state=LiveLectureSession.CaptureState.STOPPED,
+            live_state=LiveLectureSession.LiveState.ENDED,
+            actual_stop_utc=now,
+            actual_elapsed_ms=scaled_duration_ms,
+            complete_revision=1,
+            complete_manifest=scaled_manifest,
+            committed_ranges=[[0, 0], [2, 2]],
+            fragments=scaled_fragments,
+            outages=[{
+                "start_ms": 1_200_000,
+                "end_ms": 2_400_000,
+                "confirmed_at": now,
+            }],
+        )
+        self.assertEqual(scaled_duration, 9_600_000)
+        self.assertEqual(scaled_reason, "")
+        scaled_watched = [[0, 1_200_000], [2_400_000, 9_840_000]]
+        self.assertEqual(interval_size(scaled_watched), 8_640_000)
+        scaled_award = evaluate_live_attendance(
+            watched_ranges_ms=scaled_watched,
+            eligible_ranges_ms=scaled_ranges,
+            eligible_duration_ms=scaled_duration,
+            threshold_percent=Decimal("90.00"),
+            review_reason=scaled_reason,
+        )
+        self.assertEqual(
+            scaled_award["status"],
+            LiveLectureAttendanceEvidence.Status.AWARDED,
+        )
+        self.assertEqual(scaled_award["attendance_percent"], Decimal("90.00"))
+        scaled_below = evaluate_live_attendance(
+            watched_ranges_ms=scaled_watched,
+            eligible_ranges_ms=scaled_ranges,
+            eligible_duration_ms=scaled_duration,
+            threshold_percent=Decimal("90.01"),
+            review_reason=scaled_reason,
+        )
+        self.assertEqual(
+            scaled_below["status"],
+            LiveLectureAttendanceEvidence.Status.NOT_AWARDED,
+        )
+
+    def test_missing_sequence_eligible_overlap_and_unreliable_bounds_review(self):
+        now = timezone.now()
+        manifest = self._missing_sequence_manifest()
+        fragments = [
+            {
+                "sequence": 0,
+                "start_ms": 0,
+                "end_ms": 15_000,
+                "created_at": now,
+                "video_origin": "camera",
+                "audio_origin": "m-track",
+            },
+            {
+                "sequence": 2,
+                "start_ms": 30_000,
+                "end_ms": 45_000,
+                "created_at": now,
+                "video_origin": "camera",
+                "audio_origin": "m-track",
+            },
+            {
+                "sequence": 3,
+                "start_ms": 45_000,
+                "end_ms": 60_000,
+                "created_at": now,
+                "video_origin": "camera",
+                "audio_origin": "m-track",
+            },
+        ]
+
+        def reason_for(
+            *,
+            fragments_value=None,
+            outages=(),
+            committed=None,
+            manifest_value=None,
+            elapsed_ms=60_000,
+        ):
+            return compute_eligible_timeline(
+                capture_state=LiveLectureSession.CaptureState.STOPPED,
+                live_state=LiveLectureSession.LiveState.ENDED,
+                actual_stop_utc=now,
+                actual_elapsed_ms=elapsed_ms,
+                complete_revision=1,
+                complete_manifest=manifest_value or manifest,
+                committed_ranges=committed or [[0, 0], [2, 3]],
+                fragments=fragments if fragments_value is None else fragments_value,
+                outages=list(outages),
+            )[2]
+
+        full_outage = {
+            "start_ms": 15_000,
+            "end_ms": 30_000,
+            "confirmed_at": now,
+        }
+        self.assertEqual(reason_for(), REASON_COMPLETION_EVIDENCE_MISSING)
+        self.assertEqual(
+            reason_for(outages=[full_outage]),
+            "",
+        )
+        self.assertEqual(
+            reason_for(outages=[{**full_outage, "start_ms": 15_001}]),
+            REASON_COMPLETION_EVIDENCE_MISSING,
+        )
+        self.assertEqual(
+            reason_for(outages=[{**full_outage, "end_ms": 29_999}]),
+            REASON_COMPLETION_EVIDENCE_MISSING,
+        )
+
+        malformed_fragments = [
+            [
+                {key: value for key, value in fragments[0].items() if key != "sequence"},
+                fragments[1],
+                fragments[2],
+            ],
+            [
+                {**fragments[0], "end_ms": "15000"},
+                fragments[1],
+                fragments[2],
+            ],
+            [
+                {**fragments[0], "end_ms": 35_000},
+                {**fragments[1], "start_ms": 25_000},
+                fragments[2],
+            ],
+            [
+                fragments[0],
+                {key: value for key, value in fragments[1].items() if key != "sequence"},
+                fragments[2],
+            ],
+            [
+                fragments[0],
+                fragments[1],
+                {**fragments[2], "end_ms": 60_001},
+            ],
+            [
+                fragments[0],
+                {**fragments[0], "end_ms": 16_000},
+                fragments[1],
+                fragments[2],
+            ],
+            [
+                fragments[0],
+                {
+                    **fragments[1],
+                    "sequence": 1,
+                    "start_ms": 20_000,
+                    "end_ms": 25_000,
+                },
+                fragments[2],
+            ],
+        ]
+        for malformed in malformed_fragments:
+            with self.subTest(malformed=malformed):
+                self.assertEqual(
+                    reason_for(fragments_value=malformed, outages=[full_outage]),
+                    REASON_COMPLETION_EVIDENCE_MISSING,
+                )
+
+        trailing_fragments = [fragments[0]]
+        self.assertEqual(
+            reason_for(
+                fragments_value=trailing_fragments,
+                committed=[[0, 0]],
+                outages=[{"start_ms": 15_000, "end_ms": 60_000, "confirmed_at": now}],
+            ),
+            "",
+        )
+        leading_fragments = [
+            {**fragments[2], "sequence": 1, "start_ms": 15_000, "end_ms": 60_000},
+        ]
+        leading_manifest = {
+            **manifest,
+            "expected_sequence_ranges": [[0, 1]],
+        }
+        self.assertEqual(
+            reason_for(
+                fragments_value=leading_fragments,
+                committed=[[1, 1]],
+                manifest_value=leading_manifest,
+                outages=[{"start_ms": 0, "end_ms": 15_000, "confirmed_at": now}],
+            ),
+            "",
+        )
+
+    def test_overlapping_outages_not_double_counted_with_missing_sequence(self):
+        now = timezone.now()
+        manifest = {
+            "version": 1,
+            "revision": 1,
+            "expected_sequence_ranges": [[0, 2]],
+            "actual_duration_ms": 60_000,
+            "source_gap_ranges_ms": [],
+            "transport_gap_ranges_ms": [],
+            "repair_provenance": [],
+            "intended_parts": ["part-a"],
+        }
+        fragments = [
+            {
+                "sequence": 0,
+                "start_ms": 0,
+                "end_ms": 10_000,
+                "created_at": now,
+                "video_origin": "camera",
+                "audio_origin": "m-track",
+            },
+            {
+                "sequence": 2,
+                "start_ms": 40_000,
+                "end_ms": 60_000,
+                "created_at": now,
+                "video_origin": "camera",
+                "audio_origin": "m-track",
+            },
+        ]
+        eligible_ranges, duration, reason = compute_eligible_timeline(
+            capture_state=LiveLectureSession.CaptureState.STOPPED,
+            live_state=LiveLectureSession.LiveState.ENDED,
+            actual_stop_utc=now,
+            actual_elapsed_ms=60_000,
+            complete_revision=1,
+            complete_manifest=manifest,
+            committed_ranges=[[0, 0], [2, 2]],
+            fragments=fragments,
+            outages=[
+                {"start_ms": 10_000, "end_ms": 30_000, "confirmed_at": now},
+                {"start_ms": 20_000, "end_ms": 40_000, "confirmed_at": now},
+            ],
+        )
+        self.assertEqual(
+            eligible_ranges, [[0, 10_000], [40_000, 60_000]],
+        )
+        self.assertEqual(duration, 30_000)
+        self.assertEqual(reason, "")
+        awarded = evaluate_live_attendance(
+            watched_ranges_ms=[[0, 10_000], [40_000, 54_000]],
+            eligible_ranges_ms=eligible_ranges,
+            eligible_duration_ms=duration,
+            threshold_percent=Decimal("80.00"),
+            review_reason=reason,
+        )
+        self.assertEqual(
+            awarded["status"], LiveLectureAttendanceEvidence.Status.AWARDED,
+        )
+        self.assertEqual(awarded["attendance_percent"], Decimal("80.00"))
 
     def test_new_completion_revision_revokes_award_and_exact_retry_is_idempotent(
         self,
