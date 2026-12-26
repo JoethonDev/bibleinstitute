@@ -31,8 +31,19 @@ def _digest(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def _cache_key(scope: str, value: str) -> str:
+    return "%s%s:%s" % (CACHE_PREFIX, scope, _digest(value))
+
+
+def _normalized_username(value: str) -> tuple[str, str] | None:
+    account = (value or "").strip().lower()[:150]
+    if not account:
+        return None
+    return account, _digest(account)
+
+
 def _cache_limited(scope: str, value: str, limit: int):
-    key = "%s%s:%s" % (CACHE_PREFIX, scope, _digest(value))
+    key = _cache_key(scope, value)
     if cache.add(key, 1, timeout=WINDOW_SECONDS):
         count = 1
     else:
@@ -97,3 +108,39 @@ def login_rate_limited(remote_addr: str, username: str) -> bool:
     if _db_limited("ip", address, IP_LIMIT):
         return True
     return bool(account and _db_limited("username", account, USERNAME_LIMIT))
+
+
+def username_rate_limited(username: str) -> bool:
+    """Return whether the username's current window is exhausted."""
+    normalized = _normalized_username(username)
+    if normalized is None:
+        return False
+    _account, digest = normalized
+    if cache_available():
+        try:
+            return (cache.get(_cache_key("username", _account), 0) or 0) > USERNAME_LIMIT
+        except Exception:
+            pass
+    window = timezone.now().replace(second=0, microsecond=0)
+    return LoginRateWindow.objects.filter(
+        scope=LoginRateWindow.Scope.USERNAME,
+        key=digest,
+        window_start=window,
+        count__gt=USERNAME_LIMIT,
+    ).exists()
+
+
+def clear_username_rate_limit(username: str) -> None:
+    """Clear cached and database throttling windows for one username."""
+    normalized = _normalized_username(username)
+    if normalized is None:
+        return
+    account, digest = normalized
+    try:
+        cache.delete(_cache_key("username", account))
+    except Exception:
+        pass
+    LoginRateWindow.objects.filter(
+        scope=LoginRateWindow.Scope.USERNAME,
+        key=digest,
+    ).delete()

@@ -17,6 +17,7 @@
   <meta name="csrf-token" content="{{ csrf_token }}">
   <link rel="stylesheet" href="{% static 'pwa/actions.css' %}?v={{ static_asset_version }}">
   <link rel="stylesheet" href="{% static 'css/student_next.css' %}?v={{ static_asset_version }}">
+  {% block style %}{% endblock %}
   <link rel="stylesheet" href="{% static 'css/password_tools.css' %}?v={{ static_asset_version }}">
   <link rel="stylesheet" href="{% static 'css/quiz_review.css' %}?v={{ static_asset_version }}">
   <link rel="stylesheet" href="{% static 'css/media_privacy.css' %}?v={{ static_asset_version }}">

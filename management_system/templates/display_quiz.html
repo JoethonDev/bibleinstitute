@@ -3,6 +3,8 @@
 {% load crispy_forms_tags %}
 {% load i18n %}
 
+{% block style %}<link rel="stylesheet" href="{% static 'css/quiz_closing_toast.css' %}?v={{ static_asset_version }}">{% endblock %}
+
 {% block body %}
 <div id="{{ id }}" class="sd-page">
 <div class="container py-4">
@@ -331,5 +333,6 @@
         </script>
     {% endif %}
 </div>
+{% if mode == "exam" or mode == "ready" %}{% include "partials/quiz_closing_toast.html" %}{% endif %}
 
 {% endblock %}

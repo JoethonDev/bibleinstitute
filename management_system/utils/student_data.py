@@ -37,7 +37,11 @@ from ..models import (
     Submission,
     User,
 )
-from .attendance import fully_scanned_attendance_day, pair_attendance_records
+from .attendance import (
+    awarded_live_attendance_keys,
+    fully_scanned_attendance_day,
+    pair_attendance_records,
+)
 from .helpers import iter_lesson_links, parse_lesson_links, user_has_management_role
 from .lesson_access import lesson_available_filter
 from .progress_merge import unique_seconds
@@ -967,10 +971,21 @@ def student_course_progress_data(
                 "source",
                 "scanned_at",
             )
-            for (_student_id, offering_id, _day), pair in pair_attendance_records(attendance_rows).items():
-                progress_by_offering[offering_id]["attendance_scanned"] += int(
-                    fully_scanned_attendance_day(pair)
-                )
+            credited_days: dict[int, set] = {
+                offering_id: set() for offering_id in offering_ids
+            }
+            for (_student_id, offering_id, attendance_day), pair in pair_attendance_records(attendance_rows).items():
+                if fully_scanned_attendance_day(pair):
+                    credited_days[offering_id].add(attendance_day)
+            for _student_id, offering_id, attendance_day in awarded_live_attendance_keys(
+                student_ids=[user.pk],
+                offering_ids=offering_ids,
+                starts_on=starts_on,
+                ends_on=ends_on,
+            ):
+                credited_days[offering_id].add(attendance_day)
+            for offering_id, credited in credited_days.items():
+                progress_by_offering[offering_id]["attendance_scanned"] = len(credited)
 
         if include_quiz_metrics:
             quiz_queryset = Quiz.objects.filter(course_offering_id__in=offering_ids)

@@ -3,12 +3,20 @@ from __future__ import annotations
 from typing import Any
 
 from django.core.paginator import Page
-from django.db.models import Count, Q, QuerySet
+from django.db.models import Count, Exists, OuterRef, Q, QuerySet
 
 from .academic_access import READABLE_ENROLLMENT_STATUSES
-from .models import AcademicYearLevel, AcademicYearLevelMeeting, AttendanceRecord, Enrollment, User
+from .models import (
+    AcademicYearLevel,
+    AcademicYearLevelMeeting,
+    AttendanceRecord,
+    Enrollment,
+    LiveLectureAttendanceEvidence,
+    User,
+)
 from .utils.attendance import (
     AttendanceDayStatus,
+    awarded_live_attendance_keys,
     fully_scanned_attendance_day,
     grade_attendance_day,
 )
@@ -67,6 +75,44 @@ def _meeting_record_queryset(meetings: list[dict[str, Any]]) -> QuerySet[Attenda
     return AttendanceRecord.objects.filter(meeting_filter)
 
 
+def _meeting_live_filter(meetings: list[dict[str, Any]]) -> Q:
+    meeting_ids = [
+        meeting["id"] for meeting in meetings if meeting.get("id") is not None
+    ]
+    if meeting_ids:
+        return Q(lecture_session__schedule__meeting_id__in=meeting_ids)
+    meeting_filter = Q(pk__in=[])
+    for meeting in meetings:
+        meeting_filter |= Q(
+            lecture_session__schedule__meeting__course_offering_id=meeting["offering_id"],
+            lecture_session__schedule__meeting__meeting_date=meeting["date"],
+        )
+    return meeting_filter
+
+
+def _meeting_live_keys(
+    meetings: list[dict[str, Any]],
+    *,
+    student_ids: list[int],
+) -> set[tuple[int, int, Any]]:
+    if not meetings or not student_ids:
+        return set()
+    meeting_pairs = {
+        (meeting["offering_id"], meeting["date"]) for meeting in meetings
+    }
+    keys = awarded_live_attendance_keys(
+        student_ids=student_ids,
+        offering_ids=[meeting["offering_id"] for meeting in meetings],
+        starts_on=min(meeting["date"] for meeting in meetings),
+        ends_on=max(meeting["date"] for meeting in meetings),
+    )
+    return {
+        key
+        for key in keys
+        if (key[1], key[2]) in meeting_pairs
+    }
+
+
 def attendance_matrix_student_queryset(
     scope: AcademicYearLevel,
     meetings: list[dict[str, Any]],
@@ -93,20 +139,62 @@ def attendance_matrix_student_queryset(
         )
 
     # Source/action are display filters: completion membership and scores use
-    # the complete entrance/exit pairs, never the filtered subset.
+    # the complete entrance/exit pairs and awarded live-attendance days, never
+    # the filtered subset. No AttendanceRecord is synthesized for live awards.
     records = _meeting_record_queryset(meetings)
+    queryset = queryset.annotate(
+        _has_live_award=Exists(
+            LiveLectureAttendanceEvidence.objects.filter(
+                status=LiveLectureAttendanceEvidence.Status.AWARDED,
+                student_id=OuterRef("pk"),
+            ).filter(_meeting_live_filter(meetings))
+        )
+    )
 
     student_ids = records.values("student_id")
     if status in {"scanned", "complete", "incomplete"}:
-        queryset = queryset.filter(pk__in=student_ids)
-        if status in {"complete", "incomplete"}:
-            grouped = records.values(
-                "student_id", "course_offering_id", "attendance_date"
-            ).annotate(action_count=Count("action", distinct=True))
-            grouped = grouped.filter(action_count=2 if status == "complete" else 1)
-            queryset = queryset.filter(pk__in=grouped.values("student_id"))
+        if status == "scanned":
+            queryset = queryset.filter(
+                Q(pk__in=student_ids) | Q(_has_live_award=True)
+            )
+        elif status == "complete":
+            complete_days = (
+                records.values(
+                    "student_id", "course_offering_id", "attendance_date"
+                )
+                .annotate(action_count=Count("action", distinct=True))
+                .filter(action_count=2)
+            )
+            queryset = queryset.filter(
+                Q(pk__in=complete_days.values("student_id"))
+                | Q(_has_live_award=True)
+            )
+        else:
+            same_day_live_award = LiveLectureAttendanceEvidence.objects.filter(
+                status=LiveLectureAttendanceEvidence.Status.AWARDED,
+                student_id=OuterRef("student_id"),
+                lecture_session__schedule__meeting__course_offering_id=OuterRef(
+                    "course_offering_id"
+                ),
+                lecture_session__schedule__meeting__meeting_date=OuterRef(
+                    "attendance_date"
+                ),
+            )
+            incomplete_days = (
+                records.values(
+                    "student_id", "course_offering_id", "attendance_date"
+                )
+                .annotate(action_count=Count("action", distinct=True))
+                .filter(action_count=1)
+                .filter(~Exists(same_day_live_award))
+            )
+            queryset = queryset.filter(
+                pk__in=incomplete_days.values("student_id")
+            )
     elif status in {"not_scanned", "absent"}:
-        queryset = queryset.exclude(pk__in=student_ids)
+        queryset = queryset.exclude(
+            Q(pk__in=student_ids) | Q(_has_live_award=True)
+        )
 
     return queryset.distinct().order_by("last_name", "first_name", "username", "pk")
 
@@ -142,6 +230,7 @@ def attendance_matrix_page(
 
     records = _meeting_record_queryset(meetings).filter(student_id__in=student_ids)
     records = records.select_related("scanned_by")
+    live_keys = _meeting_live_keys(meetings, student_ids=student_ids)
     # Filters are presentation-only: grading always uses the complete pair, so
     # selecting Source=Scan cannot turn a scanned entrance + reconciled exit
     # into an incomplete day or change the score.
@@ -167,8 +256,14 @@ def attendance_matrix_page(
             key = (student.pk, meeting["offering_id"], meeting["date"])
             pair = record_map.get(key, {})
             display_pair = display_map.get(key, {})
+            live_awarded = key in live_keys
             fully_scanned_days += int(fully_scanned_attendance_day(pair))
-            day = grade_attendance_day(pair.get("entrance"), pair.get("exit"), policy)
+            day = grade_attendance_day(
+                pair.get("entrance"),
+                pair.get("exit"),
+                policy,
+                live_awarded=live_awarded,
+            )
             if day.status == AttendanceDayStatus.ON_TIME:
                 full_days += 1
             elif day.status in {
@@ -193,6 +288,7 @@ def attendance_matrix_page(
                 "exit_source_label": _record_source_label(display_pair.get("exit")),
                 "entrance_by_label": _record_by_label(display_pair.get("entrance")),
                 "exit_by_label": _record_by_label(display_pair.get("exit")),
+                "live_awarded": live_awarded,
             })
         rows.append({
             "student": student,

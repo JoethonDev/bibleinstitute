@@ -937,7 +937,7 @@ msgstr "تجربة الطالب"
 #: .\management_system\admin_navigation.py:512
 #: .\management_system\content_cache_views.py:70
 msgid "Content cache"
-msgstr "????? ???????"
+msgstr "ذاكرة المحتوى"
 
 #: .\management_system\admin_navigation.py:524
 msgid "New lesson"
@@ -1397,7 +1397,7 @@ msgstr "المقررات الدراسية"
 
 #: .\management_system\content_cache.py:23
 msgid "Academic years"
-msgstr "??????? ????????"
+msgstr "السنوات الأكاديمية"
 
 #: .\management_system\content_cache.py:25
 #: .\management_system\templates\partials\attendance_management_content.html:77
@@ -1412,15 +1412,15 @@ msgstr "الاجتماعات"
 
 #: .\management_system\content_cache.py:26
 msgid "Offering lesson parts"
-msgstr "????? ???? ?????"
+msgstr "أجزاء دروس المقرر"
 
 #: .\management_system\content_cache.py:27
 msgid "Quiz questions"
-msgstr "????? ????????"
+msgstr "أسئلة الاختبارات"
 
 #: .\management_system\content_cache.py:28
 msgid "Exam questions"
-msgstr "????? ???????? ???????"
+msgstr "أسئلة الامتحانات"
 
 #: .\management_system\content_cache.py:29
 msgid "Attendance holidays"
@@ -1430,25 +1430,23 @@ msgstr "عطلات الحضور"
 msgid ""
 "Read-only content cached by id. Invalidate a key after a write, or clear all "
 "content cache when in doubt."
-msgstr "????? ??????? ??? ???? ????? ??? ??????. ???? ??????? ??? ???????? ?? ???? ?? ????? ??????? ??? ????."
+msgstr "محتوى للقراءة فقط مخزن مؤقتا حسب المعرف. أبطل صلاحية المفتاح بعد الكتابة، أو امسح كل ذاكرة المحتوى عند الشك."
 
 #: .\management_system\content_cache_views.py:76
 msgid ""
 "Only lms:content keys are listed. Sessions, rate limits, media and security "
 "keys are never shown or deleted here."
-msgstr ""
-"???? ?????? "
-"lms:content ???. ?? ???? ?? ???? ??? ?????? ??????? ?? ???? ?????? ?? ??????? ?? ??????."
+msgstr "لا يتم عرض إلا مفاتيح lms:content. لا يتم عرض أو حذف مفاتيح الجلسات أو حدود المعدل أو الوسائط أو الأمان هنا."
 
 #: .\management_system\content_cache_views.py:110
 #, python-format
 msgid "Cleared %(count)s content cache entries."
-msgstr "?? ??? %(count)s ?? ?????? ????? ???????."
+msgstr "تم مسح %(count)s من إدخالات ذاكرة المحتوى."
 
 #: .\management_system\content_cache_views.py:123
 #, python-format
 msgid "Deleted %(count)s content cache entries."
-msgstr "?? ??? %(count)s ?? ?????? ????? ???????."
+msgstr "تم حذف %(count)s من إدخالات ذاكرة المحتوى."
 
 #: .\management_system\direct_upload_views.py:69
 #: .\management_system\direct_upload_views.py:71
@@ -8644,7 +8642,7 @@ msgstr "سجل الدخول للمتابعة"
 
 #: .\management_system\templates\login.html:42
 msgid "Too many login attempts. Wait a minute and try again."
-msgstr "??????? ????? ???? ?????. ????? ????? ?? ???? ??? ????."
+msgstr "محاولات تسجيل الدخول كثيرة جدا. انتظر دقيقة وحاول مرة أخرى."
 
 #: .\management_system\templates\login.html:58
 msgid "Sign in with a passkey"
@@ -10155,33 +10153,33 @@ msgstr "عرض الطالب"
 
 #: .\management_system\templates\partials\content_cache_content.html:16
 msgid "Clear every content cache entry?"
-msgstr "??? ?? ?????? ????? ????????"
+msgstr "هل تريد مسح كل إدخالات ذاكرة المحتوى؟"
 
 #: .\management_system\templates\partials\content_cache_content.html:21
 msgid "Clear all content cache"
-msgstr "??? ?? ????? ???????"
+msgstr "مسح كل ذاكرة المحتوى"
 
 #: .\management_system\templates\partials\content_cache_content.html:29
 msgid ""
 "The cache backend is unavailable. No keys were listed and no deletion can "
 "run until it returns."
-msgstr "???? ??????? ??????? ??? ????. ?? ???? ?????? ??? ???? ????? ??? ????."
+msgstr "خدمة التخزين المؤقت غير متاحة. لم يتم عرض أي مفاتيح ولا يمكن تنفيذ أي حذف حتى تعود."
 
 #: .\management_system\templates\partials\content_cache_content.html:37
 msgid "Topic"
-msgstr "???????"
+msgstr "الموضوع"
 
 #: .\management_system\templates\partials\content_cache_content.html:39
 msgid "All topics"
-msgstr "?? ?????????"
+msgstr "كل المواضيع"
 
 #: .\management_system\templates\partials\content_cache_content.html:46
 msgid "Search keys"
-msgstr "??? ?? ????????"
+msgstr "بحث في المفاتيح"
 
 #: .\management_system\templates\partials\content_cache_content.html:48
 msgid "Lesson, quiz, offering..."
-msgstr "???? ??????? ???..."
+msgstr "درس، اختبار، مقرر..."
 
 #: .\management_system\templates\partials\content_cache_content.html:52
 #: .\management_system\templates\partials\dashboard_form_content.html:99
@@ -10196,21 +10194,20 @@ msgstr "إعادة ضبط"
 msgid ""
 "Showing up to %(page_size)s keys per page. Search matches the current page "
 "only."
-msgstr ""
-"??? ??? %(page_size)s ?????? ?? ??????. ????? ????? ?????? ??????? ???."
+msgstr "يتم عرض ما يصل إلى %(page_size)s مفتاح لكل صفحة. البحث يطابق الصفحة الحالية فقط."
 
 msgid "%(counter)s key"
 msgid_plural "%(counter)s keys"
-msgstr[0] "?? ??????"
-msgstr[1] "????? ????"
-msgstr[2] "???????"
-msgstr[3] "%(counter)s ??????"
-msgstr[4] "%(counter)s ??????"
-msgstr[5] "%(counter)s ?????"
+msgstr[0] "لا مفاتيح"
+msgstr[1] "مفتاح واحد"
+msgstr[2] "مفتاحان"
+msgstr[3] "%(counter)s مفاتيح"
+msgstr[4] "%(counter)s مفتاحا"
+msgstr[5] "%(counter)s مفتاح"
 
 #: .\management_system\templates\partials\content_cache_content.html:75
 msgid "Content cache keys"
-msgstr "?????? ????? ???????"
+msgstr "مفاتيح ذاكرة المحتوى"
 
 #: .\management_system\templates\partials\content_cache_content.html:78
 #: .\management_system\templates\partials\promotion_evaluation_content.html:656
@@ -10219,45 +10216,45 @@ msgstr "تحديد"
 
 #: .\management_system\templates\partials\content_cache_content.html:79
 msgid "Key"
-msgstr "???????"
+msgstr "المفتاح"
 
 #: .\management_system\templates\partials\content_cache_content.html:80
 msgid "Contents"
-msgstr "?????????"
+msgstr "المحتويات"
 
 #: .\management_system\templates\partials\content_cache_content.html:81
 msgid "Expires in"
-msgstr "????? ???"
+msgstr "ينتهي خلال"
 
 #: .\management_system\templates\partials\content_cache_content.html:89
 msgid "Select this key"
-msgstr "????? ??? ???????"
+msgstr "تحديد هذا المفتاح"
 
 #: .\management_system\templates\partials\content_cache_content.html:94
 msgid "No expiry"
-msgstr "??? ??????"
+msgstr "بلا انتهاء"
 
 #: .\management_system\templates\partials\content_cache_content.html:107
 msgid "Delete the selected content cache entries?"
-msgstr "??? ?????? ????? ??????? ????????"
+msgstr "هل تريد حذف إدخالات ذاكرة المحتوى المحددة؟"
 
 #: .\management_system\templates\partials\content_cache_content.html:109
 msgid "Delete selected"
-msgstr "??? ??????"
+msgstr "حذف المحدد"
 
 #: .\management_system\templates\partials\content_cache_content.html:117
 msgid "No content cache keys match this filter."
-msgstr "?? ???? ?????? ????? ????? ????? ??? ???????."
+msgstr "لا توجد مفاتيح لذاكرة المحتوى تطابق هذه التصفية."
 
 #: .\management_system\templates\partials\content_cache_content.html:118
 msgid ""
 "Keys appear after a student page reads shared content. Use Refresh after a "
 "page is visited."
-msgstr "???? ???????? ??? ????? ???? ???? ??????? ???????. ?????? ????? ??? ????? ??????."
+msgstr "تظهر المفاتيح بعد أن تقرأ صفحة طالب محتوى مشتركا. استخدم تحديث بعد زيارة الصفحة."
 
 #: .\management_system\templates\partials\content_cache_content.html:124
 msgid "Content cache pages"
-msgstr "????? ????? ???????"
+msgstr "صفحات ذاكرة المحتوى"
 
 #: .\management_system\templates\partials\content_cache_content.html:126
 #: .\management_system\templates\partials\lesson_stream_content.html:67
@@ -18527,3 +18524,96 @@ msgstr "لا يتوفر جدول محاضرات."
 
 msgid "A lecture schedule appears when you have an active or completed normal enrollment."
 msgstr "يظهر جدول المحاضرات عندما يكون لديك تسجيل دراسي عادي نشط أو مكتمل."
+
+msgid "Live attendance threshold (%)"
+msgstr "حد حضور البث المباشر (%)"
+
+msgid "Minimum unique eligible watched percentage required for automatic live attendance. Leave empty to keep live attendance pending."
+msgstr "الحد الأدنى لنسبة المشاهدة الفريدة المؤهلة المطلوب لحضور البث المباشر التلقائي. اتركه فارغاً لإبقاء حضور البث المباشر معلقاً."
+
+msgid "The live attendance threshold must be between 1 and 100."
+msgstr "يجب أن يكون حد حضور البث المباشر بين 1 و 100."
+
+msgid "Eligible duration (ms)"
+msgstr "المدة المؤهلة (مللي ثانية)"
+
+msgid "Eligible watched (ms)"
+msgstr "المشاهدة المؤهلة (مللي ثانية)"
+
+msgid "Attendance percent"
+msgstr "نسبة الحضور"
+
+msgid "Threshold percent"
+msgstr "نسبة الحد"
+
+msgid "Awarded at"
+msgstr "تاريخ المنح"
+
+msgid "Evaluated at"
+msgstr "تاريخ التقييم"
+
+msgid "Outcome reason"
+msgstr "سبب النتيجة"
+
+msgid "Awarded"
+msgstr "ممنوح"
+
+msgid "Not awarded"
+msgstr "غير ممنوح"
+
+msgid "Admin confirmation"
+msgstr "تأكيد المشرف"
+
+msgid "Live lecture session"
+msgstr "جلسة المحاضرة المباشرة"
+
+msgid "Start (ms)"
+msgstr "البداية (مللي ثانية)"
+
+msgid "End (ms)"
+msgstr "النهاية (مللي ثانية)"
+
+msgid "Note"
+msgstr "ملاحظة"
+
+msgid "Confirmed at"
+msgstr "تاريخ التأكيد"
+
+msgid "Confirmed by"
+msgstr "المؤكد بواسطته"
+
+msgid "The outage start cannot be negative."
+msgstr "لا يمكن أن تكون بداية الانقطاع سالبة."
+
+msgid "The outage end must be after its start."
+msgstr "يجب أن تكون نهاية الانقطاع بعد بدايته."
+
+msgid "The outage end exceeds the maximum capture duration."
+msgstr "تتجاوز نهاية الانقطاع الحد الأقصى لمدة التسجيل."
+
+msgid "Live Lecture Platform Outage"
+msgstr "انقطاع منصة المحاضرة المباشرة"
+
+msgid "Live Lecture Platform Outages"
+msgstr "انقطاعات منصة المحاضرة المباشرة"
+
+msgid "Not configured"
+msgstr "غير مهيأ"
+
+msgid "Re-evaluate live attendance for selected sessions"
+msgstr "إعادة تقييم حضور البث المباشر للجلسات المحددة"
+
+msgid "Re-evaluated %(stopped)d stopped session(s): %(updated)d evidence record(s) updated, %(awarded)d newly awarded; skipped %(skipped)d non-stopped session(s)."
+msgstr "تمت إعادة تقييم %(stopped)d جلسة متوقفة: تم تحديث %(updated)d سجل أدلة، ومنح %(awarded)d جديداً؛ وتم تخطي %(skipped)d جلسة غير متوقفة."
+
+msgid "Rate limited"
+msgstr "مقيد مؤقتا"
+
+msgid "Quiz closes in"
+msgstr "يغلق الاختبار خلال"
+
+msgid "Finish your answers and submit before the quiz closes."
+msgstr "أكمل إجاباتك وأرسل الاختبار قبل أن يغلق."
+
+msgid "Less than five minutes remain before the quiz closes."
+msgstr "بقي أقل من خمس دقائق قبل إغلاق الاختبار."

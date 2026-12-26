@@ -334,6 +334,7 @@ CELERY_TASK_ROUTES = {
     # recover_pending_media_jobs, which is routed here. Pure R2/DB storage jobs
     # run through the admin operation ledger instead of the media worker.
     "management_system.media_tasks.recover_pending_media_jobs": {"queue": "media"},
+    "management_system.media_tasks.cleanup_published_live_media": {"queue": "media"},
     # Heavy management operations run on the dedicated, single-concurrency
     # admin pool so exports/calculations never delay web, OTP or media work.
     "management_system.admin_operation_tasks.run_admin_operation": {"queue": "admin"},
@@ -380,6 +381,11 @@ CELERY_BEAT_SCHEDULE = {
         "task": "management_system.media_tasks.recover_pending_media_jobs",
         "schedule": 60.0,
         "kwargs": {"limit": 100},
+    },
+    "cleanup-published-live-media": {
+        "task": "management_system.media_tasks.cleanup_published_live_media",
+        "schedule": crontab(hour=3, minute=45),
+        "kwargs": {"limit": 20, "chain_next": True},
     },
     "recover-stale-gallery-jobs": {
         "task": "management_system.gallery_tasks.recover_stale_gallery_jobs",
@@ -619,6 +625,17 @@ PWA_MEDIA_MAX_BYTES = max(
 # dedicated media worker; these values are also exposed in the worker's
 # Compose environment for operational inspection.
 MEDIA_WORK_DIR = os.getenv("MEDIA_WORK_DIR", "/var/lib/lms-media-processing")
+# Shared only by LMS application/worker containers and read-only Nginx. It is
+# separate from disposable FFmpeg work directories and is never exposed as a
+# public static volume.
+LIVE_STREAM_DIR = "/var/lib/lms-live-streaming"
+# Deployment-only fail-closed gate. Keep false until live ingest, playback,
+# processing, publication, backup and cleanup acceptance is complete. Routine
+# operator enablement remains in the recorder.
+LIVE_STREAMING_DEPLOYMENT_ENABLED = _env_bool("LIVE_STREAMING_DEPLOYMENT_ENABLED", False)
+# A V2 source owner whose worker liveness is unavailable is considered lost
+# after this heartbeat lease, while authenticated dead workers recover at once.
+LIVE_PROCESSING_OWNER_STALE_SECONDS = int(os.getenv("LIVE_PROCESSING_OWNER_STALE_SECONDS", str(60 * 60)))
 # Support-chat audio uploads are validated synchronously in the web process, so
 # ffprobe (not the full FFmpeg pipeline) is present in the runtime image too.
 FFPROBE_BINARY = os.getenv("FFPROBE_BINARY", "ffprobe")
@@ -628,19 +645,28 @@ MEDIA_JOB_TIMEOUT_SECONDS = int(os.getenv("MEDIA_JOB_TIMEOUT_SECONDS", str(2 * 6
 # One wall-clock budget covers every adaptive encode, audio stage and retry
 # attempt of a media job.
 MEDIA_JOB_BUDGET_SECONDS = int(os.getenv("MEDIA_JOB_BUDGET_SECONDS", str(4 * 60 * 60)))
+# V2 live lectures can buffer a four-hour room session. These limits apply
+# only to live-processing jobs; the recorded-upload limits above stay intact.
+LIVE_MEDIA_MAX_SOURCE_SIZE_BYTES = int(os.getenv("LIVE_MEDIA_MAX_SOURCE_SIZE_BYTES", str(3 * 1024 ** 3)))
+LIVE_MEDIA_MAX_DURATION_SECONDS = int(os.getenv("LIVE_MEDIA_MAX_DURATION_SECONDS", str(5 * 60 * 60)))
+LIVE_MEDIA_JOB_TIMEOUT_SECONDS = int(os.getenv("LIVE_MEDIA_JOB_TIMEOUT_SECONDS", str(8 * 60 * 60)))
+LIVE_MEDIA_JOB_BUDGET_SECONDS = int(os.getenv("LIVE_MEDIA_JOB_BUDGET_SECONDS", str(8 * 60 * 60)))
+LIVE_MEDIA_REMUX_TIMEOUT_SECONDS = int(os.getenv("LIVE_MEDIA_REMUX_TIMEOUT_SECONDS", str(30 * 60)))
+LIVE_MEDIA_MIN_FREE_DISK_BYTES = int(os.getenv("LIVE_MEDIA_MIN_FREE_DISK_BYTES", str(16 * 1024 ** 3)))
+LIVE_ACADEMIC_MEDIA_BACKUP_BUCKET = os.getenv("LIVE_ACADEMIC_MEDIA_BACKUP_BUCKET", "").strip()
 # Derive the worker limits from the budget so raising it cannot be cut short
 # by a stale hardcoded Celery limit.
 CELERY_TASK_ANNOTATIONS = {
     "management_system.media_tasks.process_media_job": {
-        "soft_time_limit": MEDIA_JOB_BUDGET_SECONDS + 1800,
-        "time_limit": MEDIA_JOB_BUDGET_SECONDS + 2100,
+        "soft_time_limit": max(MEDIA_JOB_BUDGET_SECONDS, LIVE_MEDIA_JOB_BUDGET_SECONDS) + 1800,
+        "time_limit": max(MEDIA_JOB_BUDGET_SECONDS, LIVE_MEDIA_JOB_BUDGET_SECONDS) + 2100,
     },
 }
 # The Redis transport restores an unacknowledged message after its visibility
 # timeout. That must outlive the longest media job, otherwise a running
 # encode is delivered a second time.
 CELERY_BROKER_TRANSPORT_OPTIONS = {
-    "visibility_timeout": MEDIA_JOB_TIMEOUT_SECONDS + 1800,
+    "visibility_timeout": max(MEDIA_JOB_TIMEOUT_SECONDS, LIVE_MEDIA_JOB_TIMEOUT_SECONDS) + 1800,
 }
 # Signed playback capability lifetime. The viewing session token and the
 # per-segment manifest tokens are both minted for this window; the client still

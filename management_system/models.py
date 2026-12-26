@@ -2639,6 +2639,17 @@ class AttendancePolicy(models.Model):
         decimal_places=2,
         default=Decimal("0.50"),
     )
+    live_attendance_threshold_percent = models.DecimalField(
+        verbose_name=_("Live attendance threshold (%)"),
+        help_text=_(
+            "Minimum unique eligible watched percentage required for automatic "
+            "live attendance. Leave empty to keep live attendance pending."
+        ),
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
     updated_at = models.DateTimeField(auto_now=True)
     updated_by = models.ForeignKey(
         "User",
@@ -2664,6 +2675,16 @@ class AttendancePolicy(models.Model):
                 condition=models.Q(online_partial_value__gte=0, online_partial_value__lte=1),
                 name="attendance_online_partial_value_range",
             ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(live_attendance_threshold_percent__isnull=True)
+                    | models.Q(
+                        live_attendance_threshold_percent__gte=Decimal("1"),
+                        live_attendance_threshold_percent__lte=Decimal("100"),
+                    )
+                ),
+                name="attendance_live_threshold_range",
+            ),
         ]
 
     def __str__(self):
@@ -2688,6 +2709,12 @@ class AttendancePolicy(models.Model):
         ):
             errors["online_partial_value"] = _(
                 "The partial attendance value must be between 0 and 1."
+            )
+        if self.live_attendance_threshold_percent is not None and not (
+            Decimal("1") <= self.live_attendance_threshold_percent <= Decimal("100")
+        ):
+            errors["live_attendance_threshold_percent"] = _(
+                "The live attendance threshold must be between 1 and 100."
             )
         if errors:
             raise ValidationError(errors)
@@ -3277,6 +3304,15 @@ class MediaProcessingJob(models.Model):
         related_name="media_processing_jobs",
     )
     part_id = models.CharField(max_length=100, blank=True, default="")
+    live_processing_job = models.ForeignKey(
+        "LiveLectureProcessingJob",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="media_jobs",
+    )
+    live_part_start_ms = models.PositiveBigIntegerField(null=True, blank=True)
+    live_part_end_ms = models.PositiveBigIntegerField(null=True, blank=True)
     # Worker instance that claimed the current attempt (container hostname by
     # default). Cleared when the job goes back to the queue, so a redeploy can
     # prove which jobs the previous container owned instead of guessing from
@@ -3365,6 +3401,20 @@ class MediaProcessingJob(models.Model):
             models.Index(
                 fields=["cleanup_status", "cleanup_started_at"],
                 name="media_cleanup_state_start_idx",
+            ),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["live_processing_job", "part_id"],
+                condition=Q(live_processing_job__isnull=False),
+                name="live_media_job_part_uniq",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(live_part_start_ms__isnull=True, live_part_end_ms__isnull=True)
+                    | Q(live_part_start_ms__isnull=False, live_part_end_ms__gt=F("live_part_start_ms"))
+                ),
+                name="live_media_job_interval_valid",
             ),
         ]
         ordering = ["-created_at", "-pk"]
@@ -4183,3 +4233,540 @@ class LoginRateWindow(models.Model):
 
     def __str__(self):
         return f"{self.scope}:{self.count}@{self.window_start:%Y-%m-%d %H:%M}"
+
+
+# Maximum duration accepted for a live capture timeline and its evidence.
+MAX_COMPLETION_DURATION_MS = 24 * 60 * 60 * 1000
+
+
+class LiveLectureSchedule(models.Model):
+    """Bind an existing scheduled offering meeting to its capture room/source."""
+
+    meeting = models.OneToOneField(
+        AcademicYearLevelMeeting,
+        on_delete=models.PROTECT,
+        related_name="live_schedule",
+    )
+    # Materialized for database-enforced room/channel uniqueness across all
+    # academic scopes on the same scheduled date.
+    meeting_date = models.DateField(editable=False)
+    room = models.PositiveSmallIntegerField()
+    channel = models.PositiveSmallIntegerField()
+    # Processing is enabled only for an explicit lesson in this meeting's
+    # offering. Empty values keep capture available while the course team
+    # completes the mapping; they never guess a lesson from its title.
+    lesson = models.ForeignKey(
+        "Lesson",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="live_lecture_schedules",
+    )
+    intended_parts = models.JSONField(default=list, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["meeting_date", "room"]
+        constraints = [
+            models.UniqueConstraint(fields=["meeting_date", "room"], name="live_schedule_date_room_uniq"),
+            models.UniqueConstraint(fields=["meeting_date", "channel"], name="live_schedule_date_channel_uniq"),
+            models.CheckConstraint(condition=Q(room__gt=0), name="live_schedule_room_positive"),
+            models.CheckConstraint(condition=Q(channel__gt=0), name="live_schedule_channel_positive"),
+        ]
+        verbose_name = _("Live Lecture Schedule")
+        verbose_name_plural = _("Live Lecture Schedules")
+
+    def __str__(self):
+        return f"{self.meeting_date} - room {self.room} / channel {self.channel}"
+
+    def clean(self):
+        super().clean()
+        if not self.meeting_id:
+            return
+        if self.meeting_date and self.meeting_date != self.meeting.meeting_date:
+            raise ValidationError({"meeting": _("The live schedule date must match the academic meeting date.")})
+        if self.pk:
+            other_schedules = LiveLectureSchedule.objects.filter(meeting_date=self.meeting.meeting_date).exclude(pk=self.pk)
+            if other_schedules.filter(room=self.room).exists():
+                raise ValidationError({"room": _("A live schedule already uses this room on the meeting date.")})
+            if other_schedules.filter(channel=self.channel).exists():
+                raise ValidationError({"channel": _("A live schedule already uses this camera channel on the meeting date.")})
+        if self.lesson_id and self.lesson.course_offering_id != self.meeting.course_offering_id:
+            raise ValidationError({"lesson": _("The mapped lesson must belong to the scheduled meeting's offering.")})
+        if not isinstance(self.intended_parts, list) or len(self.intended_parts) > 2:
+            raise ValidationError({"intended_parts": _("Choose one or two intended lesson parts.")})
+        if self.intended_parts:
+            if self.lesson_id is None or len(self.intended_parts) not in {1, 2}:
+                raise ValidationError({"intended_parts": _("Map a lesson before choosing one or two parts.")})
+            if any(
+                not isinstance(value, str)
+                or not re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", value)
+                or value.startswith("automation-")
+                for value in self.intended_parts
+            ) or len(set(self.intended_parts)) != len(self.intended_parts):
+                raise ValidationError({"intended_parts": _("Part IDs must be unique safe identifiers outside the automation namespace.")})
+        if self.lesson_id and self.lesson.status != PublicationStatus.DRAFT:
+            raise ValidationError({"lesson": _("Live processing requires a draft lesson.")})
+        if self.lesson_id and not LiveLectureSession.objects.filter(schedule=self).exists():
+            try:
+                links = json.loads(self.lesson.links or "[]")
+            except (TypeError, ValueError, json.JSONDecodeError) as exc:
+                raise ValidationError({"lesson": _("The mapped lesson has invalid media links.")}) from exc
+            if links:
+                raise ValidationError({"lesson": _("Choose an empty draft lesson for live processing.")})
+
+    def save(self, *args, **kwargs):
+        if self.meeting_id:
+            self.meeting_date = self.meeting.meeting_date
+        self.full_clean()
+        return super().save(*args, **kwargs)
+
+
+class LiveLectureSession(models.Model):
+    """Durable identity and terminal state for one scheduled room capture."""
+
+    class CaptureState(models.TextChoices):
+        RECORDING = "recording", _("Recording")
+        STOPPED = "stopped", _("Stopped")
+
+    class LiveState(models.TextChoices):
+        ACTIVE = "active", _("Active")
+        ENDED = "ended", _("Ended")
+
+    class ProcessingState(models.TextChoices):
+        NOT_READY = "not_ready", _("Not ready")
+        READY = "ready_for_processing", _("Ready for processing")
+        REVIEW = "review_required", _("Review required")
+
+    session_id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    recording_session_id = models.CharField(max_length=128, unique=True)
+    capture_run_id = models.CharField(max_length=128)
+    schedule = models.OneToOneField(
+        LiveLectureSchedule,
+        on_delete=models.PROTECT,
+        related_name="live_session",
+    )
+    request_metadata = models.JSONField(default=dict)
+    # Inclusive sequence ranges, merged under the session row lock with each
+    # durable receipt so status polling never has to load every fragment row.
+    committed_ranges = models.JSONField(default=list, blank=True)
+    scheduled_start_utc = models.DateTimeField()
+    effective_stop_utc = models.DateTimeField()
+    capture_anchor_utc = models.DateTimeField()
+    accepted_deadline_version = models.PositiveSmallIntegerField(default=1)
+    capture_state = models.CharField(
+        max_length=16,
+        choices=CaptureState.choices,
+        default=CaptureState.RECORDING,
+    )
+    live_state = models.CharField(
+        max_length=12,
+        choices=LiveState.choices,
+        default=LiveState.ACTIVE,
+    )
+    processing_state = models.CharField(
+        max_length=24,
+        choices=ProcessingState.choices,
+        default=ProcessingState.NOT_READY,
+    )
+    actual_stop_utc = models.DateTimeField(null=True, blank=True)
+    actual_elapsed_ms = models.PositiveBigIntegerField(null=True, blank=True)
+    stop_metadata = models.JSONField(default=dict, blank=True)
+    complete_revision = models.PositiveSmallIntegerField(default=0)
+    complete_manifest = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at", "session_id"]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(effective_stop_utc__gt=F("scheduled_start_utc")),
+                name="live_session_deadline_after_start",
+            ),
+            models.CheckConstraint(
+                condition=Q(capture_anchor_utc__lte=F("scheduled_start_utc")),
+                name="live_session_anchor_before_start",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(capture_state="recording", live_state="active", actual_stop_utc__isnull=True)
+                    | Q(capture_state="stopped", live_state="ended", actual_stop_utc__isnull=False)
+                ),
+                name="live_session_stop_state_consistent",
+            ),
+        ]
+        verbose_name = _("Live Lecture Session")
+        verbose_name_plural = _("Live Lecture Sessions")
+
+    def __str__(self):
+        return f"{self.recording_session_id} ({self.live_state})"
+
+
+class LiveLectureFragment(models.Model):
+    """One immutable, checksummed fragment accepted from the recorder."""
+
+    session = models.ForeignKey(
+        LiveLectureSession,
+        on_delete=models.PROTECT,
+        related_name="fragments",
+    )
+    sequence = models.PositiveIntegerField()
+    generation = models.PositiveIntegerField()
+    start_ms = models.PositiveBigIntegerField()
+    end_ms = models.PositiveBigIntegerField()
+    duration_ms = models.PositiveIntegerField()
+    size_bytes = models.PositiveIntegerField()
+    sha256 = models.CharField(max_length=64)
+    video_origin = models.CharField(max_length=16)
+    audio_origin = models.CharField(max_length=16)
+    discontinuity = models.BooleanField(default=False)
+    metadata = models.JSONField(default=dict)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["sequence"]
+        constraints = [
+            models.UniqueConstraint(fields=["session", "sequence"], name="live_fragment_session_sequence_uniq"),
+            models.CheckConstraint(condition=Q(sequence__lt=6000), name="live_fragment_sequence_limit"),
+            models.CheckConstraint(condition=Q(duration_ms__gte=1, duration_ms__lte=15000), name="live_fragment_duration_range"),
+            models.CheckConstraint(condition=Q(size_bytes__gt=0), name="live_fragment_size_positive"),
+            models.CheckConstraint(
+                condition=Q(end_ms=F("start_ms") + F("duration_ms")),
+                name="live_fragment_interval_matches_duration",
+            ),
+        ]
+        indexes = [models.Index(fields=["session", "start_ms"], name="live_fragment_time_idx")]
+        verbose_name = _("Live Lecture Fragment")
+        verbose_name_plural = _("Live Lecture Fragments")
+
+    def __str__(self):
+        return f"{self.session_id} sequence {self.sequence}"
+
+    def clean(self):
+        super().clean()
+        if self.duration_ms and self.end_ms != self.start_ms + self.duration_ms:
+            raise ValidationError({"end_ms": _("The fragment end must match its start and duration.")})
+
+
+class LiveLectureSourceRequest(models.Model):
+    """One bounded recorder-pulled request and its durable response receipt."""
+
+    class SourceKind(models.TextChoices):
+        ORIGINAL_FRAGMENT = "original_fragment", _("Original fragment")
+        MUXED_REPAIR = "muxed_repair", _("Muxed repair")
+
+    class State(models.TextChoices):
+        PENDING = "pending", _("Pending")
+        RECEIVED = "received", _("Received")
+        UNAVAILABLE = "unavailable", _("Unavailable")
+
+    session = models.ForeignKey(
+        LiveLectureSession,
+        on_delete=models.PROTECT,
+        related_name="source_requests",
+    )
+    revision = models.PositiveIntegerField()
+    request_id = models.CharField(max_length=100)
+    source_kind = models.CharField(max_length=24, choices=SourceKind.choices)
+    sequence = models.PositiveSmallIntegerField(null=True, blank=True)
+    start_ms = models.PositiveBigIntegerField(null=True, blank=True)
+    end_ms = models.PositiveBigIntegerField(null=True, blank=True)
+    reason = models.CharField(max_length=24)
+    max_size_bytes = models.PositiveIntegerField(default=8 * 1024 * 1024)
+    expected_sha256 = models.CharField(max_length=64, null=True, blank=True)
+    state = models.CharField(max_length=16, choices=State.choices, default=State.PENDING)
+    received_sha256 = models.CharField(max_length=64, blank=True, default="")
+    received_size_bytes = models.PositiveIntegerField(null=True, blank=True)
+    received_metadata = models.JSONField(default=dict, blank=True)
+    unavailable_reason = models.CharField(max_length=32, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["created_at", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["session", "revision", "request_id"], name="live_request_identity_uniq"),
+            models.CheckConstraint(condition=Q(revision__gt=0), name="live_request_revision_positive"),
+            models.CheckConstraint(condition=Q(max_size_bytes__gt=0, max_size_bytes__lte=8 * 1024 * 1024), name="live_request_size_bound"),
+            models.CheckConstraint(
+                condition=(
+                    Q(source_kind="original_fragment", sequence__isnull=False, start_ms__isnull=True, end_ms__isnull=True)
+                    | Q(source_kind="muxed_repair", sequence__isnull=True, start_ms__isnull=False, end_ms__isnull=False)
+                ),
+                name="live_request_source_shape",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(source_kind="original_fragment", sequence__lt=6000)
+                    | Q(source_kind="muxed_repair", end_ms__gt=F("start_ms"))
+                ),
+                name="live_request_interval_valid",
+            ),
+        ]
+        indexes = [models.Index(fields=["session", "revision", "state", "created_at"], name="live_request_pending_idx")]
+
+    def __str__(self):
+        return f"{self.session_id} {self.request_id} ({self.state})"
+
+
+class LiveLectureProcessingJob(models.Model):
+    """Idempotent V2 processing/review state for one session revision."""
+
+    class State(models.TextChoices):
+        WAITING_FOR_SOURCES = "waiting_for_sources", _("Waiting for sources")
+        QUEUED = "queued", _("Queued")
+        PROCESSING = "processing", _("Processing")
+        REVIEW_REQUIRED = "review_required", _("Review required")
+        FAILED = "failed", _("Failed")
+        PUBLISHED = "published", _("Published")
+
+    job_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    session = models.ForeignKey(
+        LiveLectureSession,
+        on_delete=models.PROTECT,
+        related_name="processing_jobs",
+    )
+    revision = models.PositiveIntegerField()
+    lesson = models.ForeignKey("Lesson", on_delete=models.PROTECT, null=True, blank=True)
+    part_ids = models.JSONField(default=list, blank=True)
+    source_path = models.CharField(max_length=1024, blank=True, default="")
+    source_size_bytes = models.PositiveBigIntegerField(null=True, blank=True)
+    source_sha256 = models.CharField(max_length=64, blank=True, default="")
+    state = models.CharField(max_length=24, choices=State.choices, default=State.WAITING_FOR_SOURCES)
+    stage = models.CharField(max_length=64, blank=True, default="")
+    progress_percent = models.PositiveSmallIntegerField(null=True, blank=True)
+    timing_version = models.CharField(max_length=64, blank=True, default="")
+    timing_source_sha256 = models.CharField(max_length=64, blank=True, default="")
+    timing_report = models.JSONField(default=dict, blank=True)
+    approved_keep_ranges_ms = models.JSONField(default=list, blank=True)
+    # Review evidence is persisted with the job so an operator can act on
+    # exact missing-audio/black/silence intervals without reloading fragments.
+    review_evidence = models.JSONField(default=dict, blank=True)
+    r2_verified_receipt = models.JSONField(null=True, blank=True)
+    academic_backup_receipt = models.JSONField(null=True, blank=True)
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="reviewed_live_processing_jobs",
+    )
+    owner_id = models.CharField(max_length=128, blank=True, default="")
+    heartbeat_at = models.DateTimeField(null=True, blank=True)
+    attempt_count = models.PositiveSmallIntegerField(default=0)
+    backup_dispatched_at = models.DateTimeField(null=True, blank=True)
+    error_code = models.CharField(max_length=80, blank=True, default="")
+    publication_receipt = models.JSONField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at", "pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["session", "revision"], name="live_processing_revision_uniq"),
+            models.CheckConstraint(condition=Q(revision__gt=0), name="live_processing_revision_positive"),
+            models.CheckConstraint(
+                condition=Q(progress_percent__isnull=True) | Q(progress_percent__lte=100),
+                name="live_processing_progress_bound",
+            ),
+        ]
+        indexes = [models.Index(fields=["state", "updated_at"], name="live_processing_state_idx")]
+
+    def __str__(self):
+        return f"{self.session_id} revision {self.revision} ({self.state})"
+
+
+class LiveViewingSession(models.Model):
+    """Short-lived, replaceable student authorization for one live lecture."""
+
+    student = models.ForeignKey(User, on_delete=models.CASCADE, related_name="live_viewing_sessions")
+    lecture_session = models.ForeignKey(
+        LiveLectureSession,
+        on_delete=models.PROTECT,
+        related_name="viewing_sessions",
+    )
+    session_id = models.CharField(max_length=64, unique=True)
+    token_hash = models.CharField(max_length=64)
+    heartbeat_sequence = models.PositiveIntegerField(default=0)
+    last_payload_digest = models.CharField(max_length=64, blank=True, default="")
+    last_acknowledgement = models.JSONField(default=dict, blank=True)
+    last_heartbeat = models.DateTimeField(default=timezone.now)
+    expires_at = models.DateTimeField()
+    ended_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["student"],
+                condition=Q(ended_at__isnull=True),
+                name="live_view_one_open_per_student",
+            ),
+            models.CheckConstraint(
+                condition=Q(expires_at__gt=F("created_at")),
+                name="live_view_expiry_after_create",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["lecture_session", "ended_at", "expires_at"], name="live_view_lease_idx"),
+            models.Index(fields=["student", "last_heartbeat"], name="live_view_student_beat_idx"),
+        ]
+        verbose_name = _("Live Viewing Session")
+        verbose_name_plural = _("Live Viewing Sessions")
+
+    def __str__(self):
+        return f"{self.student.username} viewing {self.lecture_session_id}"
+
+
+class LiveLectureAttendanceEvidence(models.Model):
+    """Unique live content intervals and final attendance outcome for one student."""
+
+    class Status(models.TextChoices):
+        PENDING_THRESHOLD = "pending_threshold", _("Pending live attendance threshold")
+        PENDING_REVIEW = "pending_review", _("Pending operator review")
+        AWARDED = "awarded", _("Awarded")
+        NOT_AWARDED = "not_awarded", _("Not awarded")
+
+    student = models.ForeignKey(User, on_delete=models.CASCADE, related_name="live_attendance_evidence")
+    lecture_session = models.ForeignKey(
+        LiveLectureSession,
+        on_delete=models.PROTECT,
+        related_name="attendance_evidence",
+    )
+    watched_ranges_ms = models.JSONField(default=list, blank=True)
+    unique_watched_ms = models.PositiveBigIntegerField(default=0)
+    last_position_ms = models.PositiveBigIntegerField(null=True, blank=True)
+    status = models.CharField(max_length=24, choices=Status.choices, default=Status.PENDING_THRESHOLD)
+    eligible_duration_ms = models.PositiveBigIntegerField(
+        verbose_name=_("Eligible duration (ms)"),
+        null=True,
+        blank=True,
+    )
+    eligible_watched_ms = models.PositiveBigIntegerField(
+        verbose_name=_("Eligible watched (ms)"),
+        null=True,
+        blank=True,
+    )
+    attendance_percent = models.DecimalField(
+        verbose_name=_("Attendance percent"),
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    threshold_percent = models.DecimalField(
+        verbose_name=_("Threshold percent"),
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    awarded_at = models.DateTimeField(verbose_name=_("Awarded at"), null=True, blank=True)
+    evaluated_at = models.DateTimeField(verbose_name=_("Evaluated at"), null=True, blank=True)
+    outcome_reason = models.CharField(
+        verbose_name=_("Outcome reason"),
+        max_length=96,
+        blank=True,
+        default="",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["lecture_session_id", "student_id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["student", "lecture_session"],
+                name="live_attendance_student_session_uniq",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["lecture_session", "status"], name="live_attendance_status_idx"),
+            models.Index(fields=["student", "updated_at"], name="live_attendance_student_idx"),
+        ]
+        verbose_name = _("Live Lecture Attendance Evidence")
+        verbose_name_plural = _("Live Lecture Attendance Evidence")
+
+    def __str__(self):
+        return f"{self.student.username} - {self.lecture_session_id}: {self.unique_watched_ms} ms"
+
+
+class LiveLecturePlatformOutage(models.Model):
+    """One explicitly confirmed platform outage interval for a live session."""
+
+    class Source(models.TextChoices):
+        ADMIN = "admin", _("Admin confirmation")
+
+    session = models.ForeignKey(
+        LiveLectureSession,
+        on_delete=models.PROTECT,
+        related_name="platform_outages",
+        verbose_name=_("Live lecture session"),
+    )
+    start_ms = models.PositiveBigIntegerField(verbose_name=_("Start (ms)"))
+    end_ms = models.PositiveBigIntegerField(verbose_name=_("End (ms)"))
+    source = models.CharField(
+        verbose_name=_("Source"),
+        max_length=32,
+        choices=Source.choices,
+        default=Source.ADMIN,
+    )
+    note = models.CharField(
+        verbose_name=_("Note"),
+        max_length=500,
+        blank=True,
+        default="",
+    )
+    confirmed_at = models.DateTimeField(verbose_name=_("Confirmed at"), default=timezone.now)
+    confirmed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="confirmed_live_platform_outages",
+        verbose_name=_("Confirmed by"),
+    )
+
+    class Meta:
+        ordering = ["session_id", "start_ms", "pk"]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(start_ms__gte=0),
+                name="live_platform_outage_start_nonnegative",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(end_ms__gt=F("start_ms")),
+                name="live_platform_outage_interval_valid",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(end_ms__lte=MAX_COMPLETION_DURATION_MS),
+                name="live_platform_outage_end_within_limit",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["session", "start_ms"], name="live_platform_outage_s_idx"),
+        ]
+        verbose_name = _("Live Lecture Platform Outage")
+        verbose_name_plural = _("Live Lecture Platform Outages")
+
+    def __str__(self):
+        return f"{self.session_id}: {self.start_ms}-{self.end_ms} ms"
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.start_ms is not None and self.start_ms < 0:
+            errors["start_ms"] = _("The outage start cannot be negative.")
+        if (
+            self.start_ms is not None
+            and self.end_ms is not None
+            and self.end_ms <= self.start_ms
+        ):
+            errors["end_ms"] = _("The outage end must be after its start.")
+        if self.end_ms is not None and self.end_ms > MAX_COMPLETION_DURATION_MS:
+            errors["end_ms"] = _("The outage end exceeds the maximum capture duration.")
+        if errors:
+            raise ValidationError(errors)

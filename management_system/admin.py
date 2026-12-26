@@ -1,5 +1,8 @@
 from django.contrib import admin
+from django.contrib import messages
+from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
+from .live_attendance import finalize_live_attendance_for_session
 from .mobile_auth import revoke_user_mobile_access
 from .forms import CanonicalUserAdminForm
 from .study_mode import apply_study_mode_from_city
@@ -190,7 +193,8 @@ class AcademicHolidayAdmin(AdminOnlyModelAdmin):
 class AttendancePolicyAdmin(AdminOnlyModelAdmin):
     list_display = [
         "entrance_deadline", "exit_time", "buffer_minutes", "online_full_days",
-        "online_partial_days", "online_partial_value", "updated_at", "updated_by",
+        "online_partial_days", "online_partial_value",
+        "live_attendance_threshold_percent", "updated_at", "updated_by",
     ]
 
     def has_add_permission(self, request):
@@ -198,6 +202,256 @@ class AttendancePolicyAdmin(AdminOnlyModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False
+
+
+@admin.register(LiveLectureSchedule)
+class LiveLectureScheduleAdmin(AdminOnlyModelAdmin):
+    list_display = ["meeting_date", "room", "channel", "meeting", "lesson", "intended_parts"]
+    list_filter = ["meeting_date", "room", "channel"]
+    search_fields = ["meeting__course_offering__course__name", "lesson__name"]
+    readonly_fields = ["meeting_date", "created_at", "updated_at"]
+    raw_id_fields = ["meeting", "lesson"]
+    list_select_related = [
+        "meeting__course_offering__course",
+        "meeting__academic_year_level__academic_year",
+        "meeting__academic_year_level__level",
+        "lesson",
+    ]
+
+    def get_readonly_fields(self, request, obj=None):
+        fields = list(super().get_readonly_fields(request, obj))
+        if obj and LiveLectureSession.objects.filter(schedule=obj).exists():
+            fields.extend(field.name for field in obj._meta.fields if field.name not in fields)
+        return fields
+
+    def has_delete_permission(self, request, obj=None):
+        if obj and LiveLectureSession.objects.filter(schedule=obj).exists():
+            return False
+        return super().has_delete_permission(request, obj)
+
+
+@admin.register(LiveLectureSession)
+class LiveLectureSessionAdmin(AcademicContentReadOnlyAdmin):
+    list_display = [
+        "recording_session_id", "schedule", "capture_state", "live_state",
+        "processing_state", "actual_stop_utc", "created_at",
+    ]
+    search_fields = ["recording_session_id", "capture_run_id"]
+    list_filter = ["capture_state", "live_state", "processing_state"]
+    list_select_related = [
+        "schedule__meeting__course_offering__course",
+        "schedule__meeting__academic_year_level__academic_year",
+        "schedule__meeting__academic_year_level__level",
+    ]
+    actions = ["reevaluate_live_attendance"]
+
+    @admin.action(description=_("Re-evaluate live attendance for selected sessions"))
+    def reevaluate_live_attendance(self, request, queryset):
+        total = queryset.count()
+        stopped = queryset.filter(
+            capture_state=LiveLectureSession.CaptureState.STOPPED
+        )
+        stopped_count = stopped.count()
+        updated = 0
+        awarded = 0
+        session_ids = stopped.order_by("pk").values_list("pk", flat=True)
+        for session_id in session_ids.iterator(chunk_size=200):
+            result = finalize_live_attendance_for_session(session_id)
+            updated += result["updated"]
+            awarded += result["awarded"]
+        self.message_user(
+            request,
+            _(
+                "Re-evaluated %(stopped)d stopped session(s): %(updated)d evidence "
+                "record(s) updated, %(awarded)d newly awarded; skipped %(skipped)d "
+                "non-stopped session(s)."
+            ) % {
+                "stopped": stopped_count,
+                "updated": updated,
+                "awarded": awarded,
+                "skipped": total - stopped_count,
+            },
+        )
+
+
+@admin.register(LiveLectureFragment)
+class LiveLectureFragmentAdmin(AcademicContentReadOnlyAdmin):
+    list_display = ["session", "sequence", "generation", "duration_ms", "size_bytes", "created_at"]
+    list_filter = ["video_origin", "audio_origin", "discontinuity"]
+    search_fields = ["session__recording_session_id", "sha256"]
+    list_select_related = ["session"]
+
+
+@admin.register(LiveLectureSourceRequest)
+class LiveLectureSourceRequestAdmin(AcademicContentReadOnlyAdmin):
+    list_display = ["session", "revision", "request_id", "source_kind", "state", "created_at", "resolved_at"]
+    list_filter = ["source_kind", "state", "reason"]
+    search_fields = ["session__recording_session_id", "request_id", "received_sha256"]
+    list_select_related = ["session"]
+
+
+@admin.register(LiveLectureProcessingJob)
+class LiveLectureProcessingJobAdmin(AcademicContentReadOnlyAdmin):
+    list_display = ["session", "revision", "state", "stage", "progress_percent", "error_code", "updated_at"]
+    list_filter = ["state", "stage", "timing_version"]
+    search_fields = ["session__recording_session_id", "job_id", "error_code", "owner_id"]
+    list_select_related = ["session", "lesson"]
+    readonly_fields = [
+        "job_id", "session", "revision", "lesson", "part_ids", "source_path",
+        "source_size_bytes", "source_sha256", "state", "stage", "progress_percent",
+        "timing_version", "timing_source_sha256", "timing_report", "review_evidence",
+        "error_code", "r2_verified_receipt", "academic_backup_receipt", "publication_receipt",
+        "owner_id", "heartbeat_at", "attempt_count", "backup_dispatched_at",
+        "created_at", "updated_at", "reviewed_at", "reviewed_by",
+    ]
+    actions = [
+        "queue_reviewed_live_processing",
+        "retry_failed_live_processing",
+        "retry_selected_live_media_jobs",
+        "retry_live_academic_backup_and_publication",
+    ]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return _is_admin_user(request)
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    @admin.action(description=_("Queue selected live lecture after timing review"))
+    def queue_reviewed_live_processing(self, request, queryset):
+        from .live_processing import LiveProcessingError, queue_live_processing_job
+
+        queued = 0
+        for job in queryset.select_related("session"):
+            try:
+                queued += int(queue_live_processing_job(job.pk, request.user))
+            except LiveProcessingError as exc:
+                self.message_user(
+                    request,
+                    _("%(session)s was not queued: %(reason)s") % {
+                        "session": job.session.recording_session_id,
+                        "reason": exc.code,
+                    },
+                    level=messages.ERROR,
+                )
+        if queued:
+            self.message_user(request, _("Queued %(count)d reviewed live lecture(s).") % {"count": queued})
+
+    @admin.action(description=_("Retry failed live source processing"))
+    def retry_failed_live_processing(self, request, queryset):
+        from .live_processing import LiveProcessingError, retry_failed_live_processing_job
+
+        queued = 0
+        for job in queryset.select_related("session"):
+            try:
+                queued += int(retry_failed_live_processing_job(job.pk, request.user))
+            except LiveProcessingError as exc:
+                self.message_user(
+                    request,
+                    _("%(session)s was not retried: %(reason)s") % {
+                        "session": job.session.recording_session_id,
+                        "reason": exc.code,
+                    },
+                    level=messages.ERROR,
+                )
+        if queued:
+            self.message_user(request, _("Queued %(count)d failed live source retry/retries.") % {"count": queued})
+
+    @admin.action(description=_("Retry failed media jobs for selected live lectures"))
+    def retry_selected_live_media_jobs(self, request, queryset):
+        from .live_processing import retry_live_media_job
+
+        retried = 0
+        for parent in queryset.prefetch_related("media_jobs"):
+            for child in parent.media_jobs.all():
+                retried += int(retry_live_media_job(child.pk))
+        if retried:
+            self.message_user(request, _("Queued %(count)d live media retry/retries.") % {"count": retried})
+
+    @admin.action(description=_("Retry live academic backup and publication"))
+    def retry_live_academic_backup_and_publication(self, request, queryset):
+        from .live_processing import schedule_live_backup_and_publication
+
+        queued = 0
+        for job in queryset.select_related("session"):
+            if job.state == LiveLectureProcessingJob.State.PUBLISHED and job.publication_receipt:
+                continue
+            if schedule_live_backup_and_publication(job.pk, force=True):
+                queued += 1
+            elif not job.r2_verified_receipt:
+                self.message_user(
+                    request,
+                    _("%(session)s has no verified R2 receipt.") % {
+                        "session": job.session.recording_session_id,
+                    },
+                    level=messages.ERROR,
+                )
+        if queued:
+            self.message_user(request, _("Queued %(count)d live backup/publication retry/retries.") % {"count": queued})
+
+
+@admin.register(LiveViewingSession)
+class LiveViewingSessionAdmin(AcademicContentReadOnlyAdmin):
+    list_display = ["student", "lecture_session", "last_heartbeat", "expires_at", "ended_at"]
+    search_fields = ["student__username", "session_id", "lecture_session__recording_session_id"]
+    list_filter = ["ended_at"]
+    list_select_related = ["student", "lecture_session"]
+
+
+@admin.register(LiveLectureAttendanceEvidence)
+class LiveLectureAttendanceEvidenceAdmin(AcademicContentReadOnlyAdmin):
+    list_display = [
+        "student", "lecture_session", "unique_watched_ms", "eligible_watched_ms",
+        "eligible_duration_ms", "attendance_percent", "threshold_percent",
+        "status", "outcome_reason", "awarded_at", "evaluated_at", "updated_at",
+    ]
+    search_fields = ["student__username", "lecture_session__recording_session_id"]
+    list_filter = ["status"]
+    list_select_related = ["student", "lecture_session"]
+
+
+@admin.register(LiveLecturePlatformOutage)
+class LiveLecturePlatformOutageAdmin(AdminOnlyModelAdmin):
+    list_display = ["session", "start_ms", "end_ms", "source", "confirmed_by", "confirmed_at", "note"]
+    search_fields = ["session__recording_session_id", "note"]
+    list_filter = ["source"]
+    list_select_related = ["session", "confirmed_by"]
+    readonly_fields = ["source", "confirmed_by", "confirmed_at"]
+
+    def save_model(self, request, obj, form, change):
+        if obj.confirmed_at is None:
+            obj.confirmed_at = timezone.now()
+        if obj.confirmed_by_id is None:
+            obj.confirmed_by = request.user
+        super().save_model(request, obj, form, change)
+        self._finalize_stopped_outage_sessions([obj.session_id])
+
+    def delete_model(self, request, obj):
+        session_id = obj.session_id
+        super().delete_model(request, obj)
+        self._finalize_stopped_outage_sessions([session_id])
+
+    def delete_queryset(self, request, queryset):
+        session_ids = list(
+            queryset.order_by().values_list("session_id", flat=True).distinct()
+        )
+        super().delete_queryset(request, queryset)
+        self._finalize_stopped_outage_sessions(session_ids)
+
+    def _finalize_stopped_outage_sessions(self, session_ids):
+        stopped_ids = (
+            LiveLectureSession.objects.filter(
+                pk__in=session_ids,
+                capture_state=LiveLectureSession.CaptureState.STOPPED,
+            )
+            .order_by("pk")
+            .values_list("pk", flat=True)
+        )
+        for session_id in stopped_ids:
+            finalize_live_attendance_for_session(session_id, revoke_awarded=True)
 
 
 @admin.register(AttendanceRecord)

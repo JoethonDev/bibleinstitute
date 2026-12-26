@@ -1708,6 +1708,7 @@ body.sn-student .sn-quiz-row-main b{ font-size: .92rem; }
 body.sn-student .sn-quiz-row-main small{ color: var(--sn-muted); font-size: .7rem; }
 body.sn-student .sn-quiz-row-side{ display: flex; align-items: center; gap: 8px; flex: none; }
 body.sn-student .sn-quiz-row-side > .sn-ico{ width: 15px; height: 15px; color: var(--sn-muted); }
+body.sn-student .sn-live-lecture-video{ display: block; max-height: min(70vh, 720px); background: #101820; border-radius: 12px; }
 @media (max-width: 600px) {
     body.sn-student .sn-quiz-row{ padding: 10px 12px; gap: 9px; }
     body.sn-student .sn-quiz-row-main b{ font-size: .86rem; }

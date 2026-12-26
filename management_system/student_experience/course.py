@@ -6,6 +6,7 @@ from django.utils.translation import gettext as _
 
 from ..course_content import course_navigation, with_offering_content_counts
 from ..models import Question
+from ..live_playback import current_live_session_for_offering
 from ..utils.helpers import parse_lesson_links
 from ..utils.student_data import (
     student_course_progress_data,
@@ -206,6 +207,11 @@ def build_course_context(
         "next_meeting": None if management_preview else next_student_meeting(user),
         "next_action": next_action,
         "management_preview": management_preview,
+        "live_session": (
+            None
+            if management_preview
+            else current_live_session_for_offering(user, offering.pk)
+        ),
         "lesson_page": lesson_page,
         "lesson_page_count": lesson_pages,
         "has_more_lessons": lesson_page < lesson_pages,

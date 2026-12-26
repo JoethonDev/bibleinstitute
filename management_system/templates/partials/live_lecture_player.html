@@ -1,0 +1,17 @@
+{% load i18n %}
+<section class="card shadow-sm border-0 mb-4 sn-card sn-live-lecture-card" data-live-lecture data-join-url="{% url 'live-lecture-join' offering.pk live_session.session_id %}">
+  <div class="sn-section-head">
+    <div class="sn-section-head-main">
+      <h2>{% translate "Live lecture" %}</h2>
+      <p>{% translate "This scheduled lecture is streaming now." %}</p>
+    </div>
+    <span class="sn-pill sn-pill--gold">{% translate "Live" %}</span>
+  </div>
+  <div class="card-body sn-card-body">
+    <video class="w-100 sn-live-lecture-video" data-live-video controls playsinline preload="none" hidden></video>
+    <p class="sn-small-copy" data-live-message role="status" aria-live="polite">{% translate "Join the lecture to start protected playback." %}</p>
+    <div class="sn-card-actions">
+      <button class="sn-btn sn-btn--gold sn-btn--sm" type="button" data-live-join>{% translate "Join live lecture" %}</button>
+    </div>
+  </div>
+</section>

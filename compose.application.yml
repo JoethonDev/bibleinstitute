@@ -67,6 +67,7 @@ x-app-base: &app-base
   environment: *app-environment
   volumes:
     - lms_static_data:/app/collectstatic
+    - live_stream_data:/var/lib/lms-live-streaming
   networks:
     - lms_network
 
@@ -251,6 +252,13 @@ services:
       MEDIA_MAX_SOURCE_SIZE: ${MEDIA_MAX_SOURCE_SIZE:-2147483648}
       MEDIA_MAX_DURATION_SECONDS: ${MEDIA_MAX_DURATION_SECONDS:-10800}
       MEDIA_JOB_TIMEOUT_SECONDS: ${MEDIA_JOB_TIMEOUT_SECONDS:-7200}
+      LIVE_MEDIA_MAX_SOURCE_SIZE_BYTES: ${LIVE_MEDIA_MAX_SOURCE_SIZE_BYTES:-3221225472}
+      LIVE_MEDIA_MAX_DURATION_SECONDS: ${LIVE_MEDIA_MAX_DURATION_SECONDS:-18000}
+      LIVE_MEDIA_JOB_TIMEOUT_SECONDS: ${LIVE_MEDIA_JOB_TIMEOUT_SECONDS:-28800}
+      LIVE_MEDIA_JOB_BUDGET_SECONDS: ${LIVE_MEDIA_JOB_BUDGET_SECONDS:-28800}
+      LIVE_MEDIA_REMUX_TIMEOUT_SECONDS: ${LIVE_MEDIA_REMUX_TIMEOUT_SECONDS:-1800}
+      LIVE_MEDIA_MIN_FREE_DISK_BYTES: ${LIVE_MEDIA_MIN_FREE_DISK_BYTES:-17179869184}
+      LIVE_ACADEMIC_MEDIA_BACKUP_BUCKET: ${LIVE_ACADEMIC_MEDIA_BACKUP_BUCKET:-}
       MEDIA_SEGMENT_SECONDS: ${MEDIA_SEGMENT_SECONDS:-6}
       MEDIA_SOURCE_RETENTION_HOURS: ${MEDIA_SOURCE_RETENTION_HOURS:-24}
       MEDIA_FAILED_SOURCE_RETENTION_HOURS: ${MEDIA_FAILED_SOURCE_RETENTION_HOURS:-72}
@@ -262,6 +270,7 @@ services:
       MEDIA_AUDIO_BITRATE: ${MEDIA_AUDIO_BITRATE:-128k}
     volumes:
       - media_processing_data:${MEDIA_WORK_DIR:-/var/lib/lms-media-processing}
+      - live_stream_data:/var/lib/lms-live-streaming
     # On redeploy Docker sends SIGTERM; the Celery shutdown hook returns this
     # container's in-flight jobs to the queue and the aborted tasks delete their
     # partial R2 outputs. The longer stop window lets that cleanup finish
@@ -315,6 +324,8 @@ services:
 volumes:
   lms_static_data:
     external: true
+  live_stream_data:
+    name: lms_live_stream_data
   # Private disposable processing disk for the media worker; separate from
   # static files and R2 data and mounted only at MEDIA_WORK_DIR.
   media_processing_data:

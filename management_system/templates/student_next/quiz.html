@@ -1,8 +1,10 @@
 {% extends "student_next/base.html" %}
 {% load static i18n %}
 {% block title %}{{ quiz.name }} - {{ offering.course.name }}{% endblock %}
+{% block style %}<link rel="stylesheet" href="{% static 'css/quiz_closing_toast.css' %}?v={{ static_asset_version }}">{% endblock %}
 {% block extra_scripts %}
 {% if mode == "exam" %}{% include "partials/quiz_runtime.html" %}<script defer src="{% static 'js/student_next/quiz.js' %}?v={{ static_asset_version }}"></script>{% endif %}
+{% if mode == "exam" or mode == "ready" %}{% include "partials/quiz_closing_toast.html" %}{% endif %}
 {% endblock %}
 {% block body %}
 {% include "student_next/partials/alerts.html" %}

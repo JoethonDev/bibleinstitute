@@ -1,6 +1,6 @@
 # Live streaming — shared recorder and Bible Institute LMS integration
 
-Status: approved product behavior consolidated from planning rounds and earlier live-streaming-implementation.md; implementation and runtime verification pending. This document is the cross-repository handoff for parallel implementation. Latest V2 decisions supersede older numerical and operational proposals. Keep the existing deterministic algorithms and infrastructure, KISS.
+Status: approved product behavior consolidated from planning rounds and earlier live-streaming-implementation.md; implementation is partial and runtime verification is pending. The LMS branch currently has durable ingest and a protected student playback path, but downstream processing, publication, backup gates and attendance threshold remain unfinished. This document is the cross-repository handoff for implementation. Latest V2 decisions supersede older numerical and operational proposals. Keep the existing deterministic algorithms and infrastructure, KISS.
 
 ## 1. Source and target repositories
 
@@ -38,21 +38,21 @@ flowchart LR
 - VPS performs deterministic analysis on concatenated captured A/V and publishes one/two parts via existing contract. No routine combine stage, no Gemini. If final output has black replacement footage, review before publication. Missing both audio copies: recommend exact cut and await confirmation. First downstream attempt automatic, subsequent processing/upload failure alerts and waits for operator retry. All intended parts stay hidden until verified and review complete. Correction to published lesson uses confirmed existing fresh-upload request.
 - 10 GB guard both hosts. PC may skip video to protect audio; resume only at >=15 GB for 60 continuous seconds and safe remaining audio reserve. No VPS storage telemetry today; implement actual readings before displaying. Local unused video eligible 24h after successful publication, verified R2 and backup, no refs. Raw video used in final kept until explicit deletion. Original FLAC never auto-deleted. Keep current and previous verified output versions. Never delete live spool until validated server acknowledgment and applicable retention/repair safeguards are satisfied.
 
-### Confirmed main-stream target (operator decision)
+### Confirmed main-stream target (final operator target)
 
 | Setting | All configured cameras (DVR channels 1, 2, 5) |
 |---|---|
 | Video encoder | H.264 Main |
-| Native resolution | 1280×720 |
+| Resolution | 1280x720 for all channels; primary only, no fallback resolution |
 | FPS | 12 |
 | Video bitrate limit | 1024 kbps |
 | Room AAC audio | 128 kbps mono from the assigned M-Track channel |
 | Quality / encoding interval | Retain current 5 / 1 unless a tested change is necessary |
-| GOV length | Retain 24 as candidate; verify actual keyframes (nominal 2s) |
+| GOV length | 24 where supported; verify actual keyframes (nominal 2s) |
 
-Final operator choice is native 720p for all cameras, superseding 1080p. Bitrate is a configured limit, not a guarantee of sustained measured bitrate. Test readability of projected slides and small board text; keep 1024 kbps even when quality is limited and report the limitation. No DVR changes performed here.
+Final approved target: H.264 1280x720, 12 FPS, 1024 kbps and GOV 24 where supported for all configured cameras (DVR channels 1, 2, 5), primary only with no fallback resolution, plus mono AAC 128 kbps per room. This is the final camera-resolution reconciliation; it is a documentation target only and does not authorize physical camera writes. Shared docs 08/09 and the live delivery/repair transport profile already use the same 1280x720 profile; reconcile any camera setting change jointly before writing to physical cameras. Bitrate is a configured limit, not a guarantee of sustained measured bitrate. Test readability of projected slides and small board text; keep 1024 kbps even when quality is limited and report the limitation. No DVR changes performed here.
 
-Operator-provided ONVIF snapshot (current, not the approved target):
+Operator-provided ONVIF snapshot (observed current configuration, not the approved target; channel 2 currently reports 3072 kbps):
 
 | Channel | Main token | Main configuration | Sub token | Sub configuration |
 |---|---|---|---|---|
@@ -64,7 +64,7 @@ All report quality 5, encoding interval 1 and G711 μ-law at 8kHz mono; ignore D
 
 ## Final streaming questionnaire — 16 approved answers
 
-1. Unified native **720p** main profile (supersedes 1080p).
+1. Camera main-stream configuration: H.264, 1280x720, 12 FPS, 1024 kbps and GOV 24 where supported for all configured cameras (DVR channels 1, 2, 5), primary only with no fallback resolution, plus mono AAC 128 kbps per room. Shared live transport docs 08/09 remain unchanged.
 2. Keep video bitrate at 1024 kbps regardless of reported readability limitations, and report quality limitations.
 3. Approved common preview profile as above with verified fallback.
 4. Six-second keyframe-aligned MPEG-TS HLS fragments.
@@ -97,7 +97,7 @@ Use existing LMS machine-auth convention (local client X-Key) after checking ser
 
 Separate namespaces for student playback media and full-quality source/repair artifacts if live packaging changes or loses source quality. Reuse bytes or remux losslessly where compatible. In the ordinary live path send a single upstream per active room, NOT parallel live and 30-second copies of the same bytes. Transfer additional source/repair artifacts only when necessary for final processing, after the room closes or with explicitly safe capacity. Choose format after validation; never promote a lower-quality preview into the academic archive silently. Use stable capture-time interval mapping, not file order or DVR wall time alone. Keep independent immutable local archive; do not share live SQLite across network.
 
-Provisional HTTP shape from earlier plan: POST session, PUT segment by sequence, GET status, POST complete. Confirm exact URL, auth, schema, statuses and maximum size before implementation. One upload at a time per room, oldest missing first, fair bandwidth sharing. On transient live failure retry immediately then every five seconds while delivery is pending; same key and checksum, no duplicate accepted sequence. Return retryable disk-full rather than dropping original. Retain spool across reboot and reconcile orphan/pending writes after VPS restart. No direct R2 credential to students.
+Provisional HTTP shape from earlier plan: POST session, PUT segment by sequence, GET status, POST complete. Confirm exact URL, auth, schema, statuses and maximum size before implementation. One upload at a time per room, oldest missing first, fair bandwidth sharing. On transient live failure retry immediately then every five seconds while delivery is pending; same key and checksum, no duplicate accepted sequence. Return retryable disk-full rather than dropping original. Retain durable spool across reboot where normal disk permits; RAM-only fallback is volatile and its dropped intervals must be reconciled. Reconcile orphan/pending writes after VPS restart. No direct R2 credential to students.
 
 ## 4. LMS / media delivery
 
@@ -111,11 +111,11 @@ Provisional HTTP shape from earlier plan: POST session, PUT segment by sequence,
 
 | Item | Status / next action |
 |---|---|
-| Camera bitrate, codec, resolution, GOP, FPS | Unified H.264 1280×720, 12 FPS and 1024 kbps approved; verify actual stream codec, GOV, readability, H.264/AAC compatibility, CPU and uplink. |
+| Camera bitrate, codec, resolution, GOP, FPS | Final target: H.264 1280x720, 12 FPS, 1024 kbps and GOV 24 where supported for all configured cameras (DVR channels 1, 2, 5), primary only with no fallback resolution; mono AAC 128 kbps per room; shared live/repair transport profile unchanged. Verify actual stream codec, resolution, GOV, readability, H.264/AAC compatibility, CPU and uplink. |
 | Live fragments | Approved 6s keyframe-aligned MPEG-TS and 15–30s normal latency target; verify actual GOP and player. Local 30s archive unchanged. |
 | Delivery protocol/contract | Approved HTTPS finalized fragment push with manifest/status/ACK using existing X-Key convention if verified. Agree exact API, data constraints, retry/backoff/limits and identity with both codebases. |
 | VPS | Measure actual CPU/RAM/disk, sustained NIC/traffic quota, normal Django workload; verify Nginx volumes and deployment topology. No VPS storage data yet. |
-| Backlog | Measure effective local upload and validate bounded queue/disk reservation, per-room oldest-first recovery and fair sharing, and source/live mapping. No deletion to solve overload outside approved policy. |
+| Backlog | Measure effective local upload and validate bounded queue/disk reservation, per-room oldest-first recovery and fair sharing, and source/live mapping. The approved oldest-unacknowledged RAM eviction is permitted only within the bounded two-minute/byte-capped fallback; never delete original audio or used/raw durable video to solve overload. |
 | Attendance | Read existing threshold and models; absent threshold needs operator decision. No post-stop attendance grace. Exclude confirmed platform outage time; manual review if eligibility is unknowable. Integrate approved editorial intervals. |
 | LMS integration | Verify active base branch/routes, global enable flag, authorization, upload visibility, academic/R2 backup, existing recurrence, session semantics and safe deletion receipts. |
 | Storage | Verify remote staging/live retention for 24h after publication, R2, backup, terminal live closure and no references; retain raw audio and used raw video locally as approved; protect VPS while processing. |
@@ -129,3 +129,8 @@ Provisional HTTP shape from earlier plan: POST session, PUT segment by sequence,
 4. Run load tests at 50/100/200, stress 250 representative viewers on actual VPS alongside Django. At approved nominal total 1.152 Mbps per room, two rooms = 2.304 Mbps inbound, 200 viewers = 230.4 Mbps egress before overhead, 250 = 288 Mbps. 5 min outage for two rooms ~86.4 MB; at 10 Mbps effective upload, theoretical catch-up ~1.5 min with both recording. If upload <= ongoing generation, cannot catch up during capture. Measure rather than guarantee.
 5. Implement attendance/access, VPS deterministic processing and LMS publication; test all intended parts hidden on failures, review holds, manual retry, archive verification and retention. Record A17/A26–A35/A41 evidence.
 6. One full-length two-room rehearsal with fault tests, per earlier approval. No production deployment until verified and explicitly approved. Preserve local recording and original media through rollback.
+
+
+## Latest approved lifecycle update (2026-12-22)
+
+[09_RAM_FALLBACK_AND_REMOTE_PROCESSING.md](09_RAM_FALLBACK_AND_REMOTE_PROCESSING.md) is normative for independent local-video saving, bounded 120-second/byte-capped RAM fallback, durable ACK, VPS disk-pressure rejection, recorder-initiated status/repair requests, VPS-only deterministic processing for V2 sessions and terminal Uploaded receipts. Its requirements supersede older disk-shedding and local-processing wording. Runtime implementation and validation remain pending.

@@ -263,11 +263,16 @@ need a fragment endpoint that does not exist yet, so none is invented.
                                                     <div class="aw-card-body aw-card-body--tight">
                                                         <div class="aw-flex aw-flex--between aw-flex-wrap">
                                                             <b>{{ cell.meeting.date|date:"DATE_FORMAT" }}</b>
+                                                            <span class="aw-flex aw-flex--wrap">
                                                             {% if cell.entrance or cell.exit %}
                                                             <span class="aw-pill aw-pill--green">{% translate "Scan recorded" %}</span>
                                                             {% else %}
                                                             <span class="aw-pill aw-pill--muted">{% translate "No scan recorded" %}</span>
                                                             {% endif %}
+                                                            {% if cell.live_awarded %}
+                                                            <span class="aw-pill aw-pill--green">{% translate "Awarded" %}</span>
+                                                            {% endif %}
+                                                            </span>
                                                         </div>
                                                         <div class="aw-small aw-muted">{{ cell.meeting.course_name }}</div>
                                                         <dl class="aw-dl aw-mt-2">
@@ -392,6 +397,7 @@ need a fragment endpoint that does not exist yet, so none is invented.
                         <div class="aw-kv"><dt>{{ policy_form.online_full_days.label }}</dt><dd>{{ policy.online_full_days }}</dd></div>
                         <div class="aw-kv"><dt>{{ policy_form.online_partial_days.label }}</dt><dd>{{ policy.online_partial_days }}</dd></div>
                         <div class="aw-kv"><dt>{{ policy_form.online_partial_value.label }}</dt><dd>{{ policy.online_partial_value }}</dd></div>
+                        <div class="aw-kv"><dt>{{ policy_form.live_attendance_threshold_percent.label }}</dt><dd>{% if policy.live_attendance_threshold_percent is not None %}{{ policy.live_attendance_threshold_percent }}%{% else %}{% translate "Not configured" %}{% endif %}</dd></div>
                     </dl>
                     <div class="collapse aw-mt-3" id="attendance-policy-panel">
                         <form method="post" action="{% url 'attendance-policy-save' %}" hx-post="{% url 'attendance-policy-save' %}" hx-target="#content" hx-select="#content" hx-swap="outerHTML" hx-select-oob="#toast-stack" hx-push-url="true">
@@ -420,6 +426,12 @@ need a fragment endpoint that does not exist yet, so none is invented.
                                 <div class="aw-field">
                                     <label for="{{ policy_form.online_partial_value.id_for_label }}">{{ policy_form.online_partial_value.label }}</label>
                                     {{ policy_form.online_partial_value }}
+                                </div>
+                                <div class="aw-field">
+                                    <label for="{{ policy_form.live_attendance_threshold_percent.id_for_label }}">{{ policy_form.live_attendance_threshold_percent.label }}</label>
+                                    {{ policy_form.live_attendance_threshold_percent }}
+                                    {% if policy_form.live_attendance_threshold_percent.help_text %}<small class="aw-small aw-muted d-block" id="live_attendance_threshold_percent_helptext">{{ policy_form.live_attendance_threshold_percent.help_text }}</small>{% endif %}
+                                    {% for error in policy_form.live_attendance_threshold_percent.errors %}<div class="text-danger aw-small">{{ error }}</div>{% endfor %}
                                 </div>
                             </div>
                             <p class="aw-small aw-muted aw-mt-3">{% blocktranslate with limit=policy.entrance_limit|time:"H:i" earliest=policy.exit_earliest|time:"H:i" buffer=policy.buffer_minutes %}Entrance scans after {{ limit }} and exit scans before {{ earliest }} count as partial attendance; the buffer is {{ buffer }} minutes. Reconciled exits always count as on-time exits.{% endblocktranslate %}</p>

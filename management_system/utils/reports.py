@@ -11,6 +11,7 @@ from ..models import AttendancePolicy, AttendanceRecord, Enrollment, Grade, Less
 from .attendance import (
     DAY_GRADE_FULL,
     DAY_GRADE_PARTIAL,
+    awarded_live_attendance_keys,
     fully_scanned_attendance_day,
     grade_attendance_day,
     merge_attendance_pairs,
@@ -39,6 +40,7 @@ class ReportBatch:
 
     rows: list
     attendance_by_student: dict
+    live_attendance_by_student: dict
     facts: ReportFacts
 
 
@@ -97,7 +99,12 @@ def _build_report_batch(enrollments, academic_year_level, course_offering_id, fa
 
     enrollments = list(enrollments)
     if not enrollments:
-        return ReportBatch(rows=[], attendance_by_student={}, facts=facts)
+        return ReportBatch(
+            rows=[],
+            attendance_by_student={},
+            live_attendance_by_student={},
+            facts=facts,
+        )
     student_ids = [enrollment.student_id for enrollment in enrollments]
     grades = Grade.objects.filter(
         user_id__in=student_ids,
@@ -125,6 +132,14 @@ def _build_report_batch(enrollments, academic_year_level, course_offering_id, fa
         records = records.filter(course_offering_id=course_offering_id)
     records = records.values("student_id", "course_offering_id", "attendance_date", "action", "source", "scanned_at")
     attendance_by_student = merge_attendance_pairs(pair_attendance_records(records))
+    live_keys = awarded_live_attendance_keys(
+        student_ids=student_ids,
+        academic_year_level_id=academic_year_level.pk,
+        course_offering_id=course_offering_id,
+    )
+    live_attendance_by_student: dict[int, set] = {}
+    for live_student_id, _offering_id, live_date in live_keys:
+        live_attendance_by_student.setdefault(live_student_id, set()).add(live_date)
     active_online_ids = [
         enrollment.student_id
         for enrollment in enrollments
@@ -160,12 +175,19 @@ def _build_report_batch(enrollments, academic_year_level, course_offering_id, fa
                 attendance_score = attendance_rate = absence_rate = None
         else:
             days = attendance_by_student.get(student.pk, {})
+            live_days = live_attendance_by_student.get(student.pk, set())
             full = partial = 0
             fully_scanned = 0
             attendance_score = Decimal("0")
-            for pair in days.values():
+            for attendance_day in sorted(set(days) | live_days):
+                pair = days.get(attendance_day, {})
                 fully_scanned += int(fully_scanned_attendance_day(pair))
-                day = grade_attendance_day(pair.get("entrance"), pair.get("exit"), facts.policy)
+                day = grade_attendance_day(
+                    pair.get("entrance"),
+                    pair.get("exit"),
+                    facts.policy,
+                    live_awarded=attendance_day in live_days,
+                )
                 attendance_score += day.grade
                 if day.grade == DAY_GRADE_FULL:
                     full += 1
@@ -198,7 +220,12 @@ def _build_report_batch(enrollments, academic_year_level, course_offering_id, fa
             "absence_rate": absence_rate,
             "grade_details": details,
         })
-    return ReportBatch(rows=rows, attendance_by_student=attendance_by_student, facts=facts)
+    return ReportBatch(
+        rows=rows,
+        attendance_by_student=attendance_by_student,
+        live_attendance_by_student=live_attendance_by_student,
+        facts=facts,
+    )
 
 
 def build_report_page_rows(enrollments, academic_year_level, course_offering_id=None, facts=None):
